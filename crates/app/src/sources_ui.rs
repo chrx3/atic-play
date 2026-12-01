@@ -10,7 +10,7 @@
 //! `settings.json`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,9 +22,10 @@ use gpui::{
 };
 use gpui_m3::{
     Button, Dialog, Icon, IconButton, LinearProgress, LoadingIndicator, Scheme, Segment,
-    SegmentedButtons, Switch, TextField, TextFieldEvent, Theme,
+    SegmentedButtons, Switch, TextArea, TextField, TextFieldEvent, Theme,
     theme::type_scale::{BODY_MEDIUM, BODY_SMALL, LABEL_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
 };
+use play_external::{AuthStep, ConsentRequest};
 use play_local::{LibraryWatcher, LocalLibrary, ScanPhase, ScanReport, WatchEvent};
 use play_provider::{Prefs, ProviderError, Quality};
 use play_subsonic::{ServerInfo, SubsonicProvider};
@@ -34,8 +35,9 @@ use crate::model::Model;
 use crate::providers::{self, Built, YTM_ID};
 use crate::settings;
 use crate::sources::{
-    self, AuthKind, FormErrors, GainChoice, KIND_LOCAL, KIND_SUBSONIC, LocalSettings, SourceConfig,
-    SourceRow, SourceSettings, SourceStatus, SubsonicForm,
+    self, AuthKind, ExternalSettings, ExternalSummary, FormErrors, GainChoice, JellyfinForm,
+    KIND_EXTERNAL, KIND_JELLYFIN, KIND_LOCAL, KIND_SUBSONIC, LocalSettings, SourceConfig, SourceRow,
+    SourceSettings, SourceStatus, SubsonicForm,
 };
 
 /// How often the sheet reads the progress of a scan.
@@ -54,6 +56,14 @@ const LOCAL_NAME: &str = "Biblioteca local";
 pub enum Screen {
     List,
     Form,
+}
+
+/// Which server the form adds: the Subsonic one or the Jellyfin one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FormKind {
+    #[default]
+    Subsonic,
+    Jellyfin,
 }
 
 /// What the "Probar conexión" button found.
@@ -83,6 +93,8 @@ struct ScanCounters {
 
 /// The "Agregar servidor" form.
 pub struct FormState {
+    /// The server family the form adds or edits.
+    pub kind: FormKind,
     /// The id of the server being edited; `None` when it is a new one.
     pub editing: Option<String>,
     /// Whether the server being edited already has a secret saved: an empty field keeps it.
@@ -99,6 +111,24 @@ pub struct FormState {
     username: Entity<TextField>,
     password: Entity<TextField>,
     api_key: Entity<TextField>,
+}
+
+/// The guided login of one external adapter: what the adapter asked for.
+#[derive(Clone)]
+pub struct ExternalAuth {
+    pub id: String,
+    pub name: String,
+    pub allow_browser_open: bool,
+    /// Whether the adapter holds a login (`None` while asking).
+    pub signed_in: Option<bool>,
+    /// `Some(url)` when the adapter wants the user to open it; otherwise the field below.
+    pub open_url: Option<String>,
+    pub field_key: String,
+    pub field_label: String,
+    pub field_secret: bool,
+    pub done: bool,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 pub struct SourcesState {
@@ -123,8 +153,31 @@ pub struct SourcesState {
     /// Which ReplayGain value is used when normalization is on.
     pub replay_gain: GainChoice,
     pub form: FormState,
+    /// What `discover` found in the adapters folder (never executed by discovery itself).
+    pub external: Vec<ExternalSummary>,
+    /// The adapters folder is being read.
+    pub external_loading: bool,
+    /// The adapter waiting for the consent dialog answer.
+    pub consent: Option<ConsentRequest>,
+    /// The "Entiendo y confío en este adaptador" switch of the consent dialog.
+    pub consent_ack: bool,
+    /// The approval and activation are running on a background thread.
+    pub consent_busy: bool,
+    /// The adapter whose guided login is open.
+    pub external_auth: Option<ExternalAuth>,
+    /// The value typed for the guided login field (cleared when the dialog closes).
+    pub auth_secret: Entity<TextField>,
+    pub auth_plain: Entity<TextField>,
+    /// The adapter whose log is showing, and its text.
+    pub logs: Option<(String, String)>,
+    pub logs_loading: bool,
+    /// The read-only text of the logs dialog (selectable).
+    pub logs_field: Entity<TextArea>,
+    /// The adapter being activated, deactivated or reactivated on a background thread.
+    pub external_busy: Option<String>,
     status_generation: u64,
     scan_generation: u64,
+    external_generation: u64,
 }
 
 impl SourcesState {
@@ -137,6 +190,7 @@ impl SourcesState {
             cx.new(|cx| TextField::new(cx).label(label).placeholder(hint).secret(true))
         };
         let form = FormState {
+            kind: FormKind::Subsonic,
             editing: None,
             has_secret: false,
             auth: AuthKind::Password,
@@ -165,8 +219,23 @@ impl SourcesState {
             removing: None,
             replay_gain: settings::replay_gain(),
             form,
+            external: Vec::new(),
+            external_loading: false,
+            consent: None,
+            consent_ack: false,
+            consent_busy: false,
+            external_auth: None,
+            auth_secret: cx.new(|cx| TextField::new(cx).label("Valor").placeholder("Escríbelo aquí").secret(true)),
+            auth_plain: cx.new(|cx| TextField::new(cx).label("Valor").placeholder("Escríbelo aquí")),
+            logs: None,
+            logs_loading: false,
+            logs_field: cx.new(|cx| {
+                TextArea::new(cx).placeholder("Sin registros.").min_rows(10).max_height(px(320.))
+            }),
+            external_busy: None,
             status_generation: 0,
             scan_generation: 0,
+            external_generation: 0,
         }
     }
 
@@ -255,6 +324,41 @@ pub fn server_text(info: &ServerInfo) -> String {
     text
 }
 
+/// What the Jellyfin server said about itself, for the green line under the form.
+pub fn jellyfin_server_text(info: &play_jellyfin::ServerInfo) -> String {
+    match (info.name.trim().is_empty(), &info.version) {
+        (true, _) => "Conectado al servidor".to_string(),
+        (false, Some(version)) => format!("Conectado a {} {version}", info.name.trim()),
+        (false, None) => format!("Conectado a {}", info.name.trim()),
+    }
+}
+
+/// What a failed external-adapter call says, in words that say what to do. It never carries
+/// technical details (paths, hashes, urls).
+pub fn external_error_text(error: &play_external::ExternalError) -> String {
+    match error {
+        play_external::ExternalError::ConsentRequired => {
+            "Falta aprobar este adaptador antes de usarlo.".to_string()
+        }
+        play_external::ExternalError::HashChanged => {
+            "El programa del adaptador cambió. Revísalo y apruébalo de nuevo.".to_string()
+        }
+        play_external::ExternalError::Incompatible => {
+            "El adaptador habla otra versión del protocolo. Actualízalo.".to_string()
+        }
+        play_external::ExternalError::Disabled => {
+            "El adaptador se cayó varias veces y quedó desactivado. Reactívalo.".to_string()
+        }
+        play_external::ExternalError::Invalid(_) => "El adaptador no es válido.".to_string(),
+        play_external::ExternalError::Unavailable(_) => "El adaptador no está disponible.".to_string(),
+        play_external::ExternalError::Network(_) => {
+            "Problema de conexión con el adaptador. Vuelve a intentarlo.".to_string()
+        }
+        play_external::ExternalError::Cancelled => "Se canceló la petición.".to_string(),
+        play_external::ExternalError::Adapter(error) => format!("{error}."),
+    }
+}
+
 /// Whether a source may be watched for changes on the disk: a local folder source, enabled and
 /// built, with no watcher running yet. Pure so the rule can be tested.
 fn may_watch(kind: Option<&str>, enabled: bool, built: bool, watching: bool) -> bool {
@@ -287,6 +391,7 @@ impl Model {
         self.sources.screen = Screen::List;
         self.sources.removing = None;
         self.refresh_source_status(cx);
+        self.refresh_external(cx);
         cx.notify();
     }
 
@@ -294,6 +399,10 @@ impl Model {
         self.sources.open = false;
         self.sources.screen = Screen::List;
         self.sources.removing = None;
+        self.sources.consent = None;
+        self.sources.consent_ack = false;
+        self.sources.external_auth = None;
+        self.sources.logs = None;
         self.clear_form(cx);
         cx.notify();
     }
@@ -452,6 +561,19 @@ impl Model {
             return;
         };
         self.update_prefs(|prefs| sources::set_enabled(prefs, id, kind, enabled), cx);
+        if kind == KIND_EXTERNAL {
+            // Taking an adapter out of the hub stops its process; putting it back starts it
+            // again on a background thread, but only with a vigente consent.
+            if enabled {
+                self.rebuild_external(id, cx);
+            } else {
+                providers::external_host().deactivate(id);
+                self.rebuild_hub(cx);
+                self.refresh_external(cx);
+            }
+            self.refresh_source_status(cx);
+            return;
+        }
         self.rebuild_hub(cx);
         self.refresh_source_status(cx);
         if enabled && kind == KIND_LOCAL {
@@ -496,11 +618,16 @@ impl Model {
         settings::save_sources(&self.sources.configs);
         self.update_prefs(|prefs| sources::forget(prefs, id), cx);
         self.rebuild_hub(cx);
+        if config.kind() == KIND_EXTERNAL {
+            providers::external_host().deactivate(id);
+            self.refresh_external(cx);
+        }
         let name = config.name.clone();
         let id = id.to_string();
-        // The secret and the index are ours to delete: the music files are never touched.
+        // The secret and the index are ours to delete: the music files are never touched. An
+        // external adapter keeps its own tokens in its data dir: they stay for a reinstall.
         cx.background_spawn(async move {
-            if config.kind() == KIND_SUBSONIC
+            if (config.kind() == KIND_SUBSONIC || config.kind() == KIND_JELLYFIN)
                 && let Err(err) = play_account::delete_provider_secret(&id)
             {
                 log::warn!("source {id}: the secret could not be deleted ({err})");
@@ -842,6 +969,7 @@ impl Model {
 
     pub fn open_subsonic_form(&mut self, editing: Option<String>, cx: &mut Context<Self>) {
         self.clear_form(cx);
+        self.sources.form.kind = FormKind::Subsonic;
         let kept = editing.as_deref().and_then(|id| match self.sources.config(id).cloned() {
             Some(SourceConfig { name, settings: SourceSettings::Subsonic(kept), .. }) => Some((name, kept)),
             _ => None,
@@ -864,6 +992,48 @@ impl Model {
         self.sources.screen = Screen::Form;
         if let Some(id) = form_editing(&self.sources) {
             // Whether there is a secret to keep is asked of the keyring away from the window.
+            cx.spawn(async move |this, cx| {
+                let found = cx
+                    .background_spawn({
+                        let id = id.clone();
+                        async move { play_account::load_provider_secret(&id).is_ok_and(|secret| secret.is_some()) }
+                    })
+                    .await;
+                this.update(cx, |model, cx| {
+                    if form_editing(&model.sources).as_deref() == Some(id.as_str()) {
+                        model.sources.form.has_secret = found;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Opens the "Agregar servidor Jellyfin" form, or the editor of the server `editing`.
+    pub fn open_jellyfin_form(&mut self, editing: Option<String>, cx: &mut Context<Self>) {
+        self.clear_form(cx);
+        self.sources.form.kind = FormKind::Jellyfin;
+        let kept = editing.as_deref().and_then(|id| match self.sources.config(id).cloned() {
+            Some(SourceConfig { name, settings: SourceSettings::Jellyfin(kept), .. }) => Some((name, kept)),
+            _ => None,
+        });
+        if let Some((name, kept)) = &kept {
+            let form = &self.sources.form;
+            form.name.update(cx, |field, cx| field.set_text(name.clone(), cx));
+            form.url.update(cx, |field, cx| field.set_text(kept.base_url.clone(), cx));
+            form.username.update(cx, |field, cx| field.set_text(kept.username.clone(), cx));
+        }
+        let form = &mut self.sources.form;
+        form.editing = kept.as_ref().and(editing.clone());
+        if let Some((_, kept)) = kept {
+            form.auth = kept.auth;
+            form.allow_invalid_certs = kept.allow_invalid_certs;
+        }
+        self.sources.screen = Screen::Form;
+        if let Some(id) = form_editing(&self.sources) {
             cx.spawn(async move |this, cx| {
                 let found = cx
                     .background_spawn({
@@ -910,7 +1080,7 @@ impl Model {
         }
     }
 
-    /// What is typed in the form right now.
+    /// What is typed in the form right now, as a Subsonic form.
     fn form_values(&self, cx: &App) -> SubsonicForm {
         let form = &self.sources.form;
         let secret_field = match form.auth {
@@ -928,29 +1098,61 @@ impl Model {
         }
     }
 
+    /// What is typed in the form right now, as a Jellyfin form.
+    fn jellyfin_values(&self, cx: &App) -> JellyfinForm {
+        let form = &self.sources.form;
+        let secret_field = match form.auth {
+            AuthKind::Password => &form.password,
+            AuthKind::ApiKey => &form.api_key,
+        };
+        JellyfinForm {
+            name: form.name.read(cx).text().to_string(),
+            url: form.url.read(cx).text().to_string(),
+            username: form.username.read(cx).text().to_string(),
+            secret: secret_field.read(cx).text().to_string(),
+            auth: form.auth,
+            allow_invalid_certs: form.allow_invalid_certs,
+        }
+    }
+
     /// Checks the form and shows what is wrong next to each field. `true` when it is fine.
     fn check_form(&mut self, values: &SubsonicForm, cx: &mut Context<Self>) -> bool {
         let keep_secret = self.sources.form.editing.is_some() && self.sources.form.has_secret;
         let errors = sources::validate(values, keep_secret);
+        self.show_errors(&errors, values.auth, cx)
+    }
+
+    /// Checks the Jellyfin form and shows what is wrong next to each field.
+    fn check_jellyfin_form(&mut self, values: &JellyfinForm, cx: &mut Context<Self>) -> bool {
+        let keep_secret = self.sources.form.editing.is_some() && self.sources.form.has_secret;
+        let errors = sources::validate_jellyfin(values, keep_secret);
+        self.show_errors(&errors, values.auth, cx)
+    }
+
+    fn show_errors(&mut self, errors: &FormErrors, auth: AuthKind, cx: &mut Context<Self>) -> bool {
         let form = &self.sources.form;
         let show = |field: &Entity<TextField>, error: Option<&'static str>, cx: &mut Context<Self>| {
             field.update(cx, |field, cx| field.set_error(error.map(Into::into), cx));
         };
         show(&form.url, errors.url, cx);
         show(&form.username, errors.username, cx);
-        let secret_field = match values.auth {
+        let secret_field = match auth {
             AuthKind::Password => form.password.clone(),
             AuthKind::ApiKey => form.api_key.clone(),
         };
         show(&secret_field, errors.secret, cx);
         let fine = errors.is_empty();
-        self.sources.form.errors = errors;
+        self.sources.form.errors = errors.clone();
         cx.notify();
         fine
     }
 
     /// "Probar conexión": asks the server who it is, on a background thread.
     pub fn test_subsonic(&mut self, cx: &mut Context<Self>) {
+        if self.sources.form.kind == FormKind::Jellyfin {
+            self.test_jellyfin(cx);
+            return;
+        }
         if matches!(self.sources.form.test, TestState::Testing) || self.sources.form.saving {
             return;
         }
@@ -1000,6 +1202,10 @@ impl Model {
     /// "Guardar": the secret goes to the keyring from a background thread, then the server joins
     /// the list and the hub.
     pub fn save_subsonic(&mut self, cx: &mut Context<Self>) {
+        if self.sources.form.kind == FormKind::Jellyfin {
+            self.save_jellyfin(cx);
+            return;
+        }
         if self.sources.form.saving {
             return;
         }
@@ -1056,6 +1262,585 @@ impl Model {
         .detach();
     }
 
+    /// "Probar conexión" of the Jellyfin form: asks the server its name and version, on a
+    /// background thread.
+    pub fn test_jellyfin(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.sources.form.test, TestState::Testing) || self.sources.form.saving {
+            return;
+        }
+        let values = self.jellyfin_values(cx);
+        if !self.check_jellyfin_form(&values, cx) {
+            self.sources.form.test = TestState::Idle;
+            return;
+        }
+        self.sources.form.test_generation += 1;
+        let generation = self.sources.form.test_generation;
+        self.sources.form.test = TestState::Testing;
+        cx.notify();
+        let editing = self.sources.form.editing.clone();
+        cx.spawn(async move |this, cx| {
+            let (auth, allow_invalid) = (values.auth, values.allow_invalid_certs);
+            let answer = cx
+                .background_spawn(async move {
+                    let mut secret = values.secret.clone();
+                    if secret.trim().is_empty()
+                        && let Some(id) = &editing
+                        && let Ok(Some(saved)) = play_account::load_provider_secret(id)
+                    {
+                        secret = saved.expose().to_string();
+                    }
+                    let kept = sources::jellyfin_settings(&values);
+                    let config = sources::jellyfin_config("prueba", &kept, &secret);
+                    // The id is only a label here: nothing is added to the hub.
+                    play_jellyfin::JellyfinProvider::new("prueba", sources::jellyfin_display_name(&values), config)
+                        .and_then(|provider| provider.connect())
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                if model.sources.form.test_generation != generation {
+                    return;
+                }
+                model.sources.form.test = match answer {
+                    Ok(info) => TestState::Passed(jellyfin_server_text(&info)),
+                    Err(error) => TestState::Failed(test_error_text(&error, auth, allow_invalid)),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Guardar" of the Jellyfin form: the secret goes to the keyring from a background thread,
+    /// then the server joins the list and the hub.
+    pub fn save_jellyfin(&mut self, cx: &mut Context<Self>) {
+        if self.sources.form.saving {
+            return;
+        }
+        let values = self.jellyfin_values(cx);
+        if !self.check_jellyfin_form(&values, cx) {
+            return;
+        }
+        let editing = self.sources.form.editing.clone();
+        let id = editing.clone().unwrap_or_else(|| sources::unique_id(&sources::jellyfin_display_name(&values), &self.sources.ids()));
+        let config = SourceConfig {
+            id: id.clone(),
+            name: sources::jellyfin_display_name(&values),
+            settings: SourceSettings::Jellyfin(sources::jellyfin_settings(&values)),
+        };
+        self.sources.form.saving = true;
+        self.sources.form.test_generation += 1;
+        cx.notify();
+        let secret = values.secret.clone();
+        // The secret leaves the field now: from here on only the background thread holds it.
+        for field in self.sources.secret_fields() {
+            field.update(cx, |field, cx| field.set_text("", cx));
+        }
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_spawn({
+                    let id = id.clone();
+                    async move {
+                        if secret.trim().is_empty() {
+                            return Ok(());
+                        }
+                        play_account::save_provider_secret(&id, secret.trim())
+                    }
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.sources.form.saving = false;
+                match saved {
+                    Ok(()) => {
+                        model.close_form(cx);
+                        model.install_source(config, cx);
+                    }
+                    Err(err) => {
+                        log::warn!("source {id}: the secret could not be saved ({err})");
+                        model.sources.form.test = TestState::Failed(
+                            "No se pudo guardar la contraseña en el llavero. Vuelve a escribirla e inténtalo de nuevo."
+                                .to_string(),
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------ external adapters
+
+    /// Reads the adapters folder again, on a background thread: discovery never executes
+    /// anything, it only reads manifests.
+    pub fn refresh_external(&mut self, cx: &mut Context<Self>) {
+        self.sources.external_generation += 1;
+        let generation = self.sources.external_generation;
+        self.sources.external_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_spawn(async move {
+                    let host = providers::external_host();
+                    host.discover()
+                        .into_iter()
+                        .map(|adapter| {
+                            let id = adapter.manifest.provider_id.clone();
+                            let summary = providers::external_summary_of(host, &id);
+                            (adapter, summary)
+                        })
+                        .map(|(_, summary)| summary)
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                if model.sources.external_generation != generation {
+                    return;
+                }
+                model.sources.external_loading = false;
+                model.sources.external = found;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Builds one external source again (after turning it on or reactivating it) and puts it in
+    /// the hub, on a background thread: the handshake blocks.
+    fn rebuild_external(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(config) = self.sources.config(id).cloned() else {
+            return;
+        };
+        if config.kind() != KIND_EXTERNAL {
+            return;
+        }
+        let gain = self.sources.replay_gain;
+        let id = id.to_string();
+        self.sources.external_busy = Some(id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let built = cx.background_spawn(async move { providers::build_source(&config, gain) }).await;
+            this.update(cx, |model, cx| {
+                model.sources.built.insert(id.clone(), built);
+                model.rebuild_hub(cx);
+                model.refresh_source_status(cx);
+                model.refresh_external(cx);
+                model.sources.external_busy = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Creates the adapters folder on demand and shows it in the file manager.
+    pub fn open_adapters_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = settings::external_adapters_dir();
+        cx.background_spawn(async move {
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                log::warn!("adapters folder: could not be created ({error})");
+                return;
+            }
+            open_path(&dir);
+        })
+        .detach();
+        self.say("Ahí van las carpetas de tus adaptadores", cx);
+    }
+
+    /// Opens the consent dialog of an adapter: what the host must show before it ever runs.
+    pub fn open_consent(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        self.sources.consent_ack = false;
+        self.sources.consent_busy = false;
+        cx.spawn(async move |this, cx| {
+            let request = cx.background_spawn(async move { providers::external_host().consent_request(&id) }).await;
+            this.update(cx, |model, cx| match request {
+                Ok(request) => {
+                    model.sources.consent = Some(request);
+                    cx.notify();
+                }
+                Err(error) => {
+                    model.say(external_error_text(&error), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn close_consent(&mut self, cx: &mut Context<Self>) {
+        self.sources.consent = None;
+        self.sources.consent_ack = false;
+        self.sources.consent_busy = false;
+        cx.notify();
+    }
+
+    /// "Activar" of the consent dialog: remembers the approval and registers the adapter in the
+    /// hub, on a background thread. Only with the switch on.
+    pub fn approve_and_activate(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.sources.consent.clone() else {
+            return;
+        };
+        if !self.sources.consent_ack || self.sources.consent_busy {
+            return;
+        }
+        self.sources.consent_busy = true;
+        cx.notify();
+        let gain = self.sources.replay_gain;
+        cx.spawn(async move |this, cx| {
+            let id = request.provider_id.clone();
+            let name = request.name.clone();
+            let approved = cx
+                .background_spawn({
+                    let id = id.clone();
+                    async move { providers::external_host().approve(&id) }
+                })
+                .await;
+            if let Err(error) = approved {
+                this.update(cx, |model, cx| {
+                    model.sources.consent_busy = false;
+                    model.say(external_error_text(&error), cx);
+                })
+                .ok();
+                return;
+            }
+            let config = SourceConfig {
+                id: id.clone(),
+                name,
+                settings: SourceSettings::External(ExternalSettings { added_at: sources::now_secs() }),
+            };
+            let for_build = config.clone();
+            let built = cx.background_spawn(async move { providers::build_source(&for_build, gain) }).await;
+            this.update(cx, |model, cx| {
+                model.sources.consent_busy = false;
+                if built.external.is_none() {
+                    // The approval is saved but the adapter did not start: say so and stay open.
+                    model.sources.consent = None;
+                    model.sources.consent_ack = false;
+                    model.refresh_external(cx);
+                    model.say("El adaptador no partió. Revisa «Ver registros».", cx);
+                    return;
+                }
+                model.sources.consent = None;
+                model.sources.consent_ack = false;
+                match model.sources.configs.iter_mut().find(|other| other.id == id) {
+                    Some(existing) => *existing = config,
+                    None => model.sources.configs.push(config),
+                }
+                settings::save_sources(&model.sources.configs);
+                model.update_prefs(|prefs| sources::set_enabled(prefs, &id, KIND_EXTERNAL, true), cx);
+                model.sources.built.insert(id.clone(), built);
+                model.rebuild_hub(cx);
+                model.refresh_source_status(cx);
+                model.refresh_external(cx);
+                model.say("Adaptador activado", cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Reactivar": forgets the disabled state of the supervisor and starts the adapter again, on
+    /// a background thread.
+    pub fn reactivate_external(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        self.sources.external_busy = Some(id.clone());
+        cx.notify();
+        let gain = self.sources.replay_gain;
+        let config = self.sources.config(&id).cloned();
+        let for_rebuild = id.clone();
+        // "Activar" means the user wants it on: a source turned off comes back with it.
+        self.update_prefs(|prefs| sources::set_enabled(prefs, &id, KIND_EXTERNAL, true), cx);
+        cx.spawn(async move |this, cx| {
+            let rebuilt = cx
+                .background_spawn(async move {
+                    let host = providers::external_host();
+                    if let Some(provider) = host.active_provider(&for_rebuild) {
+                        provider.reactivate();
+                    }
+                    config.map(|config| providers::build_source(&config, gain))
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.sources.external_busy = None;
+                if let Some(built) = rebuilt {
+                    model.sources.built.insert(id.clone(), built);
+                    model.rebuild_hub(cx);
+                }
+                model.refresh_source_status(cx);
+                model.refresh_external(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Ver registros": the last bytes of the adapter's `stderr`, for the read-only dialog.
+    pub fn show_external_logs(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        self.sources.logs_loading = true;
+        self.sources.logs = None;
+        cx.notify();
+        let for_load = id.clone();
+        cx.spawn(async move |this, cx| {
+            let text = cx
+                .background_spawn(async move {
+                    providers::external_host()
+                        .active_provider(&for_load)
+                        .map(|provider| provider.stderr_log())
+                        .unwrap_or_default()
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.sources.logs_loading = false;
+                let text = if text.trim().is_empty() { "Sin registros todavía.".to_string() } else { text };
+                // The log is capped by the host, but a pasted text is still cut here.
+                let text: String = text.chars().rev().take(8000).collect::<String>().chars().rev().collect();
+                model.sources.logs = Some((id, text.clone()));
+                model.sources.logs_field.update(cx, |field, cx| field.set_text(text, cx));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn close_external_logs(&mut self, cx: &mut Context<Self>) {
+        self.sources.logs = None;
+        self.sources.logs_loading = false;
+        cx.notify();
+    }
+
+    /// Opens the guided login of an adapter: its current sign-in state first, on a background
+    /// thread.
+    pub fn open_external_auth(&mut self, id: &str, cx: &mut Context<Self>) {
+        let id = id.to_string();
+        self.sources.external_auth = Some(ExternalAuth {
+            id: id.clone(),
+            name: id.clone(),
+            allow_browser_open: false,
+            signed_in: None,
+            open_url: None,
+            field_key: String::new(),
+            field_label: String::new(),
+            field_secret: false,
+            done: false,
+            busy: true,
+            error: None,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_spawn(async move {
+                    let host = providers::external_host();
+                    let found = host.discover().into_iter().find(|adapter| adapter.manifest.provider_id == id);
+                    let (name, allow_browser_open) = found
+                        .map(|adapter| {
+                            (adapter.manifest.name.clone(), adapter.manifest.permissions.allow_browser_open)
+                        })
+                        .unwrap_or((id.clone(), false));
+                    let signed_in =
+                        host.active_provider(&id).map(|provider| provider.auth_status().ok()).unwrap_or(None);
+                    (id, name, allow_browser_open, signed_in)
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                let (id, name, allow_browser_open, signed_in) = status;
+                model.sources.external_auth = Some(ExternalAuth {
+                    id,
+                    name,
+                    allow_browser_open,
+                    signed_in,
+                    open_url: None,
+                    field_key: String::new(),
+                    field_label: String::new(),
+                    field_secret: false,
+                    done: false,
+                    busy: false,
+                    error: None,
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn close_external_auth(&mut self, cx: &mut Context<Self>) {
+        self.sources.external_auth = None;
+        for field in [&self.sources.auth_secret, &self.sources.auth_plain] {
+            field.update(cx, |field, cx| field.set_text("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Asks the adapter for its first login step, on a background thread.
+    pub fn external_start_login(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.sources.external_auth else {
+            return;
+        };
+        let id = auth.id.clone();
+        self.set_auth_busy(true, None, cx);
+        cx.spawn(async move |this, cx| {
+            let step = cx
+                .background_spawn(async move {
+                    providers::external_host()
+                        .active_provider(&id)
+                        .map(|provider| provider.start_login())
+                        .unwrap_or(Err(play_provider::ProviderError::Unavailable(
+                            "el adaptador no está activo".into(),
+                        )))
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.apply_auth_step(step, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Sends the typed value of the guided login field. The value travels only on the background
+    /// thread and the field is cleared right away.
+    pub fn external_submit_field(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.sources.external_auth else {
+            return;
+        };
+        let (id, key) = (auth.id.clone(), auth.field_key.clone());
+        let value = if auth.field_secret {
+            self.sources.auth_secret.read(cx).text().to_string()
+        } else {
+            self.sources.auth_plain.read(cx).text().to_string()
+        };
+        for field in [&self.sources.auth_secret, &self.sources.auth_plain] {
+            field.update(cx, |field, cx| field.set_text("", cx));
+        }
+        self.set_auth_busy(true, None, cx);
+        cx.spawn(async move |this, cx| {
+            let step = cx
+                .background_spawn(async move {
+                    providers::external_host()
+                        .active_provider(&id)
+                        .map(|provider| provider.submit_field(&key, &value))
+                        .unwrap_or(Err(play_provider::ProviderError::Unavailable(
+                            "el adaptador no está activo".into(),
+                        )))
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.apply_auth_step(step, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Forgets the login the adapter keeps in its own data dir, on a background thread.
+    pub fn external_logout(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.sources.external_auth else {
+            return;
+        };
+        let id = auth.id.clone();
+        self.set_auth_busy(true, None, cx);
+        cx.spawn(async move |this, cx| {
+            let done = cx
+                .background_spawn(async move {
+                    providers::external_host()
+                        .active_provider(&id)
+                        .map(|provider| provider.logout())
+                        .unwrap_or(Err(play_provider::ProviderError::Unavailable(
+                            "el adaptador no está activo".into(),
+                        )))
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                match done {
+                    Ok(()) => {
+                        model.set_auth_busy(false, None, cx);
+                        if let Some(auth) = model.sources.external_auth.as_mut() {
+                            auth.signed_in = Some(false);
+                            auth.open_url = None;
+                            auth.done = false;
+                        }
+                        model.refresh_source_status(cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        model.set_auth_busy(false, Some(error.to_string() + "."), cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// "Abrir en el navegador": only opens what the user asked to open, and only when the
+    /// manifest allowed it. The host never opens anything by itself.
+    pub fn open_auth_url(&mut self, cx: &mut Context<Self>) {
+        let (url, allowed) = self
+            .sources
+            .external_auth
+            .as_ref()
+            .map(|auth| (auth.open_url.clone(), auth.allow_browser_open))
+            .unwrap_or((None, false));
+        let Some(url) = url.filter(|url| !url.trim().is_empty()) else {
+            return;
+        };
+        if !allowed {
+            self.say("Este adaptador no tiene permitido abrir el navegador", cx);
+            return;
+        }
+        cx.background_spawn(async move {
+            open_url(&url);
+        })
+        .detach();
+        self.say("Se abrió en el navegador", cx);
+    }
+
+    fn set_auth_busy(&mut self, busy: bool, error: Option<String>, cx: &mut Context<Self>) {
+        if let Some(auth) = self.sources.external_auth.as_mut() {
+            auth.busy = busy;
+            auth.error = error;
+        }
+        cx.notify();
+    }
+
+    fn apply_auth_step(&mut self, step: Result<AuthStep, ProviderError>, cx: &mut Context<Self>) {
+        let Some(auth) = self.sources.external_auth.as_mut() else {
+            return;
+        };
+        auth.busy = false;
+        match step {
+            Ok(AuthStep::OpenUrl(url)) => {
+                auth.open_url = Some(url);
+                auth.field_key.clear();
+                auth.error = None;
+            }
+            Ok(AuthStep::AskField { key, label, secret }) => {
+                auth.open_url = None;
+                auth.field_key = key;
+                auth.field_label = label;
+                auth.field_secret = secret;
+                auth.error = None;
+            }
+            Ok(AuthStep::Done) => {
+                auth.open_url = None;
+                auth.done = true;
+                auth.signed_in = Some(true);
+                auth.error = None;
+                self.refresh_source_status(cx);
+            }
+            Err(error) => {
+                auth.error = Some(error.to_string() + ".");
+            }
+        }
+        cx.notify();
+    }
+
     /// Wires the fields of the form: Enter saves it and Escape goes back to the list. Called once
     /// from [`Model::new`].
     pub fn watch_source_fields(&mut self, cx: &mut Context<Self>) {
@@ -1065,6 +1850,14 @@ impl Model {
             cx.subscribe(&field, |model, _, event: &TextFieldEvent, cx| match event {
                 TextFieldEvent::Submitted(_) => model.save_subsonic(cx),
                 TextFieldEvent::Cancelled => model.close_form(cx),
+                TextFieldEvent::Changed(_) => {}
+            })
+            .detach();
+        }
+        for field in [self.sources.auth_secret.clone(), self.sources.auth_plain.clone()] {
+            cx.subscribe(&field, |model, _, event: &TextFieldEvent, cx| match event {
+                TextFieldEvent::Submitted(_) => model.external_submit_field(cx),
+                TextFieldEvent::Cancelled => model.close_external_auth(cx),
                 TextFieldEvent::Changed(_) => {}
             })
             .detach();
@@ -1123,6 +1916,10 @@ fn form_editing(state: &SourcesState) -> Option<String> {
 fn built_kind(built: &Built) -> &'static str {
     if built.local.is_some() {
         KIND_LOCAL
+    } else if built.jellyfin.is_some() {
+        KIND_JELLYFIN
+    } else if built.external.is_some() {
+        KIND_EXTERNAL
     } else {
         KIND_SUBSONIC
     }
@@ -1139,10 +1936,39 @@ fn muted(s: &Scheme) -> gpui::Hsla {
     s.on_surface_variant
 }
 
+/// Shows a folder in the file manager. Runs on a background thread.
+fn open_path(path: &Path) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+/// Opens a url in the browser. Only called when the user pressed the button.
+fn open_url(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd").args(["/c", "start", url]).spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
 /// The sheet that is up, as an element for the dialog layer.
 pub fn dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
-    let screen = model.read(cx).sources.screen;
-    match screen {
+    let state = model.read(cx);
+    if state.sources.logs.is_some() || state.sources.logs_loading {
+        return logs_dialog(model, cx);
+    }
+    if state.sources.external_auth.is_some() {
+        return auth_dialog(model, cx);
+    }
+    if state.sources.consent.is_some() {
+        return consent_dialog(model, cx);
+    }
+    match state.sources.screen {
         Screen::List => list_dialog(model, cx),
         Screen::Form => form_dialog(model, cx),
     }
@@ -1179,7 +2005,7 @@ fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                     div()
                         .type_style(BODY_MEDIUM)
                         .text_color(muted(&s))
-                        .child("Agrega tu servidor Navidrome o una carpeta de música de tu equipo."),
+                        .child("Agrega tu servidor Navidrome o Jellyfin, un adaptador externo o una carpeta de música de tu equipo."),
                 ),
         );
     }
@@ -1189,6 +2015,14 @@ fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         Button::new("sources-add-server", "Agregar servidor").tonal().icon(icon("server")).on_click(
             move |_, _, cx| {
                 model.update(cx, |model, cx| model.open_subsonic_form(None, cx));
+            },
+        )
+    };
+    let add_jellyfin = {
+        let model = model.clone();
+        Button::new("sources-add-jellyfin", "Agregar Jellyfin").tonal().icon(icon("server")).on_click(
+            move |_, _, cx| {
+                model.update(cx, |model, cx| model.open_jellyfin_form(None, cx));
             },
         )
     };
@@ -1224,8 +2058,10 @@ fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             )
         })
         .child(div().id("sources-scroll").max_h(px(430.)).overflow_y_scroll().child(cards))
+        .child(external_section(model, &s, cx))
         .action(add_folder)
         .action(add_server)
+        .action(add_jellyfin)
         .action(Button::new("sources-close", "Listo").filled().on_click(close(model)))
         .into_any_element()
 }
@@ -1251,6 +2087,8 @@ fn source_card(
                 .filter(|songs| *songs > 0)
                 .map(songs_text),
             (KIND_SUBSONIC, Some(SourceSettings::Subsonic(kept))) => Some(kept.base_url.clone()),
+            (KIND_JELLYFIN, Some(SourceSettings::Jellyfin(kept))) => Some(kept.base_url.clone()),
+            (KIND_EXTERNAL, _) => Some("Adaptador externo".to_string()),
             (_, _) if row.built_in => Some(
                 if state.account.signed_in { "con tu cuenta" } else { "sin cuenta" }.to_string(),
             ),
@@ -1278,7 +2116,7 @@ fn source_card(
     };
     let subtitle_icon = match row.kind.as_str() {
         KIND_LOCAL => "folder",
-        KIND_SUBSONIC => "server",
+        KIND_SUBSONIC | KIND_JELLYFIN | KIND_EXTERNAL => "server",
         _ => "music",
     };
     let id = row.id.clone();
@@ -1388,6 +2226,30 @@ fn source_card(
         };
         actions = actions.child(edit);
     }
+    if row.kind == KIND_JELLYFIN {
+        let needs_login = matches!(status, SourceStatus::NeedsLogin);
+        let edit = {
+            let (model, id) = (model.clone(), id.clone());
+            let button = Button::new(eid(format!("source-edit-{id}")), if needs_login { "Iniciar sesión" } else { "Editar" });
+            (if needs_login { button.tonal() } else { button.text() })
+                .on_click(move |_, _, cx| model.update(cx, |model, cx| model.open_jellyfin_form(Some(id.clone()), cx)))
+        };
+        actions = actions.child(edit);
+    }
+    if row.kind == KIND_EXTERNAL {
+        let (model_auth, id_auth) = (model.clone(), id.clone());
+        actions = actions.child(
+            Button::new(eid(format!("source-login-{id}")), "Acceso")
+                .text()
+                .on_click(move |_, _, cx| model_auth.update(cx, |model, cx| model.open_external_auth(&id_auth, cx))),
+        );
+        let (model_logs, id_logs) = (model.clone(), id.clone());
+        actions = actions.child(
+            Button::new(eid(format!("source-logs-{id}")), "Ver registros")
+                .text()
+                .on_click(move |_, _, cx| model_logs.update(cx, |model, cx| model.show_external_logs(&id_logs, cx))),
+        );
+    }
     if row.kind == KIND_LOCAL {
         let button = if scanning {
             let (model, id) = (model.clone(), id.clone());
@@ -1490,7 +2352,8 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let state = model.read(cx);
     let form = &state.sources.form;
-    let (editing, auth, allow_invalid, gain, test, saving) = (
+    let (kind, editing, auth, allow_invalid, gain, test, saving) = (
+        form.kind,
         form.editing.is_some(),
         form.auth,
         form.allow_invalid_certs,
@@ -1501,6 +2364,7 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let (name, url, username, password, api_key) =
         (form.name.clone(), form.url.clone(), form.username.clone(), form.password.clone(), form.api_key.clone());
     let keep_hint = editing && form.has_secret;
+    let jellyfin = kind == FormKind::Jellyfin;
 
     let auth_choice = SegmentedButtons::new(
         "source-auth",
@@ -1615,7 +2479,15 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .child(AnyView::from(name))
         .child(AnyView::from(url))
         .child(div().flex().flex_col().gap(px(6.)).child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Cómo entras")).child(auth_choice))
-        .when(auth == AuthKind::Password, |col| col.child(AnyView::from(username)))
+        .when(jellyfin && auth == AuthKind::ApiKey, |col| {
+            col.child(
+                div()
+                    .type_style(BODY_SMALL)
+                    .text_color(muted(&s))
+                    .child("Recomendada: la clave no expone tu contraseña y sirve para las portadas."),
+            )
+        })
+        .when(auth == AuthKind::Password || jellyfin, |col| col.child(AnyView::from(username)))
         .child(AnyView::from(if auth == AuthKind::Password { password } else { api_key }))
         .when(keep_hint, |col| {
             col.child(
@@ -1627,7 +2499,9 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             "Solo para servidores tuyos con certificado propio.",
             certs.into_any_element(),
         ))
-        .child(setting("Normalizar volumen", "Con ReplayGain, si el servidor lo trae.", gain_choice.into_any_element()))
+        .when(!jellyfin, |col| {
+            col.child(setting("Normalizar volumen", "Con ReplayGain, si el servidor lo trae.", gain_choice.into_any_element()))
+        })
         .when_some(result, |col, result| col.child(result));
 
     let back = {
@@ -1652,18 +2526,450 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     Dialog::new("source-form")
         .on_dismiss(close(model))
         .icon(icon("server"))
-        .title(if editing { "Editar servidor" } else { "Agregar servidor" })
+        .title(if editing {
+            if jellyfin { "Editar servidor Jellyfin" } else { "Editar servidor" }
+        } else if jellyfin {
+            "Agregar servidor Jellyfin"
+        } else {
+            "Agregar servidor"
+        })
         .width(px(520.))
         .child(
             div()
                 .type_style(BODY_MEDIUM)
                 .text_color(muted(&s))
-                .child("Funciona con Navidrome y con cualquier servidor Subsonic. La contraseña se guarda en el llavero del sistema."),
+                .child(if jellyfin {
+                    "Tu música de Jellyfin, con tus portadas. La contraseña o la clave se guarda en el llavero del sistema."
+                } else {
+                    "Funciona con Navidrome y con cualquier servidor Subsonic. La contraseña se guarda en el llavero del sistema."
+                }),
         )
         .child(fields)
         .action(back)
         .action(test_button)
         .action(save)
+        .into_any_element()
+}
+
+/// "Fuentes externas": what an adapter is, the folder that holds them and one card per
+/// discovered adapter. Nothing here runs anything: activating goes through the consent dialog.
+fn external_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement {
+    let (summaries, loading, busy) = {
+        let state = model.read(cx);
+        (state.sources.external.clone(), state.sources.external_loading, state.sources.external_busy.clone())
+    };
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .pt(px(8.))
+        .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child("Fuentes externas"))
+        .child(
+            div()
+                .type_style(BODY_MEDIUM)
+                .text_color(muted(s))
+                .child("Un adaptador es un programa aparte que trae música de otro servicio."),
+        );
+    let buttons = {
+        let (folder_model, refresh_model) = (model.clone(), model.clone());
+        div().flex().items_center().gap(px(8.))
+            .child(
+                Button::new("external-open-folder", "Abrir carpeta")
+                    .tonal()
+                    .icon("folder")
+                    .on_click(move |_, _, cx| folder_model.update(cx, |model, cx| model.open_adapters_folder(cx))),
+            )
+            .child(
+                Button::new("external-refresh", "Actualizar")
+                    .text()
+                    .icon("refresh")
+                    .on_click(move |_, _, cx| refresh_model.update(cx, |model, cx| model.refresh_external(cx))),
+            )
+            .when(loading, |row| {
+                row.child(LoadingIndicator::new().size(px(18.)))
+            })
+    };
+    section = section.child(buttons);
+    if summaries.is_empty() && !loading {
+        section = section.child(
+            div()
+                .type_style(BODY_SMALL)
+                .text_color(muted(s))
+                .child("Todavía no hay adaptadores. Copia la carpeta de uno en «Abrir carpeta»."),
+        );
+    }
+    for summary in &summaries {
+        section = section.child(external_card(model, summary, busy.as_deref() == Some(summary.id.as_str()), s, cx));
+    }
+    section.into_any_element()
+}
+
+/// One discovered adapter: who it is, how it is doing and the one thing to do with it.
+fn external_card(
+    model: &Entity<Model>,
+    summary: &ExternalSummary,
+    busy: bool,
+    s: &Scheme,
+    _cx: &mut App,
+) -> AnyElement {
+    use sources::ExternalState;
+    let state = ExternalState::of(summary);
+    let status_color = match state {
+        ExternalState::Active => s.primary,
+        ExternalState::Invalid(_) | ExternalState::NeedsApproval | ExternalState::Crashed | ExternalState::Disabled => {
+            s.error
+        }
+        ExternalState::Approved | ExternalState::Unverified => muted(s),
+    };
+    let subtitle = match &state {
+        ExternalState::Invalid(_) => None,
+        _ if summary.version.trim().is_empty() => Some(summary.id.clone()),
+        _ => Some(format!("{} · {}", summary.id, summary.version)),
+    };
+    let mut actions = div().flex().items_center().gap(px(4.)).child(div().flex_1());
+    let id = summary.id.clone();
+    match &state {
+        ExternalState::Invalid(_) => {}
+        ExternalState::NeedsApproval => {
+            let (model, id) = (model.clone(), id.clone());
+            actions = actions.child(
+                Button::new(eid(format!("external-approve-{id}")), "Revisar y aprobar")
+                    .tonal()
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.open_consent(&id, cx))),
+            );
+        }
+        ExternalState::Disabled => {
+            let (model, id) = (model.clone(), id.clone());
+            actions = actions.child(
+                Button::new(eid(format!("external-reactivate-{id}")), if busy { "Reactivando…" } else { "Reactivar" })
+                    .tonal()
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.reactivate_external(&id, cx))),
+            );
+        }
+        ExternalState::Active | ExternalState::Crashed | ExternalState::Approved => {
+            let (logs_model, logs_id) = (model.clone(), id.clone());
+            actions = actions.child(
+                Button::new(eid(format!("external-logs-{id}")), "Ver registros")
+                    .text()
+                    .on_click(move |_, _, cx| logs_model.update(cx, |model, cx| model.show_external_logs(&logs_id, cx))),
+            );
+            if matches!(state, ExternalState::Active | ExternalState::Crashed) {
+                let (auth_model, auth_id) = (model.clone(), id.clone());
+                actions = actions.child(
+                    Button::new(eid(format!("external-auth-{id}")), "Acceso")
+                        .text()
+                        .on_click(move |_, _, cx| auth_model.update(cx, |model, cx| model.open_external_auth(&auth_id, cx))),
+                );
+            }
+            if matches!(state, ExternalState::Approved) {
+                let (start_model, start_id) = (model.clone(), id.clone());
+                actions = actions.child(
+                    Button::new(eid(format!("external-start-{id}")), "Activar")
+                        .tonal()
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| start_model.update(cx, |model, cx| model.reactivate_external(&start_id, cx))),
+                );
+            }
+        }
+        ExternalState::Unverified => {
+            let (model, id) = (model.clone(), id.clone());
+            actions = actions.child(
+                Button::new(eid(format!("external-activate-{id}")), if busy { "Activando…" } else { "Activar" })
+                    .tonal()
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.open_consent(&id, cx))),
+            );
+        }
+    }
+    if busy {
+        actions = actions.child(LoadingIndicator::new().size(px(18.)));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .p(px(16.))
+        .rounded(px(20.))
+        .bg(s.surface_container)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .flex_col()
+                        .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child(summary.name.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .type_style(BODY_SMALL)
+                                .truncate()
+                                .child(div().text_color(status_color).child(state.text()))
+                                .when_some(subtitle, |line, subtitle| {
+                                    line.child(div().text_color(muted(s)).child(format!(" · {subtitle}")))
+                                }),
+                        ),
+                ),
+        )
+        .child(actions)
+        .into_any_element()
+}
+
+/// The consent dialog: what the adapter is and the warning that it is third-party code, with a
+/// switch that enables "Activar". Nothing runs until the user confirms.
+fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let (request, ack, busy) = {
+        let state = model.read(cx);
+        let Some(request) = state.sources.consent.clone() else {
+            return list_dialog(model, cx);
+        };
+        (request, state.sources.consent_ack, state.sources.consent_busy)
+    };
+    let capabilities = if request.capabilities.is_empty() {
+        "sin capacidades declaradas".to_string()
+    } else {
+        request.capabilities.join(", ")
+    };
+    let mut permissions = Vec::new();
+    if !request.network_hosts.is_empty() {
+        permissions.push(format!("Red: {}", request.network_hosts.join(", ")));
+    }
+    if request.allow_local_file_audio {
+        permissions.push("Puede leer archivos de audio locales".to_string());
+    }
+    if request.allow_browser_open {
+        permissions.push("Puede pedir abrir el navegador".to_string());
+    }
+    let permissions = if permissions.is_empty() { "sin permisos especiales".to_string() } else { permissions.join(" · ") };
+
+    let line = |label: &str, value: String| {
+        div()
+            .flex()
+            .gap(px(8.))
+            .type_style(BODY_MEDIUM)
+            .child(div().text_color(muted(&s)).child(label.to_string()))
+            .child(div().text_color(s.on_surface).child(value))
+    };
+    let ack_switch = {
+        let model = model.clone();
+        Switch::new("external-consent-ack", ack).on_toggle(move |on, _, cx| {
+            model.update(cx, |model, cx| {
+                model.sources.consent_ack = on;
+                cx.notify();
+            });
+        })
+    };
+    let cancel = {
+        let model = model.clone();
+        Button::new("external-consent-cancel", "Cancelar")
+            .disabled(busy)
+            .on_click(move |_, _, cx| model.update(cx, |model, cx| model.close_consent(cx)))
+    };
+    let activate = {
+        let model = model.clone();
+        Button::new("external-consent-ok", if busy { "Activando…" } else { "Activar" })
+            .filled()
+            .disabled(!ack || busy)
+            .on_click(move |_, _, cx| model.update(cx, |model, cx| model.approve_and_activate(cx)))
+    };
+
+    Dialog::new("external-consent")
+        .icon(icon("server"))
+        .title(format!("Activar «{}»", request.name))
+        .width(px(520.))
+        .child(
+            div()
+                .p(px(12.))
+                .rounded(px(16.))
+                .bg(s.error_container)
+                .child(div().type_style(BODY_MEDIUM).text_color(s.on_error_container).child(request.warning_es().to_string())),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(line("Nombre: ", format!("{} ({})", request.name, request.provider_id)))
+                .child(line("Versión: ", if request.version.trim().is_empty() { "desconocida".to_string() } else { request.version.clone() }))
+                .child(line("Carpeta: ", request.directory.to_string_lossy().into_owned()))
+                .child(line("Programa (sha256): ", sources::short_hash(&request.executable_hash)))
+                .child(line("Hace: ", capabilities))
+                .child(line("Permisos: ", permissions)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(div().flex_1().type_style(BODY_MEDIUM).text_color(s.on_surface).child("Entiendo y confío en este adaptador"))
+                .child(ack_switch),
+        )
+        .action(cancel)
+        .action(activate)
+        .into_any_element()
+}
+
+/// "Ver registros": the last bytes of the adapter's `stderr`, selectable and read-only.
+fn logs_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let (logs, loading, field) = {
+        let state = model.read(cx);
+        (state.sources.logs.clone(), state.sources.logs_loading, state.sources.logs_field.clone())
+    };
+    let title = match &logs {
+        Some((id, _)) => format!("Registros de «{id}»"),
+        None => "Registros del adaptador".to_string(),
+    };
+    let body: AnyElement = if loading {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(LoadingIndicator::new().size(px(20.)))
+            .child(div().type_style(BODY_MEDIUM).text_color(muted(&s)).child("Leyendo registros…"))
+            .into_any_element()
+    } else {
+        AnyView::from(field).into_any_element()
+    };
+    let close = {
+        let model = model.clone();
+        Button::new("external-logs-close", "Cerrar")
+            .filled()
+            .on_click(move |_, _, cx| model.update(cx, |model, cx| model.close_external_logs(cx)))
+    };
+    Dialog::new("external-logs")
+        .icon(icon("server"))
+        .title(title)
+        .width(px(560.))
+        .child(body)
+        .action(close)
+        .into_any_element()
+}
+
+/// The guided login of an external adapter: the adapter asks, the app shows.
+fn auth_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let (auth, secret_field, plain_field) = {
+        let state = model.read(cx);
+        let Some(auth) = state.sources.external_auth.clone() else {
+            return list_dialog(model, cx);
+        };
+        (auth, state.sources.auth_secret.clone(), state.sources.auth_plain.clone())
+    };
+
+    let status_line = match auth.signed_in {
+        Some(true) => div().type_style(BODY_MEDIUM).text_color(s.primary).child("Sesión iniciada."),
+        Some(false) => div().type_style(BODY_MEDIUM).text_color(muted(&s)).child("Sin sesión en el adaptador."),
+        None => div().type_style(BODY_MEDIUM).text_color(muted(&s)).child("Preguntando al adaptador…"),
+    };
+    let mut body = div().flex().flex_col().gap(px(12.)).child(status_line);
+    if auth.busy {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(LoadingIndicator::new().size(px(20.)))
+                .child(div().type_style(BODY_MEDIUM).text_color(muted(&s)).child("Hablando con el adaptador…")),
+        );
+    }
+    if let Some(error) = auth.error.clone() {
+        body = body.child(
+            div()
+                .p(px(12.))
+                .rounded(px(16.))
+                .bg(s.error_container)
+                .child(div().type_style(BODY_MEDIUM).text_color(s.on_error_container).child(error)),
+        );
+    }
+    if auth.done {
+        body = body.child(
+            div()
+                .type_style(BODY_MEDIUM)
+                .text_color(muted(&s))
+                .child("Listo. Puedes cerrar este diálogo."),
+        );
+    } else if let Some(url) = auth.open_url.clone() {
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .type_style(BODY_MEDIUM)
+                        .text_color(s.on_surface)
+                        .child("Este adaptador pide entrar desde su página. Ábrela tú:"),
+                )
+                .child(div().type_style(BODY_SMALL).text_color(muted(&s)).child(url.clone())),
+        );
+        if auth.allow_browser_open {
+            let model = model.clone();
+            body = body.child(
+                Button::new("external-auth-open", "Abrir en el navegador")
+                    .tonal()
+                    .disabled(auth.busy)
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.open_auth_url(cx))),
+            );
+        }
+        // After opening the page the user comes back and continues here.
+        let model = model.clone();
+        body = body.child(
+            Button::new("external-auth-next", "Ya entré, seguir")
+                .text()
+                .disabled(auth.busy)
+                .on_click(move |_, _, cx| model.update(cx, |model, cx| model.external_start_login(cx))),
+        );
+    } else if !auth.field_key.is_empty() {
+        body = body.child(AnyView::from(if auth.field_secret { secret_field } else { plain_field }));
+        let model = model.clone();
+        body = body.child(
+            Button::new("external-auth-send", "Continuar")
+                .filled()
+                .disabled(auth.busy)
+                .on_click(move |_, _, cx| model.update(cx, |model, cx| model.external_submit_field(cx))),
+        );
+    } else if !auth.busy {
+        let (start_model, logout_model) = (model.clone(), model.clone());
+        body = body.child(
+            div().flex().items_center().gap(px(8.))
+                .child(
+                    Button::new("external-auth-start", "Empezar")
+                        .tonal()
+                        .on_click(move |_, _, cx| start_model.update(cx, |model, cx| model.external_start_login(cx))),
+                )
+                .when(auth.signed_in == Some(true), |row| {
+                    row.child(
+                        Button::new("external-auth-logout", "Cerrar sesión")
+                            .text()
+                            .on_click(move |_, _, cx| {
+                                logout_model.update(cx, |model, cx| model.external_logout(cx))
+                            }),
+                    )
+                }),
+        );
+    }
+
+    let close = {
+        let model = model.clone();
+        Button::new("external-auth-close", "Cerrar").on_click(move |_, _, cx| {
+            model.update(cx, |model, cx| model.close_external_auth(cx))
+        })
+    };
+    Dialog::new("external-auth")
+        .icon(icon("server"))
+        .title(format!("Acceso de «{}»", auth.name))
+        .width(px(520.))
+        .child(body)
+        .action(close)
         .into_any_element()
 }
 
@@ -1757,7 +3063,42 @@ mod tests {
     fn the_built_kind_follows_the_handle() {
         // `Built` has no constructor outside the providers: the kind comes from the local handle.
         let unusable = providers::UnusableSource::new("casa", KIND_SUBSONIC, "Casa", ProviderStatus::SignedOut);
-        let built = Built { provider: Arc::new(unusable), subsonic: None, local: None };
+        let built = Built { provider: Arc::new(unusable), subsonic: None, jellyfin: None, external: None, local: None };
         assert_eq!(built_kind(&built), KIND_SUBSONIC);
+    }
+
+    #[test]
+    fn the_jellyfin_server_says_its_name_and_version() {
+        let jelly = play_jellyfin::ServerInfo { name: "Jellyfin Server".into(), version: Some("10.10.3".into()) };
+        assert_eq!(jellyfin_server_text(&jelly), "Conectado a Jellyfin Server 10.10.3");
+        let unnamed = play_jellyfin::ServerInfo { name: "  ".into(), version: Some("10.10.3".into()) };
+        assert_eq!(jellyfin_server_text(&unnamed), "Conectado al servidor");
+        let unversioned = play_jellyfin::ServerInfo { name: "Jellyfin Server".into(), version: None };
+        assert_eq!(jellyfin_server_text(&unversioned), "Conectado a Jellyfin Server");
+    }
+
+    #[test]
+    fn external_failures_read_as_short_spanish_sentences() {
+        use play_external::{ExternalError, RpcError};
+        assert_eq!(
+            external_error_text(&ExternalError::ConsentRequired),
+            "Falta aprobar este adaptador antes de usarlo."
+        );
+        assert!(external_error_text(&ExternalError::HashChanged).contains("apruébalo de nuevo"));
+        assert!(external_error_text(&ExternalError::Disabled).contains("desactivado"));
+        assert_eq!(external_error_text(&ExternalError::Invalid("x".into())), "El adaptador no es válido.");
+        assert_eq!(
+            external_error_text(&ExternalError::Adapter(RpcError::new(1001, "unauthorized"))),
+            "Falta iniciar sesión."
+        );
+        // No technical detail leaks into the sentence.
+        for error in [
+            ExternalError::Unavailable("todo: /tmp/x (hash abc)".into()),
+            ExternalError::Network("dns: 1.2.3.4".into()),
+            ExternalError::Invalid("C:\\adapter\\x".into()),
+        ] {
+            let text = external_error_text(&error);
+            assert!(!text.contains("/tmp") && !text.contains("abc") && !text.contains("1.2.3.4"), "{text}");
+        }
     }
 }
