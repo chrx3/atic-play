@@ -1134,6 +1134,8 @@ impl NowPlaying {
                     if key != "enter" && key != "space" {
                         return;
                     }
+                    // Stopping here matters: Espacio is also the play/pause key of the window, so
+                    // without this the focused row would both seek and toggle playback.
                     cx.stop_propagation();
                     view.seek_to_row(index, cx);
                 }))

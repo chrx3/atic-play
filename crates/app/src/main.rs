@@ -79,9 +79,8 @@ use std::time::Duration;
 use gpui::{
     AnyView, App, AppContext as _, Application, Bounds, Context, Entity, Focusable as _,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
-    StyleRefinement, Styled,
-    Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, canvas,
-    div, point, prelude::FluentBuilder as _, px, size,
+    StyleRefinement, Styled, Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowOptions, canvas, deferred, div, point, prelude::FluentBuilder as _, px, size,
 };
 use play_provider::ResolveCache;
 use gpui_m3::{
@@ -984,15 +983,27 @@ impl Render for Shell {
                 )
             })
             .when_some(toast, |d, (text, generation)| {
+                // In the overlay, above the sheets (which paint at priority 1): the "Reproduciendo"
+                // sheet used to cover it. The width is capped so a long text wraps instead of
+                // stretching across the window.
                 d.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(BAND + 8.))
-                        .flex()
-                        .justify_center()
-                        .child(Toast::new(("toast", generation), text)),
+                    deferred(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(BAND + 8.))
+                            .flex()
+                            .justify_center()
+                            .px(px(16.))
+                            .child(
+                                div().w_full().max_w(px(560.)).child(Toast::new(
+                                    ("toast", generation),
+                                    text,
+                                )),
+                            ),
+                    )
+                    .with_priority(2),
                 )
             })
             .when_some(account_dialog, |d, dialog| d.child(dialog))
@@ -1166,20 +1177,19 @@ fn main() {
                 _ => WindowBounds::Windowed(bounds),
             };
             let volume = settings::volume();
-            let handle = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(window_bounds),
-                        display_id,
-                        titlebar: Some(TitlebarOptions {
-                            title: Some("Atic Play".into()),
-                            ..Default::default()
-                        }),
-                        app_id: Some("atic-play".into()),
-                        window_min_size: Some(min_size),
+            let handle = match cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(window_bounds),
+                    display_id,
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Atic Play".into()),
                         ..Default::default()
-                    },
-                    move |window, cx| {
+                    }),
+                    app_id: Some("atic-play".into()),
+                    window_min_size: Some(min_size),
+                    ..Default::default()
+                },
+                move |window, cx| {
                         // The theme follows Windows until the user picks one.
                         let system_dark = matches!(
                             window.appearance(),
@@ -1222,14 +1232,20 @@ fn main() {
                         shell.update(cx, |shell, cx| shell.apply_open(dev::open(), cx));
                         shell
                     },
-                )
-                .expect("no se pudo abrir la ventana");
-            handle
-                .update(cx, |_, window, cx| {
-                    set_window_icon(window);
-                    cx.activate(true);
-                })
-                .expect("la ventana se cerró al abrirse");
+                ) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        log::error!("could not open the window: {err}");
+                        cx.quit();
+                        return;
+                    }
+                };
+            if let Err(err) = handle.update(cx, |_, window, cx| {
+                set_window_icon(window);
+                cx.activate(true);
+            }) {
+                log::error!("the window closed while opening: {err}");
+            }
 
             // One window: when it really closes (the red button only hides it while the app is
             // meant to stay) there is nothing left to show, so the app goes with it.

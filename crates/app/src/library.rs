@@ -238,6 +238,16 @@ impl Library {
     fn is_idle(&self, source: &str, tab: LibTab) -> bool {
         self.lists.get(source).is_none_or(|lists| lists.state(tab).is_idle())
     }
+
+    /// Whether the heart may change the liked songs of the source that owns `track_id` right now:
+    /// only once that list is loaded. Before that the heart starts the load and says so instead
+    /// of changing nothing (see [`Model::toggle_like`]).
+    pub fn liked_ready(&self, track_id: &str) -> bool {
+        ids::provider_of(track_id)
+            .and_then(|owner| self.lists.get(owner))
+            .and_then(|lists| lists.liked.ready())
+            .is_some()
+    }
 }
 
 /// [`Load`] without the value, so the five lists can be asked in one match.
@@ -574,6 +584,16 @@ impl Model {
         }
         let was_liked = self.is_liked(&track.id);
         let liked = !was_liked;
+        // The liked list is still on its way (or never asked for, after a fresh login or a new
+        // source): start the load and say so instead of a heart that changes nothing.
+        if !self.library.liked_ready(&track.id) {
+            if let Some(owner) = ids::provider_of(&track.id) {
+                self.library_load(owner, LibTab::Liked, cx);
+            }
+            self.say("Tus Me gusta aún se están cargando…", cx);
+            cx.notify();
+            return;
+        }
         self.apply_like(&track, liked);
         cx.notify();
         let hub = self.hub.clone();
@@ -1105,6 +1125,24 @@ mod tests {
         assert_eq!(library.latest.get(&("ytm".to_string(), 0)), None);
         assert!(!library.is_idle("casa", LibTab::Liked));
         assert_eq!(library.counter, 7);
+    }
+
+    #[test]
+    fn the_heart_waits_until_the_liked_list_is_loaded() {
+        let mut library = Library::new(None);
+        // Nothing loaded yet (fresh login, new source): the heart must not change anything.
+        assert!(!library.liked_ready("ytm:a"));
+        library.lists.entry("ytm".to_string()).or_default().liked = Load::Loading;
+        assert!(!library.liked_ready("ytm:a"));
+        // Another source loading does not count for this song's owner.
+        library.lists.entry("casa".to_string()).or_default().liked =
+            Load::Ready(Arc::new(Vec::new()));
+        assert!(!library.liked_ready("ytm:a"));
+        assert!(library.liked_ready("casa:s1"));
+        // Once loaded, the heart may change it.
+        library.lists.entry("ytm".to_string()).or_default().liked =
+            Load::Ready(Arc::new(Vec::new()));
+        assert!(library.liked_ready("ytm:a"));
     }
 
     #[test]

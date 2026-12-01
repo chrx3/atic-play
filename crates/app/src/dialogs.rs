@@ -658,7 +658,9 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-/// A title with what it does under it, and its control at the end.
+/// A title with what it does under it, and its control at the end. The texts shrink with the
+/// dialog (and the help wraps in the room that is left) while the control keeps its size, so a
+/// long help never pushes the switch out of the dialog.
 fn pref_row(s: &gpui_m3::Scheme, title: &'static str, help: &'static str, control: impl IntoElement) -> AnyElement {
     div()
         .flex()
@@ -668,12 +670,13 @@ fn pref_row(s: &gpui_m3::Scheme, title: &'static str, help: &'static str, contro
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .child(div().text_size(px(13.)).text_color(s.on_surface).child(title))
                 .child(div().text_size(px(11.5)).text_color(s.on_surface_variant).child(help)),
         )
-        .child(control)
+        .child(div().flex_shrink_0().child(control))
         .into_any_element()
 }
 

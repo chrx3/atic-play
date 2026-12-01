@@ -46,26 +46,30 @@ pub fn init(cx: &mut App) {
         });
     });
     cx.on_action(|_: &MinimizeWindow, cx| {
-        let Some(window) = cx.active_window() else {
-            return;
-        };
-        window
-            .update(cx, |_, window, _| window.minimize_window())
-            .ok();
+        // Like `CloseWindow` above: the action runs while its window is being updated, so the
+        // window is touched afterwards.
+        cx.defer(|cx| {
+            let Some(window) = cx.active_window() else {
+                return;
+            };
+            window.update(cx, |_, window, _| window.minimize_window()).ok();
+        });
     });
     cx.on_action(|_: &ZoomWindow, cx| {
-        let Some(window) = cx.active_window() else {
-            return;
-        };
-        window.update(cx, |_, window, _| window.zoom_window()).ok();
+        cx.defer(|cx| {
+            let Some(window) = cx.active_window() else {
+                return;
+            };
+            window.update(cx, |_, window, _| window.zoom_window()).ok();
+        });
     });
     cx.on_action(|_: &Fullscreen, cx| {
-        let Some(window) = cx.active_window() else {
-            return;
-        };
-        window
-            .update(cx, |_, window, _| window.toggle_fullscreen())
-            .ok();
+        cx.defer(|cx| {
+            let Some(window) = cx.active_window() else {
+                return;
+            };
+            window.update(cx, |_, window, _| window.toggle_fullscreen()).ok();
+        });
     });
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());

@@ -25,7 +25,7 @@ use gpui_m3::{
     SegmentedButtons, Switch, TextField, TextFieldEvent, Theme,
     theme::type_scale::{BODY_MEDIUM, BODY_SMALL, LABEL_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
 };
-use play_local::{LocalLibrary, ScanPhase, ScanReport};
+use play_local::{LibraryWatcher, LocalLibrary, ScanPhase, ScanReport, WatchEvent};
 use play_provider::{Prefs, ProviderError, Quality};
 use play_subsonic::{ServerInfo, SubsonicProvider};
 
@@ -40,6 +40,9 @@ use crate::sources::{
 
 /// How often the sheet reads the progress of a scan.
 const SCAN_POLL: Duration = Duration::from_millis(250);
+
+/// How often the app picks up what the folder watchers saw.
+const WATCH_POLL: Duration = Duration::from_millis(500);
 
 /// The name the first folder gives to the local library.
 const LOCAL_NAME: &str = "Biblioteca local";
@@ -108,8 +111,11 @@ pub struct SourcesState {
     /// What each provider said the last time it was asked (on a background thread).
     pub status: HashMap<String, SourceStatus>,
     pub scans: HashMap<String, ScanState>,
-    /// What the last scan of each local library found, as a sentence.
+    /// What each finished scan found, as a sentence.
     pub reports: HashMap<String, String>,
+    /// The folder watcher of each local source, while it runs. Dropping one stops its thread:
+    /// a source never has two, and removing or turning off the source drops its watcher.
+    watchers: HashMap<String, LibraryWatcher>,
     /// The sources are still being built after the app opened.
     pub loading: bool,
     /// The source waiting for a second click on "Quitar".
@@ -154,6 +160,7 @@ impl SourcesState {
             status: HashMap::new(),
             scans: HashMap::new(),
             reports: HashMap::new(),
+            watchers: HashMap::new(),
             loading: false,
             removing: None,
             replay_gain: settings::replay_gain(),
@@ -246,6 +253,12 @@ pub fn server_text(info: &ServerInfo) -> String {
         text.push_str(" (OpenSubsonic)");
     }
     text
+}
+
+/// Whether a source may be watched for changes on the disk: a local folder source, enabled and
+/// built, with no watcher running yet. Pure so the rule can be tested.
+fn may_watch(kind: Option<&str>, enabled: bool, built: bool, watching: bool) -> bool {
+    kind == Some(KIND_LOCAL) && enabled && built && !watching
 }
 
 /// Why the test failed, in words that say what to change.
@@ -351,6 +364,26 @@ impl Model {
         self.hub = Arc::new(providers::hub_in_order(list, &self.prefs));
         let names: Vec<String> = self.hub.infos().into_iter().map(|info| info.id).collect();
         log::info!("music sources: {}", names.join(", "));
+        // Sources that left or were turned off stop being watched; the ones that stay keep the
+        // watcher they have (at most one per source, started after their rescan).
+        let stale: Vec<String> = self
+            .sources
+            .watchers
+            .keys()
+            .filter(|id| {
+                let kind = self.sources.config(id).map(|config| config.kind());
+                !may_watch(
+                    kind,
+                    sources::is_enabled(&self.prefs, id),
+                    self.sources.local_library(id).is_some(),
+                    false,
+                )
+            })
+            .cloned()
+            .collect();
+        for id in stale {
+            self.sources.watchers.remove(&id);
+        }
         if catalog_before != providers::catalog_provider(&self.hub).ok() {
             self.refresh_home(cx);
         }
@@ -424,6 +457,7 @@ impl Model {
         if enabled && kind == KIND_LOCAL {
             self.rescan_local(id, cx);
         } else if !enabled {
+            self.sources.watchers.remove(id);
             self.cancel_scan(id);
         }
     }
@@ -456,6 +490,7 @@ impl Model {
         self.cancel_scan(id);
         self.sources.configs.retain(|other| other.id != id);
         self.sources.built.remove(id);
+        self.sources.watchers.remove(id);
         self.sources.status.remove(id);
         self.sources.reports.remove(id);
         settings::save_sources(&self.sources.configs);
@@ -592,17 +627,35 @@ impl Model {
         self.sources.reports.remove(id);
         cx.notify();
 
-        let job = {
-            let counters = counters.clone();
-            cx.background_spawn(async move {
-                library.rescan(&cancel, &mut |progress| {
-                    counters.done.store(progress.done, Ordering::Relaxed);
-                    let total = if matches!(progress.phase, ScanPhase::Reading) { progress.total } else { 0 };
-                    counters.total.store(total, Ordering::Relaxed);
-                })
-            })
-        };
         let poll_id = id.to_string();
+        let answers = {
+            let counters = counters.clone();
+            // A dedicated thread, not the background executor: a rescan reads the disk and the
+            // tags for minutes, and must not hold one of its workers. Progress and cancellation
+            // still go through the same `AtomicBool` and counters the sheet reads.
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let result = std::thread::Builder::new()
+                .name(format!("local-rescan-{id}"))
+                .spawn(move || {
+                    let result = library.rescan(&cancel, &mut |progress| {
+                        counters.done.store(progress.done, Ordering::Relaxed);
+                        let total =
+                            if matches!(progress.phase, ScanPhase::Reading) { progress.total } else { 0 };
+                        counters.total.store(total, Ordering::Relaxed);
+                    });
+                    let _ = sender.send(result);
+                });
+            if result.is_err() {
+                log::warn!("local library {id}: the rescan thread could not start");
+                self.sources.scans.remove(&poll_id);
+                self.sources
+                    .reports
+                    .insert(poll_id, "No se pudo iniciar el escaneo".into());
+                cx.notify();
+                return;
+            }
+            receiver
+        };
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(SCAN_POLL).await;
@@ -610,8 +663,27 @@ impl Model {
                     Some(scan) if scan.generation == generation => {
                         scan.done = counters.done.load(Ordering::Relaxed);
                         scan.total = counters.total.load(Ordering::Relaxed);
-                        cx.notify();
-                        true
+                        match answers.try_recv() {
+                            Ok(result) => {
+                                model.scan_finished(&poll_id, generation, result, cx);
+                                false
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                cx.notify();
+                                true
+                            }
+                            // The thread died without answering: stop waiting instead of polling
+                            // forever.
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                model.sources.scans.remove(&poll_id);
+                                model.sources.reports.insert(
+                                    poll_id.clone(),
+                                    "El escaneo se interrumpió".into(),
+                                );
+                                cx.notify();
+                                false
+                            }
+                        }
                     }
                     _ => false,
                 });
@@ -619,12 +691,6 @@ impl Model {
                     break;
                 }
             }
-        })
-        .detach();
-        let id = id.to_string();
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            this.update(cx, |model, cx| model.scan_finished(&id, generation, result, cx)).ok();
         })
         .detach();
     }
@@ -655,6 +721,86 @@ impl Model {
             Err(error) => error.to_string(),
         };
         self.sources.reports.insert(id.to_string(), text);
+        self.source_content_changed(id, cx);
+        self.refresh_source_status(cx);
+        self.start_watcher(id, cx);
+        cx.notify();
+    }
+
+    /// Starts watching the folders of a local source once its rescan is done, so files added,
+    /// removed or renamed rescan by themselves. At most one watcher per source: starting it again
+    /// is a no-op, and the watcher only runs while the source is local, enabled and built.
+    fn start_watcher(&mut self, id: &str, cx: &mut Context<Self>) {
+        let kind = self.sources.config(id).map(|config| config.kind());
+        if !may_watch(
+            kind,
+            sources::is_enabled(&self.prefs, id),
+            self.sources.local_library(id).is_some(),
+            self.sources.watchers.contains_key(id),
+        ) {
+            return;
+        }
+        let Some(library) = self.sources.local_library(id) else {
+            return;
+        };
+        // The callback runs on the watcher's thread, where there is no `cx`: it hands the events
+        // over through a channel and a timer task picks them up on the UI thread.
+        let (sender, events) = std::sync::mpsc::channel();
+        let watcher = library.watch(move |event| {
+            let _ = sender.send(event);
+        });
+        if !watcher.is_active() {
+            log::warn!("local library {id}: the folder watcher could not start");
+            return;
+        }
+        self.sources.watchers.insert(id.to_string(), watcher);
+        let watched = id.to_string();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(WATCH_POLL).await;
+                let running = this.update(cx, |model, cx| {
+                    if !model.sources.watchers.contains_key(&watched) {
+                        return false;
+                    }
+                    let mut stopped: Option<String> = None;
+                    while let Ok(event) = events.try_recv() {
+                        match event {
+                            WatchEvent::Rescanned(report) => {
+                                model.watch_rescanned(&watched, &report, cx);
+                            }
+                            WatchEvent::Stopped(message) => stopped = Some(message),
+                        }
+                    }
+                    if let Some(message) = stopped {
+                        log::warn!("local library {watched}: watching stopped: {message}");
+                        model.sources.watchers.remove(&watched);
+                        model.sources.reports.insert(watched.clone(), message);
+                        model.refresh_source_status(cx);
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// What a folder watcher found: the lists of that source load again, like after a manual
+    /// scan, and the sheet says what changed.
+    fn watch_rescanned(&mut self, id: &str, report: &ScanReport, cx: &mut Context<Self>) {
+        log::info!(
+            "local library {id}: watcher rescan: {} added, {} updated, {} removed, {} failed",
+            report.added,
+            report.updated,
+            report.removed,
+            report.failed.len()
+        );
+        let songs = self.sources.local_library(id).map_or(0, |library| library.stats().tracks);
+        self.sources.reports.insert(id.to_string(), scan_summary(report, songs));
         self.source_content_changed(id, cx);
         self.refresh_source_status(cx);
         cx.notify();
@@ -1591,6 +1737,20 @@ mod tests {
         assert_eq!(plural(2, "archivo"), "2 archivos");
         assert_eq!(songs_text(0), "0 canciones");
         assert_eq!(songs_text(1), "1 canción");
+    }
+
+    #[test]
+    fn only_an_enabled_local_library_without_a_watcher_is_watched() {
+        // A local source, enabled and built, with no watcher yet: watch it.
+        assert!(may_watch(Some(KIND_LOCAL), true, true, false));
+        // A second watcher never starts while one runs.
+        assert!(!may_watch(Some(KIND_LOCAL), true, true, true));
+        // Turned off, removed (no kind) or not built yet: nothing to watch.
+        assert!(!may_watch(Some(KIND_LOCAL), false, true, false));
+        assert!(!may_watch(None, true, true, false));
+        assert!(!may_watch(Some(KIND_LOCAL), true, false, false));
+        // A server is never watched: it has no folders.
+        assert!(!may_watch(Some(KIND_SUBSONIC), true, true, false));
     }
 
     #[test]

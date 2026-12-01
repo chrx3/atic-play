@@ -228,6 +228,12 @@ impl Provider for SubsonicProvider {
         }
         match (shelves.is_empty(), first_error) {
             (true, Some(error)) => Err(error),
+            (false, Some(error)) => {
+                // A shelf that failed does not hide the ones that loaded: the start page shows
+                // the rest, and says so in the log instead of failing the whole home.
+                log::warn!("home: some shelves failed to load ({error}); showing the rest");
+                Ok(shelves)
+            }
             _ => Ok(shelves),
         }
     }
