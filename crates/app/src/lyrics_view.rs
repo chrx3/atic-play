@@ -203,6 +203,17 @@ pub fn dot_fill(progress: f32, dot: usize) -> f32 {
     (progress * 3. - dot as f32).clamp(0., 1.)
 }
 
+/// How far ahead of the clock the lyrics run (seconds). A line has to be lit when it is heard,
+/// but the clock counts what the device has taken, not what has come out of the speakers, it
+/// reaches the screen up to a tick late, and a line takes a moment to light up. Apple Music
+/// leads the voice by about this much too.
+pub const LEAD_SECS: f32 = 0.35;
+
+/// The position the lyrics follow for a position of the clock: a little ahead of it.
+pub fn lyrics_time(position: f32) -> f32 {
+    position + LEAD_SECS
+}
+
 /// The song's position between two readings of the clock, which comes a bit more than ten times
 /// a second: the last reading plus what has passed since, while it plays (never more than a
 /// couple of ticks, in case the clock stalls).
@@ -870,6 +881,17 @@ mod tests {
         assert!((word_fill(&words[0], mid) - 0.5).abs() < 1e-5);
         assert_eq!(word_fill(&words[0], 1.), 1.);
         assert_eq!(word_fill(&words[1], 1.), 1.);
+    }
+
+    #[test]
+    fn the_lyrics_run_a_little_ahead_of_the_clock() {
+        // Row 0 is the intro gap, row 1 the first line, which starts at 5 s.
+        let rows = build_rows(&[line(5., "one"), line(10., "two")]);
+        // Just before the line starts by the clock, the lyrics already show it...
+        assert_eq!(active_row(&rows, lyrics_time(5. - LEAD_SECS + 0.01)), Some(1));
+        // ...but not earlier than the lead.
+        assert_eq!(active_row(&rows, lyrics_time(5. - LEAD_SECS - 0.01)), Some(0));
+        assert!(LEAD_SECS > 0. && LEAD_SECS < 1.);
     }
 
     #[test]

@@ -30,7 +30,7 @@ use crate::covers::CoverCache;
 use crate::icons::icon;
 use crate::lyrics_view::{
     Flow, Kind, NEXT_OPACITY, Row, Type, active_row, anchor_for, breath, build_rows, dot_fill,
-    extrapolate, row_progress, stack, word_fill,
+    extrapolate, lyrics_time, row_progress, stack, word_fill,
 };
 use crate::model::{Clock, LyricsState, Model, RepeatMode};
 use crate::motion::{CALM, CALM_SECS, CALM_SPLIT, calm_ease};
@@ -924,7 +924,7 @@ impl NowPlaying {
         let text_w = (panel_w - 2. * LYRIC_PAD).round().max(120.);
         let typ = Type::for_width(text_w);
         let clock_secs = self.clock.read(cx).position.max(0.);
-        let position = self.song_position(clock_secs, playing);
+        let position = lyrics_time(self.song_position(clock_secs, playing));
 
         // The rows belong to one set of lyrics (told apart by the address of the shared `Arc`).
         let source = Arc::as_ptr(lyrics) as usize;
