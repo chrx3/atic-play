@@ -7,8 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::consent::{ConsentRequest, ConsentStore, consent_request_of};
 use crate::error::ExternalError;
+use crate::install::InstalledAdapter;
 use crate::manifest::{AdapterManifest, is_valid_adapter_id, resolve_entry, sha256_of};
 use crate::provider_impl::ExternalProvider;
+use crate::sandbox::SandboxMode;
 use crate::supervisor::SupervisedAdapter;
 
 /// One adapter found on disk, never executed by discovery itself.
@@ -31,6 +33,7 @@ pub struct ExternalHost {
     adapters_dir: PathBuf,
     data_root: PathBuf,
     consent: ConsentStore,
+    sandbox: Mutex<SandboxMode>,
     active: Mutex<HashMap<String, Arc<ExternalProvider>>>,
 }
 
@@ -43,8 +46,20 @@ impl ExternalHost {
             adapters_dir: adapters_dir.to_path_buf(),
             data_root: data_root.to_path_buf(),
             consent: ConsentStore::new(consent_file),
+            sandbox: Mutex::new(SandboxMode::Auto),
             active: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Which sandbox mode new activations use (macOS only; a no-op elsewhere).
+    pub fn sandbox_mode(&self) -> SandboxMode {
+        *self.sandbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Changes the sandbox mode for new activations. The user owns this choice: `Off`
+    /// runs the third-party program without the Seatbelt sandbox.
+    pub fn set_sandbox_mode(&self, mode: SandboxMode) {
+        *self.sandbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
     }
 
     pub fn adapters_dir(&self) -> &Path {
@@ -139,6 +154,7 @@ impl ExternalHost {
         }
         let data_dir = self.data_root.join(id);
         let supervised = SupervisedAdapter::new(manifest.clone(), &dir, &data_dir);
+        supervised.set_sandbox_mode(self.sandbox_mode());
         // The first handshake happens now so activation fails loudly when the adapter is broken.
         let provider = ExternalProvider::start(manifest, &dir, supervised)?;
         {
@@ -168,6 +184,44 @@ impl ExternalHost {
     /// The active provider for `id`, if any.
     pub fn active_provider(&self, id: &str) -> Option<Arc<ExternalProvider>> {
         self.active.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(id).cloned()
+    }
+
+    /// Copies an adapter folder into this host's adapters dir. Validates strictly,
+    /// checks the hash and refuses symlinks; never executes or approves anything.
+    pub fn install(&self, src: &Path, overwrite: bool) -> Result<InstalledAdapter, ExternalError> {
+        crate::install::install_from_dir(src, &self.adapters_dir, overwrite)
+    }
+
+    /// Copies an adapter folder into `adapters_dir`. Same as
+    /// [`ExternalHost::install`], without needing a host.
+    pub fn install_from_dir(
+        src: &Path,
+        adapters_dir: &Path,
+        overwrite: bool,
+    ) -> Result<InstalledAdapter, ExternalError> {
+        crate::install::install_from_dir(src, adapters_dir, overwrite)
+    }
+
+    /// Removes an installed adapter and revokes its consent. Stops it first when it
+    /// runs. Never touches anything outside `<adapters_dir>/<id>/`.
+    pub fn uninstall(&self, provider_id: &str) -> Result<(), ExternalError> {
+        if !is_valid_adapter_id(provider_id) {
+            return Err(ExternalError::Invalid("el identificador del adaptador no es válido".into()));
+        }
+        self.deactivate(provider_id);
+        let dir = self.adapters_dir.join(provider_id);
+        // `join` with a validated id cannot escape: still, refuses symlinks at the top.
+        if std::fs::symlink_metadata(&dir).is_ok_and(|kind| kind.file_type().is_symlink()) {
+            return Err(ExternalError::Invalid("la carpeta instalada no es válida".into()));
+        }
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).map_err(|error| {
+                ExternalError::Invalid(format!("no se pudo desinstalar el adaptador ({error})"))
+            })?;
+        }
+        // Forgetting the approval is best-effort: uninstalling already removed the code.
+        let _ = self.consent.revoke(provider_id);
+        Ok(())
     }
 
     fn manifest_and_hash(&self, id: &str) -> Result<(AdapterManifest, PathBuf, String), ExternalError> {

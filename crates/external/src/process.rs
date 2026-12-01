@@ -23,6 +23,7 @@ use crate::error::{ExternalError, RpcError};
 use crate::limits::{MAX_MESSAGE_BYTES, STDERR_RING_BYTES, method, timeout_for};
 use crate::manifest::{AdapterManifest, resolve_entry, sha256_of};
 use crate::proto::{Hello, Incoming, PermissionsInUse, RpcRequest, initialize_params};
+use crate::sandbox::{SandboxMode, private_tmp_for, sandbox_profile};
 
 /// Events the adapter pushes without being asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +56,18 @@ impl AdapterConnection {
         dir: &Path,
         data_dir: &Path,
     ) -> Result<Arc<Self>, ExternalError> {
+        Self::spawn_with_mode(manifest, dir, data_dir, SandboxMode::Auto)
+    }
+
+    /// Spawns the adapter with an explicit [`SandboxMode`], handshakes and returns the
+    /// live connection. The environment and limits are the same either way; the mode
+    /// only decides whether the macOS Seatbelt sandbox wraps the child.
+    pub fn spawn_with_mode(
+        manifest: &AdapterManifest,
+        dir: &Path,
+        data_dir: &Path,
+        mode: SandboxMode,
+    ) -> Result<Arc<Self>, ExternalError> {
         let executable = resolve_entry(dir, &manifest.command).map_err(ExternalError::Invalid)?;
         let declared = manifest.sha256.to_ascii_lowercase();
         let current = sha256_of(&executable).map_err(ExternalError::Invalid)?;
@@ -64,9 +77,53 @@ impl AdapterConnection {
         std::fs::create_dir_all(data_dir)
             .map_err(|error| ExternalError::Invalid(format!("no se pudo crear su carpeta de datos ({error})")))?;
 
-        let mut command = Command::new(&executable);
+        // On macOS the child may run wrapped by `sandbox-exec`; everywhere else (or
+        // with `Off`) it runs directly. Either way the environment below is clean.
+        // Seatbelt matches canonical paths (`/var` is a symlink to `/private/var` on
+        // macOS), so the profile uses canonical dirs.
+        let sandboxed: Option<(PathBuf, Vec<String>, PathBuf)> = {
+            #[cfg(target_os = "macos")]
+            {
+                use std::path::Path as StdPath;
+                let canonical = |path: &StdPath| {
+                    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+                };
+                let tmp = private_tmp_for(data_dir);
+                let tools = crate::sandbox::toolchain_dir().map(|tools| canonical(&tools));
+                let tools_profile =
+                    tools.as_deref().map(|tools| canonical(&crate::sandbox::toolchain_profile_dir(tools)));
+                let profile = sandbox_profile(
+                    &canonical(dir),
+                    &canonical(data_dir),
+                    &canonical(&tmp),
+                    &manifest.permissions.network_hosts,
+                    tools_profile.as_deref(),
+                );
+                crate::sandbox::sandbox_wrap(mode, &executable, &manifest.args, &profile)
+                    .map(|(binary, argv)| (binary, argv, tmp))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = mode;
+                None
+            }
+        };
+        let (mut command, sandbox_tmp): (Command, Option<PathBuf>) = match sandboxed {
+            Some((binary, argv, tmp)) => {
+                std::fs::create_dir_all(&tmp).map_err(|error| {
+                    ExternalError::Invalid(format!("no se pudo crear su carpeta temporal ({error})"))
+                })?;
+                let mut built = Command::new(binary);
+                built.args(argv);
+                (built, Some(tmp))
+            }
+            None => {
+                let mut built = Command::new(&executable);
+                built.args(&manifest.args);
+                (built, None)
+            }
+        };
         command.current_dir(dir);
-        command.args(&manifest.args);
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         // A clean environment: nothing of the user, no secrets, no tokens.
         command.env_clear();
@@ -75,15 +132,30 @@ impl AdapterConnection {
         command.env("ATIC_PROVIDER", "1");
         command.env("NO_COLOR", "1");
         command.env("ATIC_DATA_DIR", data_dir);
-        // Keep the temp dir sane on macOS without leaking anything else.
-        if let Ok(tmp) = std::env::var("TMPDIR")
+        if let Some(tmp) = &sandbox_tmp {
+            // Confined temp dir, only writable because the profile allows it.
+            command.env("TMPDIR", tmp);
+            // The Apple shim of `/usr/bin/python3` locates its toolchain through
+            // `/var/select/developer_dir`, which the sandbox denies. The profile
+            // already allows reading the user's own toolchain: mirror it here.
+            if let Some(tools) = crate::sandbox::toolchain_dir() {
+                command.env("DEVELOPER_DIR", tools);
+            }
+        } else if let Ok(tmp) = std::env::var("TMPDIR")
             && !tmp.is_empty()
         {
             command.env("TMPDIR", tmp);
         }
 
         let mut child = command.spawn().map_err(|error| {
-            ExternalError::Unavailable(format!("no se pudo lanzar el adaptador ({error})"))
+            if sandbox_tmp.is_some() {
+                ExternalError::Invalid(format!(
+                    "no se pudo lanzar el adaptador con el sandbox de macOS ({error}); \
+                    si confías en su origen, desactiva el sandbox bajo tu responsabilidad"
+                ))
+            } else {
+                ExternalError::Unavailable(format!("no se pudo lanzar el adaptador ({error})"))
+            }
         })?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or_else(|| ExternalError::Unavailable("el adaptador no habla".into()))?;
@@ -278,23 +350,17 @@ impl AdapterConnection {
         Ok(())
     }
 
-    /// Closes `stdin`, waits ~2 s and kills the child; reaps it so no orphans remain.
-    pub fn shutdown(&self) {
-        self.dead.store(true, Ordering::SeqCst);
-        // Fails every pending call so nobody hangs.
-        {
-            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            for (_, tx) in pending.drain() {
-                let _ = tx.send(Err(RpcError::new(-32603, "adapter closed")));
-            }
-        }
-        // Closing stdin is the polite stop: most adapters exit on EOF.
-        {
-            let mut stdin = self.stdin.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            *stdin = None;
-        }
-        // Gives it ~2 s, then kills it (and reaps it either way).
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    /// Closes `stdin` without killing the child: a well-behaved adapter exits on EOF
+    /// by itself within ~2 s. The conformance checker uses it to verify clean shutdowns.
+    pub fn close_stdin(&self) {
+        let mut stdin = self.stdin.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *stdin = None;
+    }
+
+    /// Waits up to `timeout` for the child to exit (reaping it when it does).
+    /// Returns whether the child is gone; it never kills.
+    pub fn wait_exit(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             let done = {
                 let mut child = self.child.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -311,11 +377,28 @@ impl AdapterConnection {
                 }
             };
             if done || std::time::Instant::now() >= deadline {
-                break;
+                return done;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// Closes `stdin`, waits ~2 s and kills the child; reaps it so no orphans remain.
+    /// `sandbox-exec` execs the adapter on macOS, so the child handle IS the adapter:
+    /// killing it kills the real process, never just a wrapper.
+    pub fn shutdown(&self) {
+        self.dead.store(true, Ordering::SeqCst);
+        // Fails every pending call so nobody hangs.
         {
+            let mut pending = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (_, tx) in pending.drain() {
+                let _ = tx.send(Err(RpcError::new(-32603, "adapter closed")));
+            }
+        }
+        // Closing stdin is the polite stop: most adapters exit on EOF.
+        self.close_stdin();
+        // Gives it ~2 s, then kills it (and reaps it either way).
+        if !self.wait_exit(Duration::from_secs(2)) {
             let mut child = self.child.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(mut process) = child.take() {
                 let _ = process.kill();

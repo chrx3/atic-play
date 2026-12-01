@@ -20,3 +20,12 @@ hex = "0.4"
 [[bin]]
 name = "play-external-demo-adapter"
 path = "src/bin/demo_adapter.rs"
+
+[[bin]]
+name = "play-adapter-check"
+path = "src/bin/adapter_check.rs"
+
+# Test double for the conformance checker: each `--fault` breaks exactly one rule.
+[[bin]]
+name = "play-external-faulty-adapter"
+path = "src/bin/faulty_adapter.rs"

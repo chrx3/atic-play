@@ -29,9 +29,10 @@ pub struct ConsentRequest {
 impl ConsentRequest {
     /// The warning the UI must show next to the details.
     pub fn warning_es(&self) -> &'static str {
-        "Este adaptador es código de un tercero: se ejecuta como un programa aparte en tu equipo, \
-        puede usar la red y no tiene sandbox del sistema en esta versión. Revisa su origen antes \
-        de aprobarlo."
+        "Este adaptador es código de un tercero: se ejecuta como un programa aparte en tu equipo \
+        y puede usar la red según sus permisos. En macOS corre con el sandbox del sistema cuando \
+        está activo; fuera de eso, o con el sandbox desactivado, no hay quién lo contenga. \
+        Revisa su origen antes de aprobarlo."
     }
 }
 
