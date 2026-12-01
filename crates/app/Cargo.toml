@@ -25,7 +25,8 @@ play-local = { path = "../local" }
 # (that is a separate binary, `atic-play-login`, built from the same crate).
 play-account = { path = "../account", default-features = false }
 gpui = "0.2.2"
-gpui-m3 = { git = "https://github.com/chrx3/gpui-m3" }
+# The Mac port and the secret text field live on this branch until gpui-m3 publishes them.
+gpui-m3 = { git = "https://github.com/chrx3/gpui-m3", branch = "wip/migracion-mac" }
 # Cover art: downloaded with ureq and decoded with image (same 0.25 GPUI uses).
 ureq.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

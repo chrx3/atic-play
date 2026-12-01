@@ -54,15 +54,11 @@ crates y ningún código de otros reproductores.
 
 ### gpui-m3 (mientras siga en desarrollo)
 
-El `Cargo.toml` trae un `[patch]` temporal que apunta a `../gpui-m3-wip`, un checkout de
-gpui-m3 en la rama `wip/migracion-mac`:
-
-```bash
-git -C ~/dev/gpui-m3 worktree add ~/dev/gpui-m3-wip origin/wip/migracion-mac
-```
-
-Si tienes gpui-m3 en otra ruta, cambia el `[patch]` en `Cargo.toml`. Antes de publicar hay que
-quitarlo (con gpui-m3 publicado, el `gpui-m3 = { git = … }` normal basta).
+La app depende de la rama `wip/migracion-mac` de [gpui-m3](https://github.com/chrx3/gpui-m3)
+(el port a Mac y el campo de texto con modo secreto), que cargo descarga solo. `Cargo.lock` fija
+el commit exacto. Para probar cambios locales de gpui-m3, agrega temporalmente a `crates/app/Cargo.toml`
+`gpui-m3 = { path = "../gpui-m3" }` (sin subirlo). Cuando gpui-m3 publique esos cambios, la
+dependencia vuelve a apuntar a su rama principal.
 
 ## Compilar y correr
 
