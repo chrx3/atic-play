@@ -133,10 +133,7 @@ fn looks_like_absolute_path(url: &str) -> bool {
         return true;
     }
     let mut chars = url.chars();
-    match (chars.next(), chars.next()) {
-        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => true,
-        _ => false,
-    }
+    matches!((chars.next(), chars.next()), (Some(drive), Some(':')) if drive.is_ascii_alphabetic())
 }
 
 impl From<&SavedTrack> for Track {
