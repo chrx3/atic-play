@@ -21,9 +21,13 @@ use std::time::{Duration, SystemTime};
 use play_account::{self, Cookie, Session};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
+
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
 use wry::{WebContext, WebViewBuilder};
+
+#[path = "../mac_menu.rs"]
+mod mac_menu;
 
 /// The sign in page of Google, which sends us to YouTube Music.
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
@@ -96,6 +100,9 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
         event_loop.set_dock_visibility(false);
     }
+    // The Edit menu (Cmd+C/X/V/A/Z in the web view) needs a main menu; an `Accessory`
+    // app has none by default. This keeps the policy and the Dock as they are.
+    mac_menu::install();
     let proxy = event_loop.create_proxy();
 
     let window = match WindowBuilder::new()
