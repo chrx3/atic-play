@@ -36,7 +36,7 @@ use gpui_m3::{
     },
 };
 
-use crate::covers::{ArtSize, CoverCache};
+use crate::covers::{ArtSize, CoverCache, CoverUse};
 use crate::icons::icon;
 use crate::model::{Load, LoadError, Model, View, ViewKind, length_text, total_duration};
 use crate::motion::{CALM, CALM_SECS, calm_ease};
@@ -627,7 +627,7 @@ impl Page {
             (Some(handle), Some(window)) => handle.is_focused(window),
             _ => false,
         };
-        let image = self.cover(card.thumbnail(), ArtSize::Large, cx);
+        let image = self.cover(card.thumbnail(), CoverUse::Card.art_size(), cx);
         let shown = size * scale;
         let art = match window.as_deref_mut() {
             Some(window) => art_animated(
@@ -1171,7 +1171,7 @@ impl Page {
                 })
             }
             Load::Ready(detail) => {
-                let image = self.cover(detail.album.thumbnail.as_deref(), ArtSize::Large, cx);
+                let image = self.cover(detail.album.thumbnail.as_deref(), CoverUse::Header.art_size(), cx);
                 let total = total_duration(&detail.tracks);
                 let meta = match detail.album.year {
                     Some(year) => format!("{year} · {}", list_line(detail.tracks.len(), total)),
@@ -1283,7 +1283,7 @@ impl Page {
                 })
             }
             Load::Ready(detail) => {
-                let image = self.cover(detail.artist.thumbnail.as_deref(), ArtSize::Large, cx);
+                let image = self.cover(detail.artist.thumbnail.as_deref(), CoverUse::Header.art_size(), cx);
                 let songs = detail.top_songs.clone();
                 let play = {
                     let model = self.model.clone();
@@ -1404,7 +1404,7 @@ impl Page {
             }
             Load::Ready(tracks) => {
                 let cover_url = tracks.first().and_then(|t| t.thumbnail.clone());
-                let image = self.cover(cover_url.as_deref(), ArtSize::Large, cx);
+                let image = self.cover(cover_url.as_deref(), CoverUse::Header.art_size(), cx);
                 let play = {
                     let model = self.model.clone();
                     let tracks = tracks.clone();
@@ -1802,6 +1802,11 @@ impl Page {
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Covers evicted since the last frame still hold a GPU texture: release it now that
+        // there is a window. Re-drawing one simply re-uploads it from the view's own `Arc`.
+        for image in self.covers.update(cx, |covers, _| covers.take_dropped()) {
+            let _ = window.drop_image(image);
+        }
         if self.focus_out.is_none() {
             let field = self.search.read(cx).field().clone();
             let handle = field.read(cx).focus_handle(cx);

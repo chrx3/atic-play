@@ -4,9 +4,10 @@
 //! when an image is ready the cache notifies its observers once per batch, which redraw with the
 //! real cover instead of the placeholder.
 //!
-//! Two sizes are kept: a thumbnail for rows, the queue and the mini player ([`THUMB_PX`]) and the
-//! big art for cards and headers ([`COVER_PX`]). The cache is an LRU bounded by bytes, so a long
-//! session cannot grow it without limit.
+//! Two sizes are kept: a thumbnail for rows, the queue and the mini player ([`THUMB_PX`]), a
+//! medium one for cards and grids ([`MEDIUM_PX`]) and the big art for headers and the playing
+//! sheet ([`COVER_PX`]). The cache is an LRU bounded by bytes, so a long session cannot grow it
+//! without limit.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -17,14 +18,20 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext as _, Context, Hsla, RenderImage, hsla};
 use image::imageops::FilterType;
 
-/// Big art: cards, headers and the playing sheet.
+/// Big art: headers and the playing sheet.
 pub const COVER_PX: u32 = 440;
+/// Middle art: cards in the carousels and grids, drawn at 160 px at most (144 px when round).
+/// 256 px is 1.6x that, so a photo stays sharp on a 1x screen and only slightly soft on a 2x
+/// retina one (which would want 320 px); the next step up would cost ~56 % more per cover.
+pub const MEDIUM_PX: u32 = 256;
 /// Small art: list rows, the queue and the mini player.
 pub const THUMB_PX: u32 = 96;
 
-/// How much decoded art stays in memory before the least recently used entry is dropped. A big
-/// cover is about 774 KB and a thumbnail about 37 KB, so this is a few dozen of both.
-const CACHE_BYTES: usize = 192 * 1024 * 1024;
+/// How much decoded art stays in memory before the least recently used entry is dropped. Each
+/// entry counts twice: its CPU pixels plus the copy GPUI uploads to the GPU atlas, so the
+/// effective CPU budget is half of this (~64 MB). A medium cover counts ~512 KB and a big one
+/// ~1.5 MB, so this is dozens of big covers and hundreds of medium ones.
+const CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Hard cap on entries, for pages that ask for hundreds of covers.
 const CACHE_ENTRIES: usize = 1200;
 /// Art drawn this recently is on screen (or just was): evicting it would make it download and
@@ -63,12 +70,14 @@ impl CoverSource {
     }
 }
 
-/// Which of the two decoded sizes to ask for.
+/// Which of the three decoded sizes to ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtSize {
     /// 96 px: list rows, the queue, the mini player.
     Thumb,
-    /// 440 px: cards in the carousels and grids, headers and the playing sheet.
+    /// 256 px: cards in the carousels and grids.
+    Medium,
+    /// 440 px: headers and the playing sheet.
     Large,
 }
 
@@ -76,6 +85,7 @@ impl ArtSize {
     fn px(self) -> u32 {
         match self {
             ArtSize::Thumb => THUMB_PX,
+            ArtSize::Medium => MEDIUM_PX,
             ArtSize::Large => COVER_PX,
         }
     }
@@ -86,14 +96,43 @@ impl ArtSize {
     }
 }
 
+/// Where a cover is drawn, which decides how many pixels are worth keeping. Pure so the
+/// choice can be tested; call sites ask for the size through this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoverUse {
+    /// Song rows, the queue, the mini player: small.
+    Row,
+    /// Carousel and grid cards: middle.
+    Card,
+    /// Album, artist and playlist headers, the playing sheet: big.
+    Header,
+}
+
+impl CoverUse {
+    pub fn art_size(self) -> ArtSize {
+        match self {
+            CoverUse::Row => ArtSize::Thumb,
+            CoverUse::Card => ArtSize::Medium,
+            CoverUse::Header => ArtSize::Large,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     image: Option<Arc<RenderImage>>,
+    /// What this entry costs against [`CACHE_BYTES`]: CPU pixels plus the GPU copy.
     bytes: usize,
     /// When it was last drawn; the smallest one goes first when the cache is full.
     used: Cell<u64>,
     /// The same, as a time, to keep what is on screen.
     seen: Cell<Instant>,
+}
+
+/// What an entry of `size` costs against [`CACHE_BYTES`]: the CPU pixels plus the copy GPUI
+/// uploads to the GPU atlas, so each image counts double. Pure so it can be tested.
+fn charged_bytes(size: ArtSize) -> usize {
+    size.bytes() * 2
 }
 
 /// A cover that could not be downloaded, and when it is worth trying again.
@@ -105,15 +144,21 @@ struct Failure {
 pub struct CoverCache {
     agent: ureq::Agent,
     large: HashMap<String, Entry>,
+    medium: HashMap<String, Entry>,
     thumbs: HashMap<String, Entry>,
     seeds: HashMap<String, Hsla>,
     pending_large: HashSet<String>,
+    pending_medium: HashSet<String>,
     pending_thumbs: HashSet<String>,
     /// Covers that are waiting for a free download slot, oldest first.
     waiting: VecDeque<(String, ArtSize)>,
     /// Covers that failed (keyed by size and URL): a transient network error is retried with a
     /// short backoff instead of leaving the placeholder forever.
     failed: HashMap<(u8, String), Failure>,
+    /// Evicted images whose GPU texture is still alive: dropping the texture needs a `Window`,
+    /// which eviction (on a background callback) does not have, so views release them on the
+    /// next `render` through [`CoverCache::take_dropped`].
+    dropped: Vec<Arc<RenderImage>>,
     in_flight: usize,
     bytes: usize,
     use_tick: Cell<u64>,
@@ -125,12 +170,15 @@ impl CoverCache {
         Self {
             agent: ureq::Agent::new_with_defaults(),
             large: HashMap::new(),
+            medium: HashMap::new(),
             thumbs: HashMap::new(),
             seeds: HashMap::new(),
             pending_large: HashSet::new(),
+            pending_medium: HashSet::new(),
             pending_thumbs: HashSet::new(),
             waiting: VecDeque::new(),
             failed: HashMap::new(),
+            dropped: Vec::new(),
             in_flight: 0,
             bytes: 0,
             use_tick: Cell::new(0),
@@ -141,6 +189,7 @@ impl CoverCache {
     fn map(&self, size: ArtSize) -> &HashMap<String, Entry> {
         match size {
             ArtSize::Thumb => &self.thumbs,
+            ArtSize::Medium => &self.medium,
             ArtSize::Large => &self.large,
         }
     }
@@ -148,6 +197,7 @@ impl CoverCache {
     fn map_mut(&mut self, size: ArtSize) -> &mut HashMap<String, Entry> {
         match size {
             ArtSize::Thumb => &mut self.thumbs,
+            ArtSize::Medium => &mut self.medium,
             ArtSize::Large => &mut self.large,
         }
     }
@@ -155,6 +205,7 @@ impl CoverCache {
     fn pending(&self, size: ArtSize) -> &HashSet<String> {
         match size {
             ArtSize::Thumb => &self.pending_thumbs,
+            ArtSize::Medium => &self.pending_medium,
             ArtSize::Large => &self.pending_large,
         }
     }
@@ -162,8 +213,17 @@ impl CoverCache {
     fn pending_mut(&mut self, size: ArtSize) -> &mut HashSet<String> {
         match size {
             ArtSize::Thumb => &mut self.pending_thumbs,
+            ArtSize::Medium => &mut self.pending_medium,
             ArtSize::Large => &mut self.pending_large,
         }
+    }
+
+    /// The images evicted since the last render, whose GPU texture still has to be released
+    /// with [`gpui::Window::drop_image`]. Views call this on every `render` and drop what it
+    /// returns; if the image is drawn again before that, GPUI simply re-uploads it from the
+    /// `Arc` the view still holds.
+    pub fn take_dropped(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.dropped)
     }
 
     /// Touches the entry so the LRU keeps it a while longer.
@@ -309,7 +369,7 @@ impl CoverCache {
             Ok((image, seed)) => {
                 self.seeds.entry(url.to_string()).or_insert(seed);
                 self.failed.remove(&(size as u8, url.to_string()));
-                (Some(Arc::new(image)), size.bytes())
+                (Some(Arc::new(image)), charged_bytes(size))
             }
             Err(err) => {
                 self.schedule_retry(url, size, &err);
@@ -358,10 +418,14 @@ impl CoverCache {
         );
     }
 
-    /// Drops the least recently drawn entries until the cache fits.
+    /// Drops the least recently drawn entries until the cache fits. Evicted images are not
+    /// freed here: their GPU texture needs a `Window`, so they wait in `dropped` until the
+    /// next `render` releases them (see [`CoverCache::take_dropped`]).
     fn trim(&mut self) {
-        while self.bytes > CACHE_BYTES || self.large.len() + self.thumbs.len() > CACHE_ENTRIES {
-            let victim = [ArtSize::Large, ArtSize::Thumb]
+        while self.bytes > CACHE_BYTES
+            || self.large.len() + self.medium.len() + self.thumbs.len() > CACHE_ENTRIES
+        {
+            let victim = [ArtSize::Large, ArtSize::Medium, ArtSize::Thumb]
                 .into_iter()
                 .filter_map(|size| self.oldest(size).map(|(url, used)| (url, size, used)))
                 .min_by_key(|(_, _, used)| *used);
@@ -370,8 +434,14 @@ impl CoverCache {
             };
             if let Some(entry) = self.map_mut(size).remove(&url) {
                 self.bytes = self.bytes.saturating_sub(entry.bytes);
+                if let Some(image) = entry.image {
+                    self.dropped.push(image);
+                }
             }
-            if !self.large.contains_key(&url) && !self.thumbs.contains_key(&url) {
+            if !self.large.contains_key(&url)
+                && !self.medium.contains_key(&url)
+                && !self.thumbs.contains_key(&url)
+            {
                 // The seed is tiny, but a page that saw these covers is gone too.
                 self.seeds.remove(&url);
             }
@@ -447,6 +517,9 @@ fn decode(bytes: &[u8], size: ArtSize) -> Result<(RenderImage, Hsla), String> {
         .crop_imm(x, y, crop, crop)
         .resize_exact(side, side, FilterType::Triangle)
         .to_rgba8();
+    // The full-size original (often several MB) is no longer needed: free it before the
+    // small cover is even packed, so a burst of downloads cannot stack originals.
+    drop(image);
     // GPUI hands the bytes to the platform as BGRA, so swap red and blue here.
     let mut data = square.into_raw();
     for pixel in data.chunks_exact_mut(4) {
@@ -677,11 +750,105 @@ mod tests {
     }
 
     #[test]
-    fn the_two_sizes_fit_their_purpose() {
+    fn the_three_sizes_fit_their_purpose() {
         assert!(THUMB_PX <= 128);
+        assert!(MEDIUM_PX <= 320);
         assert_eq!(COVER_PX, ArtSize::Large.px());
+        assert_eq!(MEDIUM_PX, ArtSize::Medium.px());
         assert_eq!(ArtSize::Thumb.bytes(), 96 * 96 * 4);
-        // The byte budget holds dozens of big covers, not hundreds.
-        assert!(CACHE_BYTES / ArtSize::Large.bytes() >= 32);
+        assert_eq!(ArtSize::Medium.bytes(), 256 * 256 * 4);
+        // The byte budget holds dozens of big covers and hundreds of medium ones, counting
+        // the GPU copy of each.
+        assert!(CACHE_BYTES / charged_bytes(ArtSize::Large) >= 32);
+        assert!(CACHE_BYTES / charged_bytes(ArtSize::Medium) >= 200);
+    }
+
+    #[test]
+    fn each_entry_counts_its_cpu_pixels_and_its_gpu_copy() {
+        for size in [ArtSize::Thumb, ArtSize::Medium, ArtSize::Large] {
+            assert_eq!(charged_bytes(size), size.bytes() * 2);
+        }
+        assert_eq!(charged_bytes(ArtSize::Medium), 256 * 256 * 4 * 2);
+        // The 128 MB budget is ~64 MB of CPU pixels once the GPU copy is counted.
+        assert_eq!(CACHE_BYTES / 2, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn each_view_gets_the_smallest_cover_that_stays_sharp() {
+        assert_eq!(CoverUse::Row.art_size(), ArtSize::Thumb);
+        assert_eq!(CoverUse::Card.art_size(), ArtSize::Medium);
+        assert_eq!(CoverUse::Header.art_size(), ArtSize::Large);
+    }
+
+    /// A one-pixel image with a hand-set cost, so eviction can be tested without decoding
+    /// hundreds of covers.
+    fn insert(cache: &mut CoverCache, url: &str, size: ArtSize, used: u64, seen: Instant) {
+        let frame = image::Frame::new(image::RgbaImage::new(1, 1));
+        let entry = Entry {
+            image: Some(Arc::new(RenderImage::new(vec![frame]))),
+            bytes: charged_bytes(size),
+            used: Cell::new(used),
+            seen: Cell::new(seen),
+        };
+        cache.bytes += entry.bytes;
+        cache.map_mut(size).insert(url.to_string(), entry);
+    }
+
+    #[test]
+    fn the_cache_evicts_the_least_recently_drawn_first() {
+        let mut cache = CoverCache::new();
+        let old = Instant::now() - Duration::from_secs(60);
+        insert(&mut cache, "big", ArtSize::Large, 0, old);
+        for i in 0..300u64 {
+            insert(&mut cache, &format!("m{i}"), ArtSize::Medium, i + 1, old);
+        }
+        cache.trim();
+        // The big cover was drawn first: it goes before any medium one, ...
+        assert!(!cache.large.contains_key("big"));
+        // ... then the stalest medium covers until the cache fits again.
+        assert!(!cache.medium.contains_key("m0"));
+        assert!(cache.medium.contains_key("m299"));
+        assert!(cache.bytes <= CACHE_BYTES);
+        // The books balance: what is left is what the counter says.
+        let kept: usize = cache
+            .medium
+            .values()
+            .chain(cache.large.values())
+            .chain(cache.thumbs.values())
+            .map(|entry| entry.bytes)
+            .sum();
+        assert_eq!(cache.bytes, kept);
+        // Every eviction queued its texture for release on the next render.
+        let evicted =
+            301 - cache.medium.len() - cache.large.len() - cache.thumbs.len();
+        assert!(evicted > 40);
+        assert_eq!(cache.dropped.len(), evicted);
+        // Views pick the evicted textures up and release them.
+        assert_eq!(cache.take_dropped().len(), evicted);
+        assert!(cache.take_dropped().is_empty());
+    }
+
+    #[test]
+    fn what_is_on_screen_is_never_evicted() {
+        let mut cache = CoverCache::new();
+        insert(&mut cache, "a", ArtSize::Large, 1, Instant::now());
+        cache.bytes = CACHE_BYTES + 1;
+        cache.trim();
+        // Over budget but drawn this instant: kept, and the cache runs over budget instead.
+        assert!(cache.large.contains_key("a"));
+        assert!(cache.dropped.is_empty());
+        assert!(cache.bytes > CACHE_BYTES);
+    }
+
+    #[test]
+    fn a_medium_cover_decodes_at_its_own_size() {
+        let rgba = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 30, 30, 255]));
+        let dynamic = image::DynamicImage::ImageRgba8(rgba);
+        let mut png = Vec::new();
+        dynamic
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert!(decode(&png, ArtSize::Medium).is_ok());
+        assert!(decode(&png, ArtSize::Large).is_ok());
     }
 }
