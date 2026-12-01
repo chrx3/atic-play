@@ -52,6 +52,7 @@ mod dialogs;
 mod ellipsis;
 mod icons;
 mod library;
+mod listen;
 mod logging;
 mod lyrics_view;
 #[cfg(target_os = "macos")]

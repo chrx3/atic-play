@@ -13,17 +13,20 @@ use gpui_m3::{
     Button, ChoiceRow, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, SliderSize,
     Slider, Switch, TextArea, TextField, Theme,
     theme::{
-        type_scale::{LABEL_MEDIUM, TypeScaleExt},
+        type_scale::{BODY_SMALL, LABEL_MEDIUM, TypeScaleExt},
     },
 };
 
 use crate::icons::icon;
 use crate::library::{LibTab, Support};
+use crate::listen::AccountState;
 use crate::lyrics_view;
 use crate::model::{Load, Model};
 use crate::output;
+use crate::providers;
 use crate::settings;
 use crate::sources;
+use crate::sources_ui::imported_summary_of;
 use play_provider::{Track, ids};
 
 /// What is open, if anything.
@@ -32,6 +35,8 @@ pub struct Dialogs {
     pub song: Option<Track>,
     /// "Agregar a lista" for one song.
     pub add: Option<Track>,
+    /// An imported song with no match in the active sources, with "Buscarla".
+    pub not_found: Option<Track>,
     /// The keyboard shortcut reference.
     pub shortcuts: bool,
     /// "Acerca de Atic Play".
@@ -42,6 +47,17 @@ pub struct Dialogs {
     pub text: Entity<TextField>,
     /// The cookies pasted by hand in the account sheet.
     pub cookies: Entity<TextArea>,
+    /// The ListenBrainz token and user name, typed in Preferencias. The token travels to the
+    /// keyring from a background thread and is cleared from the field right away.
+    pub lb_token: Entity<TextField>,
+    pub lb_user: Entity<TextField>,
+    /// The Last.fm credentials, typed in Preferencias. The API key, the secret and the password
+    /// travel to the keyring (or to the session call) from a background thread; the password is
+    /// never kept anywhere.
+    pub lfm_key: Entity<TextField>,
+    pub lfm_secret: Entity<TextField>,
+    pub lfm_user: Entity<TextField>,
+    pub lfm_pass: Entity<TextField>,
 }
 
 impl Dialogs {
@@ -60,17 +76,25 @@ impl Dialogs {
         Self {
             song: None,
             add: None,
+            not_found: None,
             shortcuts: false,
             about: false,
             preferences: false,
             text,
             cookies,
+            lb_token: cx.new(|cx| TextField::new(cx).label("Token").placeholder("Tu token").secret(true)),
+            lb_user: cx.new(|cx| TextField::new(cx).label("Usuario").placeholder("Tu usuario")),
+            lfm_key: cx.new(|cx| TextField::new(cx).label("API key").placeholder("Tu API key").secret(true)),
+            lfm_secret: cx.new(|cx| TextField::new(cx).label("API secret").placeholder("Tu API secret").secret(true)),
+            lfm_user: cx.new(|cx| TextField::new(cx).label("Usuario").placeholder("Tu usuario")),
+            lfm_pass: cx.new(|cx| TextField::new(cx).label("Contraseña").placeholder("Tu contraseña").secret(true)),
         }
     }
 
     pub fn close(&mut self, cx: &mut Context<Model>) {
         self.song = None;
         self.add = None;
+        self.not_found = None;
         self.shortcuts = false;
         self.about = false;
         self.preferences = false;
@@ -111,6 +135,272 @@ impl Model {
     }
 }
 
+impl Model {
+    // ------------------------------------------------------------ listening accounts
+
+    /// Saves what changed about the listening accounts and restarts the scrobbler thread.
+    pub fn set_listen(&mut self, change: impl FnOnce(&mut crate::listen::ListenPrefs), cx: &mut Context<Self>) {
+        let mut prefs = settings::listen();
+        change(&mut prefs);
+        settings::save_listen(&prefs);
+        self.rebuild_scrobbler(cx);
+        self.refresh_scrobble_queue();
+        cx.notify();
+    }
+
+    /// Tries the ListenBrainz token on a background thread: on success the token goes to the
+    /// keyring, the user name to the prefs, and the scrobbler restarts.
+    pub fn probe_listenbrainz(&mut self, cx: &mut Context<Self>) {
+        let token = match crate::listen::validate_token(self.dialogs.lb_token.read(cx).text()) {
+            Ok(token) => token,
+            Err(message) => {
+                self.say(message, cx);
+                return;
+            }
+        };
+        let user_agent = format!("atic-play/{}", env!("CARGO_PKG_VERSION"));
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let config = play_scrobble::ListenBrainzConfig::new(token.clone(), user_agent);
+                    match play_scrobble::ListenBrainzClient::new(&config).validate_token() {
+                        Ok(user) => match play_account::save_provider_secret("listenbrainz", &token) {
+                            Ok(()) => Ok(user),
+                            Err(err) => {
+                                log::warn!("listenbrainz: the token could not be saved ({err:#})");
+                                Err("No se pudo guardar el token en el llavero".to_string())
+                            }
+                        },
+                        Err(error) => Err(error.to_string()),
+                    }
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                match outcome {
+                    Ok(user) => {
+                        model.dialogs.lb_token.update(cx, |field, cx| {
+                            field.set_text("", cx);
+                            cx.notify();
+                        });
+                        model.dialogs.lb_user.update(cx, |field, cx| {
+                            field.set_text(user.clone(), cx);
+                            cx.notify();
+                        });
+                        model.set_listen(
+                            |prefs| {
+                                prefs.listenbrainz_enabled = true;
+                                prefs.listenbrainz_username = user.clone();
+                            },
+                            cx,
+                        );
+                        model.say(format!("Conectado como {user}"), cx);
+                    }
+                    Err(message) => model.say(message, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Trades the Last.fm user and password for a session key, on a background thread. The
+    /// password only travels inside that call: the keyring keeps the API credentials and the
+    /// session key, never the password.
+    pub fn connect_lastfm(&mut self, cx: &mut Context<Self>) {
+        let login = crate::listen::LastFmLogin {
+            api_key: self.dialogs.lfm_key.read(cx).text().trim().to_string(),
+            api_secret: self.dialogs.lfm_secret.read(cx).text().trim().to_string(),
+            username: self.dialogs.lfm_user.read(cx).text().trim().to_string(),
+            password: self.dialogs.lfm_pass.read(cx).text().to_string(),
+        };
+        if let Err(message) = crate::listen::validate_lastfm(&login) {
+            self.say(message, cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let client = play_scrobble::LastFmClient::new(&play_scrobble::LastFmConfig {
+                        api_key: login.api_key.clone(),
+                        api_secret: login.api_secret.clone(),
+                        session_key: None,
+                        username: (!login.username.trim().is_empty()).then(|| login.username.clone()),
+                        enabled: true,
+                    });
+                    match client.get_mobile_session(&login.username, &login.password) {
+                        Ok(session) => {
+                            let secret = crate::listen::LastFmSecret {
+                                api_key: login.api_key.clone(),
+                                api_secret: login.api_secret.clone(),
+                                session_key: session.key.clone(),
+                            };
+                            match play_account::save_provider_secret("lastfm", &secret.encode()) {
+                                Ok(()) => Ok(session.username.clone()),
+                                Err(err) => {
+                                    log::warn!("lastfm: the session could not be saved ({err:#})");
+                                    Err("No se pudo guardar la sesión en el llavero".to_string())
+                                }
+                            }
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                match outcome {
+                    Ok(user) => {
+                        for field in [&model.dialogs.lfm_key, &model.dialogs.lfm_secret, &model.dialogs.lfm_pass] {
+                            field.update(cx, |field, cx| {
+                                field.set_text("", cx);
+                                cx.notify();
+                            });
+                        }
+                        model.dialogs.lfm_user.update(cx, |field, cx| {
+                            field.set_text(user.clone(), cx);
+                            cx.notify();
+                        });
+                        model.set_listen(
+                            |prefs| {
+                                prefs.lastfm_enabled = true;
+                                prefs.lastfm_username = user.clone();
+                            },
+                            cx,
+                        );
+                        model.say(format!("Conectado como {user}"), cx);
+                    }
+                    Err(message) => model.say(message, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Imports the loved songs of a service into "Importadas" as its own list, on a background
+    /// thread: `service` is `lastfm` or `listenbrainz`.
+    pub fn import_loved(&mut self, service: &'static str, cx: &mut Context<Self>) {
+        let prefs = settings::listen();
+        let (enabled, username) = match service {
+            "lastfm" => (prefs.lastfm_enabled, prefs.lastfm_username.clone()),
+            _ => (prefs.listenbrainz_enabled, prefs.listenbrainz_username.clone()),
+        };
+        if !enabled || username.trim().is_empty() {
+            self.say("Conecta la cuenta primero", cx);
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { loved_songs_of(service, &username) })
+                .await;
+            this.update(cx, |model, cx| match outcome {
+                Ok(songs) => model.merge_loved(service, songs, cx),
+                Err(message) => model.say(message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Adds the loved songs as their own list of "Importadas", saving and reloading the provider.
+    fn merge_loved(&mut self, service: &'static str, songs: Vec<play_scrobble::ImportedTrack>, cx: &mut Context<Self>) {
+        if songs.is_empty() {
+            self.say("Esa cuenta no tiene queridas", cx);
+            return;
+        }
+        let dir = settings::scrobble_dir();
+        let count = songs.len();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let mut library = play_import::load(&dir).unwrap_or_else(|_| {
+                        play_import::ImportedLibrary::empty(play_import::ImportSource::Unknown)
+                    });
+                    let id = format!("loved-{service}");
+                    library.playlists.retain(|playlist| playlist.id != id);
+                    library.playlists.push(play_import::ImportedPlaylist {
+                        id,
+                        name: crate::listen::loved_list_name(if service == "lastfm" { "Last.fm" } else { "ListenBrainz" }),
+                        snapshot_id: None,
+                        metadata_only: false,
+                        tracks: songs
+                            .into_iter()
+                            .map(|song| play_import::ImportedTrack {
+                                title: song.title,
+                                artists: vec![song.artist],
+                                album: song.album,
+                                duration_ms: song.duration_ms,
+                                isrc: song.isrc,
+                                mbid: song.mbid,
+                                source_uri: None,
+                            })
+                            .collect(),
+                    });
+                    match play_import::save(&dir, &library) {
+                        Ok(()) => Ok(providers::build_imported(&dir)),
+                        Err(error) => Err(error.to_string()),
+                    }
+                })
+                .await;
+            this.update(cx, |model, cx| match outcome {
+                Ok(provider) => {
+                    let summary = imported_summary_of(&provider);
+                    model.sources.imported = Some(provider);
+                    model.sources.imported_summary = summary;
+                    model.rebuild_hub(cx);
+                    model.refresh_source_status(cx);
+                    model.library_sources_changed(cx);
+                    model.say(format!("Agregaste {count} queridas a Importadas"), cx);
+                    cx.notify();
+                }
+                Err(message) => model.say(message, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+/// Imports the loved songs of a service (`lastfm` or `listenbrainz`), on a background thread.
+/// The secrets come from the keyring; the user name from the prefs. Errors are Spanish and carry
+/// no secret.
+fn loved_songs_of(service: &str, username: &str) -> Result<Vec<play_scrobble::ImportedTrack>, String> {
+    let secret_of = |id: &str| {
+        play_account::load_provider_secret(id)
+            .ok()
+            .flatten()
+            .map(|secret| secret.expose().to_string())
+            .unwrap_or_default()
+    };
+    if service == "lastfm" {
+        let Some(secret) = crate::listen::LastFmSecret::decode(&secret_of("lastfm")) else {
+            return Err("Falta iniciar sesión con Last.fm".to_string());
+        };
+        if !secret.is_complete() {
+            return Err("Falta iniciar sesión con Last.fm".to_string());
+        }
+        let client = play_scrobble::LastFmClient::new(&play_scrobble::LastFmConfig {
+            api_key: secret.api_key,
+            api_secret: secret.api_secret,
+            session_key: Some(secret.session_key),
+            username: Some(username.to_string()),
+            enabled: true,
+        });
+        client.import_loved_tracks(username).map_err(|error| error.to_string())
+    } else {
+        let token = secret_of("listenbrainz");
+        if token.trim().is_empty() {
+            return Err("Falta iniciar sesión con ListenBrainz".to_string());
+        }
+        let user_agent = format!("atic-play/{}", env!("CARGO_PKG_VERSION"));
+        let config = play_scrobble::ListenBrainzConfig::new(token, user_agent);
+        play_scrobble::ListenBrainzClient::new(&config)
+            .import_loved_tracks(username)
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// The "⋮" button of a queue row in the playing sheet.
 pub fn song_menu_button(
     model: &Entity<Model>,
@@ -130,11 +420,12 @@ pub fn song_menu_button(
 
 /// Every dialog that is open, as one element for the shell to place over the window.
 pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
-    let (song, add, shortcuts, about, preferences, sources) = {
+    let (song, add, not_found, shortcuts, about, preferences, sources) = {
         let model = model.read(cx);
         (
             model.dialogs.song.clone(),
             model.dialogs.add.clone(),
+            model.dialogs.not_found.clone(),
             model.dialogs.shortcuts,
             model.dialogs.about,
             model.dialogs.preferences,
@@ -158,6 +449,9 @@ pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
     }
     if let Some(track) = song {
         return Some(song_dialog(model, track, cx));
+    }
+    if let Some(track) = not_found {
+        return Some(not_found_dialog(model, track, cx));
     }
     None
 }
@@ -300,6 +594,32 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
         .action(
             Button::new("song-close", "Cerrar").on_click(dismiss(model)),
         )
+        .into_any_element()
+}
+
+/// An imported song with no match in the active sources: it cannot sound, but the user can look
+/// for it elsewhere.
+fn not_found_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    Dialog::new("not-found")
+        .on_dismiss(dismiss(model))
+        .icon(icon("music"))
+        .title(format!("No encontré «{}»", track.title))
+        .width(px(430.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(s.on_surface_variant)
+                .child("No está en tus fuentes activas, así que no puede sonar desde aquí."),
+        )
+        .action(Button::new("not-found-close", "Cerrar").on_click(dismiss(model)))
+        .action({
+            let entity = model.clone();
+            let track = track.clone();
+            Button::new("not-found-search", "Buscarla").filled().on_click(move |_, _, cx| {
+                entity.update(cx, |model, cx| model.search_not_found(track.clone(), cx));
+            })
+        })
         .into_any_element()
 }
 
@@ -623,6 +943,7 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                         .child(motion),
                 )
                 .child(sources_row(model))
+                .child(listen_block(model, cx))
                 .child(lyrics_block(model, cx))
                 .child(audio_block(model, cx))
                 .children(menu_bar_block(model, cx))
@@ -693,6 +1014,136 @@ fn sources_row(model: &Entity<Model>) -> AnyElement {
                 .icon("plug")
                 .on_click(move |_, _, cx| model.update(cx, |model, cx| model.open_sources(cx))),
         )
+        .into_any_element()
+}
+
+/// "Cuentas de escucha": scrobbling to ListenBrainz and Last.fm, and the server reports.
+/// Secrets travel to the keyring from background threads; the prefs only keep names and switches.
+fn listen_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let (prefs, statuses, queue, lb_token, lb_user, lfm_key, lfm_secret, lfm_user, lfm_pass) = {
+        let state = model.read(cx);
+        (
+            settings::listen(),
+            state.scrobble_statuses(),
+            state.scrobble_queue,
+            state.dialogs.lb_token.clone(),
+            state.dialogs.lb_user.clone(),
+            state.dialogs.lfm_key.clone(),
+            state.dialogs.lfm_secret.clone(),
+            state.dialogs.lfm_user.clone(),
+            state.dialogs.lfm_pass.clone(),
+        )
+    };
+    let lb_state = AccountState::of(statuses.listenbrainz, prefs.listenbrainz_enabled, queue.0);
+    let lfm_state = AccountState::of(statuses.lastfm, prefs.lastfm_enabled, queue.1);
+
+    let toggle = |id: &'static str, on: bool, change: fn(&mut crate::listen::ListenPrefs, bool)| {
+        let model = model.clone();
+        Switch::new(id, on).on_toggle(move |on, _, cx| {
+            model.update(cx, |model, cx| model.set_listen(|prefs| change(prefs, on), cx));
+        })
+    };
+    let lb_toggle = toggle("listen-lb", prefs.listenbrainz_enabled, |prefs, on| prefs.listenbrainz_enabled = on);
+    let lfm_toggle = toggle("listen-lfm", prefs.lastfm_enabled, |prefs, on| prefs.lastfm_enabled = on);
+    let server_toggle = toggle("listen-server", prefs.report_server, |prefs, on| prefs.report_server = on);
+
+    let lb_probe = {
+        let model = model.clone();
+        Button::new("listen-lb-probe", "Probar")
+            .tonal()
+            .on_click(move |_, _, cx| model.update(cx, |model, cx| model.probe_listenbrainz(cx)))
+    };
+    let lb_loved = {
+        let model = model.clone();
+        Button::new("listen-lb-loved", "Importar mis Me gusta")
+            .text()
+            .on_click(move |_, _, cx| model.update(cx, |model, cx| model.import_loved("listenbrainz", cx)))
+    };
+    let lfm_connect = {
+        let model = model.clone();
+        Button::new("listen-lfm-connect", "Conectar")
+            .tonal()
+            .on_click(move |_, _, cx| model.update(cx, |model, cx| model.connect_lastfm(cx)))
+    };
+    let lfm_loved = {
+        let model = model.clone();
+        Button::new("listen-lfm-loved", "Importar mis Me gusta")
+            .text()
+            .on_click(move |_, _, cx| model.update(cx, |model, cx| model.import_loved("lastfm", cx)))
+    };
+
+    let account_row = |title: &'static str, help: String, control: AnyElement| -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_size(px(13.)).text_color(s.on_surface).child(title))
+                    .child(div().text_size(px(11.5)).text_color(s.on_surface_variant).child(help)),
+            )
+            .child(div().flex_shrink_0().child(control))
+            .into_any_element()
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Cuentas de escucha"))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(account_row(
+                    "ListenBrainz",
+                    format!("Estado: {}", lb_state.text(queue.0)),
+                    lb_toggle.into_any_element(),
+                ))
+                .child(AnyView::from(lb_token))
+                .child(AnyView::from(lb_user))
+                .child(
+                    div()
+                        .type_style(BODY_SMALL)
+                        .text_color(s.on_surface_variant)
+                        .child("El token está en tu perfil de ListenBrainz (tus datos de escucha)."),
+                )
+                .child(div().flex().items_center().gap(px(8.)).child(lb_probe).child(lb_loved)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(account_row(
+                    "Last.fm",
+                    format!("Estado: {}", lfm_state.text(queue.1)),
+                    lfm_toggle.into_any_element(),
+                ))
+                .child(AnyView::from(lfm_key))
+                .child(AnyView::from(lfm_secret))
+                .child(AnyView::from(lfm_user))
+                .child(AnyView::from(lfm_pass))
+                .child(
+                    div()
+                        .type_style(BODY_SMALL)
+                        .text_color(s.on_surface_variant)
+                        .child("Crea una app de uso personal en last.fm/api y pega su API key y su API secret; la contraseña solo pide la sesión y no se guarda."),
+                )
+                .child(div().flex().items_center().gap(px(8.)).child(lfm_connect).child(lfm_loved)),
+        )
+        .child(account_row(
+            "Informar reproducciones a mi servidor",
+            "Tu Subsonic o Jellyfin muestra lo que suena.".to_string(),
+            server_toggle.into_any_element(),
+        ))
         .into_any_element()
 }
 

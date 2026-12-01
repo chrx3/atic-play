@@ -19,12 +19,15 @@ use play_provider::{Prefs, ProviderConfig, Quality, ids::is_valid_provider_id};
 use play_subsonic::{Auth, ReplayGainMode, SubsonicConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::providers::{FAKE_ID, YTM_ID, YTM_KIND};
+use crate::providers::{FAKE_ID, IMPORTED_ID, YTM_ID, YTM_KIND};
 
 pub const KIND_SUBSONIC: &str = "subsonic";
 pub const KIND_JELLYFIN: &str = "jellyfin";
 pub const KIND_EXTERNAL: &str = "external";
 pub const KIND_LOCAL: &str = "local";
+/// The read-only provider of the user's own imports ("Importadas"). It has no settings entry:
+/// it is built in, like YouTube Music, and lives in `settings::imported_path`.
+pub const KIND_IMPORTED: &str = "imported";
 
 /// The longest id we make from a name.
 const MAX_ID_LEN: usize = 32;
@@ -165,7 +168,7 @@ pub fn parse_list(value: &serde_json::Value) -> Vec<SourceConfig> {
 pub fn clean(sources: Vec<SourceConfig>) -> Vec<SourceConfig> {
     let mut kept: Vec<SourceConfig> = Vec::with_capacity(sources.len());
     for mut source in sources {
-        let reserved = source.id == YTM_ID || source.id == FAKE_ID;
+        let reserved = source.id == YTM_ID || source.id == FAKE_ID || source.id == IMPORTED_ID;
         if !is_valid_provider_id(&source.id) || reserved || kept.iter().any(|seen| seen.id == source.id) {
             continue;
         }
@@ -214,7 +217,7 @@ fn fold(ch: char) -> char {
 /// An id made from `name` that no id in `taken` has, and that the hub accepts: the slug, then
 /// `slug-2`, `slug-3`… The ids of the built-in providers are always taken.
 pub fn unique_id(name: &str, taken: &[String]) -> String {
-    let is_taken = |id: &str| id == YTM_ID || id == FAKE_ID || taken.iter().any(|other| other == id);
+    let is_taken = |id: &str| id == YTM_ID || id == FAKE_ID || id == IMPORTED_ID || taken.iter().any(|other| other == id);
     let base = slug(name);
     if !is_taken(&base) {
         return base;

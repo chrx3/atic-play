@@ -18,6 +18,10 @@ play-audio = { path = "../audio" }
 play-lyrics = { path = "../lyrics" }
 # The providers (YouTube Music today) behind one hub, with composite ids and deferred streams.
 play-provider = { path = "../provider" }
+# The user's own Spotify library, imported once to this machine (read-only provider).
+play-import = { path = "../import" }
+# Scrobbling to ListenBrainz and Last.fm, from a background thread.
+play-scrobble = { path = "../scrobble" }
 # Music sources the user adds: a Subsonic / Navidrome server, a Jellyfin server,
 # folders of files and approved external adapters.
 play-subsonic = { path = "../subsonic" }

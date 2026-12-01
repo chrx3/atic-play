@@ -36,6 +36,11 @@ pub const YTM_KIND: &str = "ytmusic";
 pub const FAKE_ID: &str = "fake";
 pub const FAKE_KIND: &str = "fake";
 
+/// Id and name of the read-only provider of the user's own imports. It has no settings entry:
+/// it is built in, like YouTube Music, and its library lives in `imported.json`.
+pub const IMPORTED_ID: &str = "imported";
+pub const IMPORTED_NAME: &str = "Importadas";
+
 // What the user reads when YouTube Music cannot answer. The adapter puts one of these in the
 // error, so it never has to show the client's technical text.
 const RATE_LIMITED_TEXT: &str =
@@ -136,6 +141,20 @@ pub fn external_host() -> &'static ExternalHost {
             &crate::settings::external_consent_path(),
         )
     })
+}
+
+/// Makes the read-only provider of the user's own imports from `dir/imported.json`. A missing
+/// or damaged file is an empty library, never an error: the import writes it again. Blocking
+/// (a file read): call it on a background thread, never from `render`.
+pub fn build_imported(dir: &std::path::Path) -> std::sync::Arc<play_import::ImportedProvider> {
+    let library = play_import::load(dir).unwrap_or_else(|error| {
+        log::warn!("imported library: {error}; starting empty");
+        play_import::ImportedLibrary::empty(play_import::ImportSource::Unknown)
+    });
+    std::sync::Arc::new(
+        play_import::ImportedProvider::new(IMPORTED_ID, IMPORTED_NAME, library)
+            .expect("the built-in import id is valid"),
+    )
 }
 
 /// Makes the provider of a source from what is kept. Blocking: it reads the keyring (Subsonic,
@@ -797,5 +816,49 @@ mod tests {
         assert_eq!(library.roots().len(), 1);
         assert!(built.subsonic.is_none());
         assert!(is_local(&info) && !has_account(&info));
+    }
+
+    #[test]
+    fn the_imported_library_loads_from_disk_and_reads_without_playing() {
+        let dir = std::env::temp_dir().join(format!("atic-play-imported-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // No file yet: an empty library, never an error.
+        let empty = build_imported(&dir);
+        let info = empty.info();
+        assert_eq!((info.id.as_str(), info.kind.as_str(), info.name.as_str()), (IMPORTED_ID, play_import::KIND, IMPORTED_NAME));
+        assert!(info.capabilities.library && !info.capabilities.stream && !info.capabilities.write);
+        assert!(!has_account(&info) && !is_local(&info));
+        assert!(empty.library_playlists().unwrap().is_empty());
+
+        // A saved import loads and serves read-only.
+        let mut library = play_import::ImportedLibrary::empty(play_import::ImportSource::SpotifyApi);
+        library.playlists.push(play_import::ImportedPlaylist {
+            id: "spotifyplaylistid000001".into(),
+            name: "Mix".into(),
+            snapshot_id: None,
+            metadata_only: false,
+            tracks: vec![play_import::ImportedTrack {
+                title: "Yellow".into(),
+                artists: vec!["Coldplay".into()],
+                album: None,
+                duration_ms: Some(266_000),
+                isrc: Some("GBAYE0000001".into()),
+                mbid: None,
+                source_uri: Some("spotify:track:abc".into()),
+            }],
+        });
+        play_import::save(&dir, &library).unwrap();
+        let provider = build_imported(&dir);
+        assert_eq!(provider.track_count(), 1);
+        let playlists = provider.library_playlists().unwrap();
+        assert_eq!(playlists.len(), 1);
+        let songs = provider.playlist(&playlists[0].id).unwrap();
+        assert_eq!(songs[0].isrc.as_deref(), Some("GBAYE0000001"));
+        assert_eq!(
+            provider.stream("x", &play_provider::StreamRequest::default()),
+            Err(play_provider::ProviderError::Unsupported),
+            "imports never play: the resolver matches them with the sources that do"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

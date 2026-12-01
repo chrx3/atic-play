@@ -22,6 +22,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::lyrics_view;
+use crate::listen::ListenPrefs;
 use crate::sources::{self, GainChoice, SourceConfig};
 
 /// The provider every id saved before the app had providers belongs to.
@@ -336,6 +337,10 @@ pub struct Settings {
     pub output: OutputPrefs,
     /// Which source the Biblioteca and the search look at.
     pub browse: BrowsePrefs,
+    /// The listening accounts (ListenBrainz, Last.fm) and the server reports. Field by field,
+    /// like [`OutputPrefs`]: a damaged field only loses itself. Never a secret: tokens, API keys
+    /// and session keys live in the keyring.
+    pub listen: ListenPrefs,
     /// The status item in the macOS menu bar and what closing the window does.
     pub menu_bar: MenuBarPrefs,
     /// How far ahead of the clock the lyrics run, in milliseconds; `None` is the default.
@@ -404,6 +409,7 @@ impl Settings {
             replay_gain: section(&map, "replay_gain").unwrap_or_default(),
             output: map.get("output").map_or_else(OutputPrefs::default, OutputPrefs::from_value),
             browse: map.get("browse").map_or_else(BrowsePrefs::default, BrowsePrefs::from_value),
+            listen: map.get("listen").map_or_else(ListenPrefs::default, ListenPrefs::from_value),
             menu_bar: map
                 .get("menu_bar")
                 .map_or_else(MenuBarPrefs::default, MenuBarPrefs::from_value),
@@ -427,7 +433,9 @@ pub fn path() -> PathBuf {
     data_dir().join("atic-play").join("settings.json")
 }
 
-fn data_dir() -> PathBuf {
+/// The base directory the app keeps its data in (`%LOCALAPPDATA%`, `~/Library/Application
+/// Support` or `~/.config`): the `atic-play` folder with the settings lives inside it.
+pub fn data_dir() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
@@ -494,6 +502,24 @@ fn write_atomically(path: &Path, json: &[u8]) -> std::io::Result<()> {
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, json)?;
     std::fs::rename(&temporary, path)
+}
+
+/// What the user chose about the listening accounts and the server reports.
+pub fn listen() -> ListenPrefs {
+    get().listen
+}
+
+pub fn save_listen(listen: &ListenPrefs) {
+    if get().listen == *listen {
+        return;
+    }
+    update(|settings| settings.listen = listen.clone());
+}
+
+/// The directory the app keeps its queue and the imported library in: the app's own data
+/// directory, next to the settings (`scrobble-queue.json` and `imported.json` inside it).
+pub fn scrobble_dir() -> PathBuf {
+    data_dir().join("atic-play")
 }
 
 /// The theme the user picked, if they picked one.
@@ -1266,5 +1292,58 @@ mod tests {
         write_matches(&file, &MatchCache::default(), SystemTime::now()).unwrap();
         assert!(!file.exists());
         assert!(!dir.exists());
+    }
+
+    // ------------------------------------------------------------ listening accounts
+
+    #[test]
+    fn the_listen_section_round_trips_and_survives_damage() {
+        let settings = Settings {
+            listen: crate::listen::ListenPrefs {
+                listenbrainz_enabled: true,
+                listenbrainz_username: "ana".into(),
+                lastfm_enabled: true,
+                lastfm_username: "ana_fm".into(),
+                report_server: false,
+            },
+            ..Settings::default()
+        };
+        let json = serde_json::to_string_pretty(&settings).unwrap();
+        let back = Settings::parse(&json).unwrap().sanitized();
+        assert_eq!(back.listen, settings.listen);
+        // A damaged value loses only its field; an old file keeps the default.
+        let damaged = Settings::parse(
+            r#"{"listen": {"listenbrainz_enabled": "sí", "lastfm_username": "ana", "report_server": "quizás"}}"#,
+        )
+        .unwrap();
+        assert!(!damaged.listen.listenbrainz_enabled);
+        assert_eq!(damaged.listen.lastfm_username, "ana");
+        assert!(damaged.listen.report_server, "the default when damaged");
+        assert_eq!(Settings::parse(r#"{"dark": true}"#).unwrap().listen, crate::listen::ListenPrefs::default());
+    }
+
+    #[test]
+    fn the_listen_section_never_holds_a_secret() {
+        let settings = Settings {
+            listen: crate::listen::ListenPrefs {
+                listenbrainz_enabled: true,
+                listenbrainz_username: "ana".into(),
+                ..crate::listen::ListenPrefs::default()
+            },
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap().to_lowercase();
+        // `session` is the listening session (song, queue, position): kept, but it holds no
+        // credential. The rest must not appear as fields.
+        for key in ["secret", "token", "password", "passwd", "api_key", "apikey"] {
+            assert!(!text.contains(&format!("\"{key}\"")), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_queue_and_the_imported_library_live_next_to_the_settings() {
+        let parent = path().parent().unwrap().to_path_buf();
+        assert_eq!(scrobble_dir(), parent);
+        assert_eq!(scrobble_dir().file_name().unwrap(), "atic-play");
     }
 }
