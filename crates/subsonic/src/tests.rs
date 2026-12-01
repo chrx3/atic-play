@@ -32,6 +32,37 @@ fn known_token_from_the_protocol_docs() {
     assert_eq!(token("sesame", "c19b2d"), "26719a1196d2a940705a59634eb18eab");
 }
 
+/// The RFC 1321 test suite, checked through the `md5` crate that builds the token.
+#[test]
+fn md5_matches_the_rfc_1321_test_suite() {
+    let vectors: [(&str, &str); 7] = [
+        ("", "d41d8cd98f00b204e9800998ecf8427e"),
+        ("a", "0cc175b9c0f1b6a831c399e269772661"),
+        ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+        ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+        ("abcdefghijklmnopqrstuvwxyz", "c3fcd3d76192e4007dfb496cca67e13b"),
+        (
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            "d174ab98d277d9f5a5611c2c9f419d9f",
+        ),
+        (
+            "12345678901234567890123456789012345678901234567890123456789012345678901234567890",
+            "57edf4a22be3c955ac49da2e2107b67a",
+        ),
+    ];
+    for (input, expected) in vectors {
+        assert_eq!(format!("{:x}", md5::compute(input.as_bytes())), expected, "md5({input:?})");
+    }
+}
+
+#[test]
+fn md5_padding_boundaries_do_not_break() {
+    // 55, 56 and 64 bytes straddle the point where the length no longer fits the block.
+    assert_eq!(format!("{:x}", md5::compute([b'a'; 55])), "ef1772b6dff9a122358552954ad0df65");
+    assert_eq!(format!("{:x}", md5::compute([b'a'; 56])), "3b0c8ac703f828b04c6c197006d17218");
+    assert_eq!(format!("{:x}", md5::compute([b'a'; 64])), "014842d480b571495a4a0363793f7367");
+}
+
 #[test]
 fn percent_encoding_keeps_only_unreserved_characters() {
     assert_eq!(percent_encode("AZaz09-._~"), "AZaz09-._~");

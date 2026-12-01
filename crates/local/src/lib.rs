@@ -38,10 +38,28 @@
 //! `cover`, `folder` or `front` image (`.jpg`, `.jpeg`, `.png`) in the song's folder is used.
 //! [`LocalLibrary::cover_bytes`] returns the image bytes for a track, album or artist id.
 //!
-//! # Not done
+//! # Watching the folders
 //!
-//! There is no folder watcher: the app decides when to call `rescan`. Watching needs the
-//! `notify` crate, which has to be approved first.
+//! [`LocalLibrary::watch`] is optional: without it the app decides when to call `rescan`. With it,
+//! a background thread (using the `notify` crate: FSEvents on macOS, inotify on Linux,
+//! `ReadDirectoryChangesW` on Windows) notices audio files, playlists and folders that appear,
+//! go, are renamed or change, waits for the folders to be quiet (1.5 s by default, so copying an
+//! album is one rescan) and runs the incremental `rescan`. The returned [`LibraryWatcher`] owns
+//! the thread: dropping it stops the watcher and cancels a rescan in progress. Results arrive as
+//! [`WatchEvent`]s on that thread.
+//!
+//! * A root that vanishes (an unplugged drive) is unwatched and keeps its songs; when it is
+//!   back it is watched again and rescanned. Roots changed with `set_roots` are picked up within
+//!   a few seconds, but the caller rescans them.
+//! * If the system cannot watch more folders (inotify limits, the FSEvents stream limit) the
+//!   watcher ends with [`WatchEvent::Stopped`] and a message for the user; nothing else breaks.
+//! * Limits: a root that is a link is watched through its target, but folders linked from inside
+//!   a root are not (scans follow them; the OS watchers do not), so changes there wait for a
+//!   manual rescan. Network shares (NFS, SMB) and some virtual or FUSE file systems may send
+//!   no events at all: use manual rescans there. On FSEvents, a few events from just before the
+//!   watcher started can arrive; they only cause one harmless rescan. A deleted folder with a dot and
+//!   letters at the end of its name (`Live.mix`) is taken for a file and ignored: its songs'
+//!   own removal events normally arrive, otherwise the next manual rescan fixes it.
 
 mod catalog;
 mod config;
@@ -56,6 +74,7 @@ mod scan;
 mod service;
 mod text;
 mod uri;
+mod watch;
 
 pub use config::{GainMode, LocalConfig};
 pub use entry::{AudioInfo, FileEntry, PlaylistFile, Tags};
@@ -64,3 +83,4 @@ pub use index::INDEX_VERSION;
 pub use library::{Cover, LibraryStats, LocalLibrary};
 pub use scan::{ScanFailure, ScanPhase, ScanProgress, ScanReport};
 pub use uri::{file_uri, path_from_file_uri};
+pub use watch::{LibraryWatcher, WatchEvent, WatchOptions};

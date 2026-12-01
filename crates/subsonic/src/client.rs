@@ -14,7 +14,6 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::config::{Auth, SubsonicConfig, normalize_base_url};
-use crate::md5::md5_hex;
 
 /// Version of the Subsonic API we speak.
 const API_VERSION: &str = "1.16.1";
@@ -364,7 +363,7 @@ fn api_error(code: i64) -> ProviderError {
 
 /// `md5(password + salt)` as the Subsonic login token.
 pub(crate) fn token(password: &str, salt: &str) -> String {
-    md5_hex(format!("{password}{salt}").as_bytes())
+    format!("{:x}", md5::compute(format!("{password}{salt}").as_bytes()))
 }
 
 /// 16 lowercase hex characters, different on every run. A salt is a nonce, not a secret, so the

@@ -22,7 +22,6 @@ mod client;
 mod config;
 mod convert;
 mod lrc;
-mod md5;
 mod model;
 mod provider;
 

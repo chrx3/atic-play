@@ -73,6 +73,16 @@ impl LocalLibrary {
         *self.gain_mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn index_path(&self) -> &Path {
+        &self.index_path
+    }
+
+    /// Makes every rescan answer `ScanInProgress` while the guard lives.
+    #[cfg(test)]
+    pub(crate) fn pretend_scanning(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.scanning.lock().unwrap()
+    }
+
     pub fn roots(&self) -> Vec<PathBuf> {
         self.roots.read().unwrap_or_else(|e| e.into_inner()).clone()
     }

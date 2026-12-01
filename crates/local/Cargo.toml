@@ -12,6 +12,8 @@ thiserror.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# Folder watcher (`LocalLibrary::watch`): FSEvents on macOS, inotify on Linux, ReadDirectoryChanges on Windows.
+notify = "9"
 # Only containers and metadata readers: this crate probes files, it never decodes audio.
 symphonia = { version = "0.5", default-features = false, features = [
     "flac", "mp3", "ogg", "wav", "aiff", "isomp4",

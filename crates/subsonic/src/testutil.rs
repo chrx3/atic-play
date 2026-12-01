@@ -6,7 +6,6 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
 use crate::client::token;
-use crate::md5::md5_hex;
 
 pub const PASSWORD: &str = "sesame-test-password";
 pub const API_KEY: &str = "KEY-test-0123456789";
@@ -147,7 +146,7 @@ fn login_ok(request: &Request) -> bool {
         return key == API_KEY && request.param("u").is_none();
     }
     match (request.param("u"), request.param("t"), request.param("s")) {
-        (Some(USERNAME), Some(sent), Some(salt)) => sent == token(PASSWORD, salt) && sent == md5_hex(format!("{PASSWORD}{salt}").as_bytes()),
+        (Some(USERNAME), Some(sent), Some(salt)) => sent == token(PASSWORD, salt),
         _ => false,
     }
 }

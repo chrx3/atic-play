@@ -13,3 +13,5 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+# MD5 is mandated by the Subsonic token auth (`md5(password + salt)`).
+md5 = "0.8"
