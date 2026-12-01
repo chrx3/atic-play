@@ -494,6 +494,7 @@ fn sequential_loop(weak: Weak<Inner>) {
                 // A jump back: that stream is not the one the reader needs any more.
                 if reader.is_some() && reader_epoch != state.epoch {
                     reader = None;
+                    failures = 0;
                 }
                 let buffered = state.buf.len().saturating_sub(state.pos);
                 if !state.eof && buffered < PREFETCH_TARGET {
@@ -518,12 +519,29 @@ fn sequential_loop(weak: Weak<Inner>) {
                     reader = Some(Box::new(response.into_body().into_reader()));
                     reader_epoch = epoch;
                 }
-                Ok(None) => return fail(&inner, epoch, "HTTP 416".into()),
-                Err(FetchError::Fatal(message)) => return fail(&inner, epoch, message),
+                Ok(None) => {
+                    if fail(&inner, epoch, "HTTP 416".into()) {
+                        return;
+                    }
+                    // A seek started a new epoch while the request failed: fetch it instead.
+                    failures = 0;
+                    continue;
+                }
+                Err(FetchError::Fatal(message)) => {
+                    if fail(&inner, epoch, message) {
+                        return;
+                    }
+                    failures = 0;
+                    continue;
+                }
                 Err(FetchError::Transient(message)) => {
                     failures += 1;
                     if failures >= RETRIES {
-                        return fail(&inner, epoch, message);
+                        if fail(&inner, epoch, message) {
+                            return;
+                        }
+                        failures = 0;
+                        continue;
                     }
                     thread::sleep(Duration::from_millis(250 * failures as u64));
                     continue;
@@ -544,7 +562,11 @@ fn sequential_loop(weak: Weak<Inner>) {
                 failures += 1;
                 drop(state);
                 if failures >= RETRIES {
-                    return fail(&inner, epoch, err.to_string());
+                    if fail(&inner, epoch, err.to_string()) {
+                        return;
+                    }
+                    failures = 0;
+                    continue;
                 }
                 thread::sleep(Duration::from_millis(250 * failures as u64));
                 continue;
@@ -559,7 +581,11 @@ fn sequential_loop(weak: Weak<Inner>) {
                 failures += 1;
                 drop(state);
                 if failures >= RETRIES {
-                    return fail(&inner, epoch, "la descarga terminó antes de tiempo".into());
+                    if fail(&inner, epoch, "la descarga terminó antes de tiempo".into()) {
+                        return;
+                    }
+                    failures = 0;
+                    continue;
                 }
                 thread::sleep(Duration::from_millis(250 * failures as u64));
                 continue;
@@ -591,14 +617,21 @@ fn sequential_loop(weak: Weak<Inner>) {
     }
 }
 
-/// Reports a failure of the sequential download to the reader.
-fn fail(inner: &Inner, epoch: u64, message: String) {
+/// Reports a failure of the download to the reader. Returns whether the failure belongs to the
+/// current epoch and was recorded: a failure from an older epoch (a seek started a new one while
+/// it was on its way) is dropped, and the caller must carry on downloading the new epoch instead
+/// of stopping, or the reader would wait for data nobody is fetching.
+fn fail(inner: &Inner, epoch: u64, message: String) -> bool {
     let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
-    if state.epoch == epoch && state.error.is_none() {
+    if state.epoch != epoch {
+        return false;
+    }
+    if state.error.is_none() {
         state.error = Some(message);
     }
     drop(state);
     inner.signal.notify_all();
+    true
 }
 
 /// Keeps the download ahead of the reader.
@@ -657,12 +690,10 @@ fn prefetch_loop(weak: Weak<Inner>) {
         let received = match fetch_into(&inner, start, end, epoch) {
             Ok(received) => received,
             Err(err) => {
-                if let Some(inner) = weak.upgrade() {
-                    let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
-                    if state.epoch == epoch && state.error.is_none() {
-                        state.error = Some(err.to_string());
-                    }
-                    inner.signal.notify_all();
+                if weak.upgrade().is_some_and(|inner| !fail(&inner, epoch, err.to_string())) {
+                    // A seek started a new epoch while this range was failing: fetch it instead
+                    // of leaving it without a downloader.
+                    continue;
                 }
                 return;
             }
@@ -908,6 +939,40 @@ mod tests {
     fn the_size_comes_from_the_content_length() {
         assert_eq!(total_from_content_length("4096"), Some(4096));
         assert_eq!(total_from_content_length("nope"), None);
+    }
+
+    /// A failure from an older epoch is dropped: only the download the reader waits for may
+    /// report an error.
+    #[test]
+    fn a_failure_from_an_old_epoch_is_dropped() {
+        let inner = Inner {
+            url: "http://x.test/audio.m4a".into(),
+            headers: Vec::new(),
+            agent: shared_agent(),
+            state: Mutex::new(State {
+                start: 0,
+                buf: Vec::new(),
+                pos: 0,
+                next: 0,
+                fill_end: 0,
+                error: None,
+                eof: false,
+                epoch: 1,
+                chunk: CHUNK,
+            }),
+            signal: Condvar::new(),
+            total: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
+            on_data: OnData(Box::new(|| {})),
+            sequential: AtomicBool::new(false),
+        };
+        assert!(!fail(&inner, 0, "old".into()));
+        assert!(inner.state.lock().unwrap_or_else(|err| err.into_inner()).error.is_none());
+        assert!(fail(&inner, 1, "new".into()));
+        assert_eq!(
+            inner.state.lock().unwrap_or_else(|err| err.into_inner()).error.as_deref(),
+            Some("new")
+        );
     }
 }
 
@@ -1273,6 +1338,31 @@ mod network_tests {
             server.requests(),
             before,
             "no hace falta descargar otra vez"
+        );
+    }
+
+    /// A failure that lands while the app seeks does not strand the new download without a
+    /// downloader: the reader gets the error instead of waiting for the stall timeout.
+    #[test]
+    #[ignore]
+    fn a_failure_during_a_seek_does_not_stall_the_new_download() {
+        let body = big_body(8 * 1024 * 1024);
+        let server = testing::serve(body);
+        // Every range fails from the start: the first one is already retrying when the app
+        // seeks, so the failure belongs to the old epoch.
+        server.set_status(500);
+        let mut source = HttpSource::new(&server.url, &[], Some(8 * 1024 * 1024), || {})
+            .expect("the download starts");
+        std::thread::sleep(Duration::from_millis(100));
+        source.seek(SeekFrom::Start(6_000_000)).expect("the seek works");
+        let started = Instant::now();
+        let mut rest = Vec::new();
+        let err = source.read_to_end(&mut rest).expect_err("the download is refused");
+        assert!(err.to_string().contains("500"), "{err}");
+        assert!(
+            started.elapsed() < STALL_TIMEOUT,
+            "the reader stalled for {:?}",
+            started.elapsed()
         );
     }
 

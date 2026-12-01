@@ -298,8 +298,15 @@ impl<O: Output> Engine<O> {
     /// resampled as before when it did not.
     fn switch_rate(&mut self, rate: u32) {
         self.rate_tried = true;
-        // Read the position before the clock changes its rate.
-        let at = self.shared.position();
+        // A seek that arrived while the rate was being negotiated is newer than the clock
+        // reading: the clock kept running from the seek target, so the position has drifted
+        // past it. (`restart` drops a pending seek, which is right for a new track but not
+        // here, where it belongs to this one.)
+        let at = self
+            .shared
+            .take_seek()
+            .map(|(_, to)| to)
+            .unwrap_or_else(|| self.shared.position());
         if let Some(format) = self.output.negotiate_rate(rate) {
             log::debug!("engine: the device now runs at {} Hz", format.rate);
             self.format = format;
@@ -321,6 +328,12 @@ impl<O: Output> Engine<O> {
                 self.parked = (self.track.is_some() && had_track)
                     .then_some(Parked { at, play: state != State::Paused });
                 self.shared.report_error(message);
+                if state == State::Ended {
+                    // The track had already ended: there is nothing to resume from. Forgetting
+                    // the end position lets a later `Play` start over instead of seeking back
+                    // to the end.
+                    self.shared.clear_resume_at();
+                }
             }
             DeviceChange::Rebuilt(format) => {
                 let state = self.shared.state();
@@ -370,6 +383,12 @@ impl<O: Output> Engine<O> {
             Command::Play => {
                 if let Some(parked) = &mut self.parked {
                     parked.play = true;
+                } else if self.track.is_some() {
+                    // After `Ended` (or with no device from the start) there is nothing
+                    // parked: remember to play from where the track stopped, or from the
+                    // start, when a device comes back.
+                    let at = self.shared.resume_at().unwrap_or(Duration::ZERO);
+                    self.parked = Some(Parked { at, play: true });
                 }
             }
             Command::Pause => {
@@ -1121,6 +1140,51 @@ mod tests {
         assert_eq!(h.engine.format.rate, 44_100);
         assert_near(h.heard as f64 / 44_100.0, 0.5);
         assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// A seek that arrives while the rate is being negotiated wins over the clock reading: the
+    /// clock kept running from the seek target, so the position has drifted past it.
+    #[test]
+    fn a_seek_during_rate_negotiation_is_not_lost() {
+        let mut h = native_rate_harness(vec![44_100], true);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        // The first decoder is still asking for the rate; the user seeks meanwhile.
+        h.engine.handle(Command::Seek(Duration::from_millis(500)));
+        // Let the clock drift past the seek target before the engine switches rates.
+        std::thread::sleep(Duration::from_millis(300));
+        h.play_to_the_end();
+        assert_eq!(h.device.borrow().asked, [44_100]);
+        // From the seek target, not from where the clock drifted to.
+        assert_near(h.heard as f64 / 44_100.0, 0.5);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// After `Ended` with the device gone, `Play` parks a restart from the beginning: when the
+    /// device comes back the track plays again instead of doing nothing.
+    #[test]
+    fn play_after_the_end_without_a_device_replays_when_it_returns() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        let before = h.heard;
+
+        h.device.borrow_mut().changes.push_back(DeviceChange::Lost("sin dispositivo".into()));
+        h.run_until("el error", |h| !h.errors().is_empty());
+        assert_eq!(h.state(), State::Idle);
+        assert!(h.engine.decoder.is_none());
+
+        // Nothing parked, but the track is still there: `Play` remembers to replay it.
+        h.engine.handle(Command::Play);
+        for _ in 0..10 {
+            h.round();
+        }
+        assert_eq!(h.state(), State::Idle);
+
+        h.device.borrow_mut().changes.push_back(DeviceChange::Rebuilt(Format { rate: RATE, channels: 2 }));
+        h.play_to_the_end();
+        assert_near((h.heard - before) as f64 / RATE as f64, FILE_SECONDS);
+        // The only error is the lost device itself.
+        assert_eq!(h.errors(), ["sin dispositivo".to_string()]);
     }
 
     #[test]

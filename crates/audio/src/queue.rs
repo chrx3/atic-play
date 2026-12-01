@@ -3,6 +3,10 @@
 //! The decoder pushes blocks of interleaved samples; the callback takes them out. The queue
 //! never hands more than a couple of seconds of audio to the decoder, so a slow network cannot
 //! fill the memory.
+//!
+//! Locking: the device callback takes the queue lock on every round, so nothing here wakes
+//! anyone while holding it (the woken thread would try to take it right away). Every method
+//! that signals drops the lock first.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
@@ -56,13 +60,16 @@ impl Queue {
 
     /// Throws away whatever is queued and starts a new epoch. Returns the new epoch.
     pub fn reset(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        inner.epoch = inner.epoch.wrapping_add(1);
-        inner.blocks.clear();
-        inner.frames = 0;
-        inner.finished = false;
+        let epoch = {
+            let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.blocks.clear();
+            inner.frames = 0;
+            inner.finished = false;
+            inner.epoch
+        };
         self.space.notify_all();
-        inner.epoch
+        epoch
     }
 
     /// Pushes a block, waiting for room if the queue is full.
@@ -86,8 +93,10 @@ impl Queue {
 
     /// Changes how many frames the queue holds (the device changed its rate).
     pub fn set_capacity(&self, capacity_frames: usize) {
-        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        inner.capacity = capacity_frames.max(1);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            inner.capacity = capacity_frames.max(1);
+        }
         self.space.notify_all();
     }
 
@@ -124,7 +133,9 @@ impl Queue {
             frames += block.frames;
         }
         inner.frames = inner.frames.saturating_sub(frames);
-        if frames > 0 {
+        let freed = frames > 0;
+        drop(inner);
+        if freed {
             self.space.notify_all();
         }
         frames
@@ -148,11 +159,13 @@ impl Queue {
     /// Says the decoder of `epoch` will not produce anything else. A decoder from an older epoch
     /// (a track that was replaced) is ignored, so it cannot end the new track.
     pub fn finish(&self, epoch: u64) {
-        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        if inner.epoch != epoch {
-            return;
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            if inner.epoch != epoch {
+                return;
+            }
+            inner.finished = true;
         }
-        inner.finished = true;
         self.space.notify_all();
     }
 }

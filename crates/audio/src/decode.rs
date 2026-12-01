@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters};
@@ -31,29 +31,53 @@ const MAX_SEEK_TRIM_SECONDS: u64 = 30;
 /// How many frames the resampler produces at a time.
 const RESAMPLE_CHUNK: usize = 1024;
 
-/// A running decoder. Dropping it does not stop the thread; call `stop`.
+/// A running decoder. Dropping it does not block; call `stop` to wait for it briefly first.
 pub struct DecoderHandle {
     cancel: Arc<AtomicBool>,
     /// The download of the decoder, once it has one: cancelling it wakes a thread blocked on the
     /// network instead of leaving it until the stall timeout.
     http: Arc<Mutex<Option<CancelHandle>>>,
     join: Option<JoinHandle<()>>,
+    /// Set when the thread leaves. It keeps `is_finished` truthful after `stop` gave up waiting
+    /// and left the thread running.
+    done: Arc<AtomicBool>,
 }
 
 impl DecoderHandle {
-    /// Whether the thread is gone: the file ended, it failed, or it was stopped. The audio it
-    /// already queued may still be playing, but nothing will read a seek request any more.
+    /// Whether the thread is gone: the file ended, it failed, or it was stopped and left. It
+    /// stays `false` while a stopped thread is still leaving, so it never claims a thread is
+    /// gone right after `stop`.
     pub fn is_finished(&self) -> bool {
-        self.join.as_ref().is_none_or(|join| join.is_finished())
+        match &self.join {
+            Some(join) => join.is_finished(),
+            None => self.done.load(Ordering::Relaxed),
+        }
     }
 
-    /// Asks the decoder to stop as soon as it can.
+    /// Asks the decoder to stop as soon as it can, and waits a moment for it to leave (it may be
+    /// blocked on the network, woken only by the cancelled download). It never blocks the engine:
+    /// if the thread is still there after about 200 ms it is left running, and `is_finished`
+    /// stays `false` until it really leaves.
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
         if let Some(http) = self.http.lock().unwrap_or_else(|err| err.into_inner()).take() {
             http.cancel();
         }
-        self.join.take();
+        let Some(join) = self.join.as_ref() else { return };
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !join.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if join.is_finished() {
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        } else {
+            // Still blocked (a socket read outlives the cancel): leave it; `done` keeps
+            // `is_finished` truthful until it leaves on its own. Taking the handle also keeps
+            // `Drop` from waiting again.
+            self.join.take();
+        }
     }
 }
 
@@ -81,11 +105,15 @@ pub fn spawn(
     let generation = shared.next_decoder_generation();
     let cancel = Arc::new(AtomicBool::new(false));
     let http = Arc::new(Mutex::new(None));
+    let done = Arc::new(AtomicBool::new(false));
     let thread_cancel = Arc::clone(&cancel);
     let thread_http = Arc::clone(&http);
+    let thread_done = Arc::clone(&done);
     let join = std::thread::Builder::new()
         .name("atic-audio-decode".into())
         .spawn(move || {
+            // Truthful even if the handle stopped waiting: the flag is set on every exit.
+            let _set_done = DoneOnExit(thread_done);
             let decoder = AudioDecoder {
                 shared,
                 generation,
@@ -100,7 +128,17 @@ pub fn spawn(
         cancel,
         http,
         join: Some(join),
+        done,
     })
+}
+
+/// Sets the flag when the decoder thread leaves, however it leaves.
+struct DoneOnExit(Arc<AtomicBool>);
+
+impl Drop for DoneOnExit {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 struct AudioDecoder {
@@ -283,12 +321,7 @@ impl AudioDecoder {
                 Ok(decoder) => decoder,
                 Err(err) => {
                     feed.cancel();
-                    let message = if params.codec == CODEC_TYPE_OPUS {
-                        "el audio está en Opus, un formato que el reproductor aún no soporta".to_string()
-                    } else {
-                        format!("no se pudo crear el decodificador: {err}")
-                    };
-                    self.shared.report_error(message);
+                    self.shared.report_error(decoder_error(&params, &err));
                     return;
                 }
             };
@@ -684,6 +717,16 @@ fn frames_to_skip(required: u64, actual: u64, time_base: Option<TimeBase>, rate:
     frames.round() as usize
 }
 
+/// Why a track cannot be decoded: Opus gets its own message (Symphonia 0.5 has no Opus
+/// decoder), anything else the underlying error.
+fn decoder_error(params: &CodecParameters, err: &dyn std::fmt::Display) -> String {
+    if params.codec == CODEC_TYPE_OPUS {
+        "el audio está en Opus, un formato que el reproductor aún no soporta".to_string()
+    } else {
+        format!("no se pudo crear el decodificador: {err}")
+    }
+}
+
 /// Describes what is being played, from what the demuxer says about the track.
 fn played_format(
     params: &CodecParameters,
@@ -941,6 +984,63 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// `stop` on a thread that already left reaps it: it stays finished.
+    #[test]
+    fn stop_reaps_a_thread_that_already_left() {
+        let done = Arc::new(AtomicBool::new(true));
+        let join = std::thread::spawn(|| {});
+        let mut handle = DecoderHandle {
+            cancel: Arc::new(AtomicBool::new(false)),
+            http: Arc::new(Mutex::new(None)),
+            join: Some(join),
+            done,
+        };
+        handle.stop();
+        assert!(handle.is_finished());
+    }
+
+    /// `stop` waits only a moment for a thread that ignores the cancel (a socket read
+    /// outlives it) and leaves it running without blocking: `is_finished` stays `false`
+    /// until the thread really leaves instead of claiming it is gone.
+    #[test]
+    fn stop_does_not_wait_for_a_stuck_thread_and_stays_truthful() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_done = Arc::clone(&done);
+        let join = std::thread::spawn(move || {
+            let _set_done = DoneOnExit(thread_done);
+            while !thread_cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Keeps running past the stop, like a socket read outliving the cancel.
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let mut handle = DecoderHandle {
+            cancel,
+            http: Arc::new(Mutex::new(None)),
+            join: Some(join),
+            done,
+        };
+
+        let started = Instant::now();
+        handle.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stop blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(!handle.is_finished());
+        // A second stop (what `Drop` does) does not wait again.
+        handle.stop();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the second stop blocked for {:?}",
+            started.elapsed()
+        );
+        assert!(!handle.is_finished());
+    }
+
     #[test]
     fn an_expired_url_keeps_its_recognisable_message() {
         let io = SymphoniaError::IoError(std::io::Error::other(crate::SOURCE_EXPIRED_MESSAGE));
@@ -955,6 +1055,40 @@ mod tests {
         let other = describe("error leyendo el archivo", &"HTTP 500", None);
         assert!(!crate::is_source_expired(&other));
         assert!(other.contains("HTTP 500"));
+    }
+
+    #[test]
+    fn opus_gets_its_own_clear_error() {
+        let params = CodecParameters { codec: CODEC_TYPE_OPUS, ..CodecParameters::default() };
+        let message = decoder_error(&params, &"no suitable decoder");
+        assert_eq!(
+            message,
+            "el audio está en Opus, un formato que el reproductor aún no soporta"
+        );
+
+        // Anything else keeps the underlying error.
+        let params = CodecParameters {
+            codec: symphonia::core::codecs::CODEC_TYPE_FLAC,
+            ..CodecParameters::default()
+        };
+        let message = decoder_error(&params, &"HTTP 500");
+        assert!(message.contains("HTTP 500"), "{message}");
+        assert!(!message.contains("Opus"), "{message}");
+    }
+
+    #[test]
+    fn codecs_get_their_plain_names() {
+        let params = CodecParameters {
+            codec: symphonia::core::codecs::CODEC_TYPE_FLAC,
+            ..CodecParameters::default()
+        };
+        assert_eq!(codec_name(&params), "FLAC");
+        let params = CodecParameters {
+            codec: symphonia::core::codecs::CODEC_TYPE_MP3,
+            ..CodecParameters::default()
+        };
+        assert_eq!(codec_name(&params), "MP3");
+        assert_eq!(codec_name(&CodecParameters::default()), "desconocido");
     }
 
     #[test]

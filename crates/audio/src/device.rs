@@ -32,24 +32,33 @@ pub fn pick_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig>
         return Ok(default);
     }
 
-    let mut fallback = None;
     let ranges = device.supported_output_configs().context("no se pudieron ver los formatos del dispositivo")?;
-    for range in ranges {
-        if range.sample_format() != cpal::SampleFormat::F32 || range.channels() > 2 {
-            continue;
-        }
-        let rate = range.max_sample_rate().min(cpal::SampleRate(48_000));
-        let Some(config) = range.try_with_sample_rate(rate) else { continue };
-        if range.channels() == 2 {
-            return Ok(config);
-        }
-        fallback.get_or_insert(config);
-    }
-    fallback.ok_or_else(|| {
+    pick_config_from_ranges(ranges).ok_or_else(|| {
         anyhow::anyhow!(
             "el dispositivo de audio no ofrece una salida de 32 bits en coma flotante (y el motor la necesita)"
         )
     })
+}
+
+/// Picks a configuration the engine can work with out of the ranges a device offers: f32
+/// samples, stereo when possible, at 48 kHz clamped into what the device offers (a DAC whose
+/// lowest rate is above 48 kHz gets its lowest rate instead of an error).
+fn pick_config_from_ranges(
+    ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+) -> Option<cpal::SupportedStreamConfig> {
+    let mut fallback = None;
+    for range in ranges {
+        if range.sample_format() != cpal::SampleFormat::F32 || range.channels() > 2 {
+            continue;
+        }
+        let clamped = 48_000u32.clamp(range.min_sample_rate().0, range.max_sample_rate().0);
+        let Some(config) = range.try_with_sample_rate(cpal::SampleRate(clamped)) else { continue };
+        if range.channels() == 2 {
+            return Some(config);
+        }
+        fallback.get_or_insert(config);
+    }
+    fallback
 }
 
 /// The system's output devices, with the default one marked.
@@ -111,6 +120,9 @@ fn build_stream(
                 out.fill(0.0);
 
                 // Take whatever the decoder has ready, straight into the device's buffer.
+                // `take_into` drops the queue lock before waking the decoder, and `render`
+                // below only moves the clock under its own lock: the callback never wakes
+                // anyone while holding a lock.
                 let count = data_shared.queue.take_into(out, channels);
 
                 // Apply the volume with a short ramp so there are no clicks, and keep the peaks
@@ -404,5 +416,44 @@ mod tests {
         assert_eq!(config_for_rate(ranges, 44_100, 2).expect("a config").channels(), 2);
         let mono_and_stereo_only = vec![range(1, 44_100, 48_000, SampleFormat::F32), range(2, 44_100, 48_000, SampleFormat::F32)];
         assert_eq!(config_for_rate(mono_and_stereo_only, 48_000, 1).expect("a config").channels(), 1);
+    }
+
+    #[test]
+    fn a_dac_that_starts_above_48_khz_uses_its_lowest_rate() {
+        let ranges = vec![range(2, 88_200, 192_000, SampleFormat::F32)];
+        let config = pick_config_from_ranges(ranges).expect("the lowest rate");
+        assert_eq!((config.sample_rate().0, config.channels()), (88_200, 2));
+    }
+
+    #[test]
+    fn a_high_rate_dac_with_only_mono_still_plays() {
+        let ranges = vec![range(1, 96_000, 192_000, SampleFormat::F32)];
+        let config = pick_config_from_ranges(ranges).expect("the mono fallback");
+        assert_eq!((config.sample_rate().0, config.channels()), (96_000, 1));
+    }
+
+    #[test]
+    fn lower_rates_still_prefer_48_khz() {
+        let ranges = vec![range(2, 44_100, 96_000, SampleFormat::F32)];
+        let config = pick_config_from_ranges(ranges).expect("a config");
+        assert_eq!((config.sample_rate().0, config.channels()), (48_000, 2));
+        // Stereo wins over a mono range even when mono comes first.
+        let ranges = vec![
+            range(1, 44_100, 96_000, SampleFormat::F32),
+            range(2, 88_200, 192_000, SampleFormat::F32),
+        ];
+        let config = pick_config_from_ranges(ranges).expect("stereo");
+        assert_eq!((config.sample_rate().0, config.channels()), (88_200, 2));
+    }
+
+    #[test]
+    fn without_f32_nothing_plays() {
+        let ranges = vec![
+            range(2, 44_100, 192_000, SampleFormat::I16),
+            range(6, 44_100, 192_000, SampleFormat::F32),
+        ];
+        assert!(pick_config_from_ranges(ranges).is_none());
+        let empty: Vec<SupportedStreamConfigRange> = Vec::new();
+        assert!(pick_config_from_ranges(empty).is_none());
     }
 }
