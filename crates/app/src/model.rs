@@ -13,7 +13,8 @@ use gpui::{App, AppContext as _, Context, Entity, Hsla, SharedString, hsla};
 use gpui_m3::{TextFieldEvent,Scheme, SchemeVariant, animate_scheme};
 use play_provider::{
     AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, Card, Hub, MatchKind, PlaylistCard, Prefs,
-    ProviderError, ResolveCache, Resolved, SearchResults, Shelf, StreamFormat, StreamInfo, Track, ids,
+    ProviderError, ProviderInfo, ResolveCache, Resolved, SearchResults, Shelf, StreamFormat,
+    StreamInfo, Track, ids,
 };
 
 use crate::audio::Engine;
@@ -21,6 +22,7 @@ use crate::covers::CoverCache;
 use crate::dev;
 use crate::providers;
 use crate::queue;
+use crate::scope::{self, Merged, Part, SearchScope};
 use crate::settings;
 
 /// Playback position, apart from [`Model`] so its ticks redraw only the progress bars.
@@ -345,6 +347,14 @@ pub struct Model {
     pub search_tab: usize,
     search_generation: u64,
     last_search: SharedString,
+    /// Where the search looks (kept in the settings).
+    pub search_scope: SearchScope,
+    /// The sources the last search asked, what each has answered and how many are still working.
+    search_targets: Vec<String>,
+    search_parts: Vec<Part>,
+    search_pending: usize,
+    /// The output device and the sample rate (see `output.rs`).
+    pub output: crate::output::OutputState,
 
     pub current: Option<Track>,
     /// Which provider gave the stream of `current`, once it arrived.
@@ -412,7 +422,7 @@ impl Model {
             clock,
             audio: Engine::new(),
             account: crate::account::AccountState::default(),
-            library: crate::library::Library::default(),
+            library: crate::library::Library::new(settings::browse().library_source),
             dialogs: crate::dialogs::Dialogs::new(cx),
             sources: crate::sources_ui::SourcesState::new(cx),
             home: Load::Loading,
@@ -428,6 +438,11 @@ impl Model {
             search_tab: 0,
             search_generation: 0,
             last_search: SharedString::default(),
+            search_scope: SearchScope::from_saved(settings::browse().search_scope.as_deref()),
+            search_targets: Vec::new(),
+            search_parts: Vec::new(),
+            search_pending: 0,
+            output: crate::output::OutputState::new(),
             current: None,
             now_source: None,
             queue: Vec::new(),
@@ -507,6 +522,7 @@ impl Model {
         })
         .detach();
         model.restore_session(cx);
+        model.start_output(cx);
         model.refresh_home(cx);
         model.start_account(cx);
         // The made-up catalog stands alone: the user's own sources are for the real app.
@@ -963,66 +979,200 @@ impl Model {
         }
         self.search = Load::Loading;
         cx.notify();
-        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
             if delay > Duration::ZERO {
                 cx.background_executor().timer(delay).await;
             }
-            let current = this
-                .update(cx, |model, cx| {
-                    if model.search_generation != generation {
-                        return false;
-                    }
-                    model.spawn_suggestions(query.clone(), generation, cx);
-                    true
-                })
-                .unwrap_or(false);
-            if !current {
-                return;
-            }
-            let search_query = query.clone();
-            let results = cx
-                .background_spawn(async move {
-                    providers::catalog_provider(&hub).and_then(|id| hub.search(&id, &search_query))
-                })
-                .await;
             this.update(cx, |model, cx| {
                 if model.search_generation != generation {
                     return;
                 }
-                model.search = match results {
-                    Ok(results) => {
-                        log::info!(
-                            "search «{query}»: {} songs, {} albums, {} artists, {} playlists",
-                            results.songs.len(),
-                            results.albums.len(),
-                            results.artists.len(),
-                            results.playlists.len()
-                        );
-                        Load::Ready(Arc::new(results))
-                    }
-                    Err(err) => {
-                        log::warn!("search «{query}» failed: {err}");
-                        Load::Failed(err.into())
-                    }
-                };
-                // The results take over: the suggestions were only there while waiting.
-                model.suggestions_open = false;
-                cx.notify();
+                model.spawn_suggestions(query.clone(), generation, cx);
+                model.run_search(query, generation, cx);
             })
             .ok();
         })
         .detach();
     }
 
-    /// Asks the provider for suggestions and keeps them if nobody searched in the meantime.
+    /// The sources the search can ask: the ones with a catalog, in the order of the hub.
+    pub fn searchable_sources(&self) -> Vec<ProviderInfo> {
+        self.hub
+            .infos()
+            .into_iter()
+            .filter(|info| info.capabilities.catalog)
+            .collect()
+    }
+
+    /// The ids of the sources the scope asks right now.
+    fn search_target_ids(&self) -> Vec<String> {
+        let searchable: Vec<String> = self.searchable_sources().into_iter().map(|info| info.id).collect();
+        self.search_scope.targets(&searchable)
+    }
+
+    /// The scope as it applies now: a chosen source that is gone reads as "Todo".
+    pub fn search_scope_now(&self) -> SearchScope {
+        let searchable: Vec<String> = self.searchable_sources().into_iter().map(|info| info.id).collect();
+        self.search_scope.effective(&searchable)
+    }
+
+    /// Changes where the search looks, keeps the choice and asks again when there is something
+    /// to look for.
+    pub fn set_search_scope(&mut self, scope: SearchScope, cx: &mut Context<Self>) {
+        if self.search_scope_now() == scope {
+            return;
+        }
+        let mut browse = settings::browse();
+        browse.search_scope = scope.saved();
+        settings::save_browse(&browse);
+        self.search_scope = scope;
+        if self.view.kind() == ViewKind::Search && !self.query.trim().is_empty() {
+            let query = self.query.clone();
+            self.submit_query(query, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    /// Where the search looks, as the empty search page says it: the name of the source, or
+    /// "tus fuentes" when it asks several.
+    pub fn search_place(&self) -> String {
+        let searchable = self.searchable_sources();
+        let name = match self.search_scope_now() {
+            SearchScope::Source(id) => searchable.iter().find(|info| info.id == id).map(|info| info.name.clone()),
+            SearchScope::All if searchable.len() == 1 => searchable.first().map(|info| info.name.clone()),
+            SearchScope::All => None,
+        };
+        name.unwrap_or_else(|| "tus fuentes".to_string())
+    }
+
+    /// Whether the results of the last search come from more than one source, so each song says
+    /// which one it is from.
+    pub fn search_shows_origin(&self) -> bool {
+        self.search_targets.len() > 1
+    }
+
+    /// The name of the source that owns a song or a card, for the small mark in a mixed search.
+    pub fn source_name_of(&self, id: &str) -> Option<String> {
+        let owner = ids::provider_of(id)?;
+        self.hub.by_id(owner).map(|provider| provider.info().name)
+    }
+
+    /// Starts one request per source the scope asks. Each answer is put together with the ones
+    /// before it as it arrives, so a slow source does not hold the fast ones back, and one that
+    /// fails does not hide the others.
+    fn run_search(&mut self, query: String, generation: u64, cx: &mut Context<Self>) {
+        let targets = self.search_target_ids();
+        self.search_targets = targets.clone();
+        self.search_parts.clear();
+        self.search_pending = targets.len();
+        if targets.is_empty() {
+            self.search = Load::Failed(ProviderError::Unsupported.into());
+            self.suggestions_open = false;
+            cx.notify();
+            return;
+        }
+        for source in targets {
+            let hub = self.hub.clone();
+            let hub_used = hub.clone();
+            let query = query.clone();
+            cx.spawn(async move |this, cx| {
+                let (provider, term) = (source.clone(), query.clone());
+                let result = cx
+                    .background_spawn(async move { hub.search(&provider, &term) })
+                    .await;
+                this.update(cx, |model, cx| {
+                    model.search_arrived(generation, &query, source, result, &hub_used, cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// One source answered: the page shows what is in so far.
+    fn search_arrived(
+        &mut self,
+        generation: u64,
+        query: &str,
+        source: String,
+        result: Result<SearchResults, ProviderError>,
+        hub_used: &Arc<Hub>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.search_generation != generation {
+            return;
+        }
+        self.search_pending = self.search_pending.saturating_sub(1);
+        let is_account = self
+            .hub
+            .by_id(&source)
+            .is_some_and(|provider| providers::has_account(&provider.info()));
+        let result = match result {
+            // Another source refusing its credentials is not the account's session expiring.
+            Err(error) if !is_account => Err(providers::foreign_error(error)),
+            other => other,
+        };
+        match &result {
+            Ok(results) => log::info!(
+                "search «{query}» in {source}: {} songs, {} albums, {} artists, {} playlists",
+                results.songs.len(),
+                results.albums.len(),
+                results.artists.len(),
+                results.playlists.len()
+            ),
+            Err(err) => log::warn!("search «{query}» in {source} failed: {err}"),
+        }
+        let session_lost = is_account
+            && self.account.signed_in
+            && !self.account.expired
+            && result.as_ref().is_err_and(ProviderError::is_signed_out);
+        self.search_parts.push(Part { source, result });
+        if session_lost {
+            // The account's cookies died: go anonymous and search again with the public client.
+            let error = ProviderError::SignedOut;
+            if self.session_error(hub_used, &error, cx) && self.account.expired {
+                let query = self.query.clone();
+                self.submit_query(query, cx);
+                return;
+            }
+        }
+        self.search = match scope::merge(&self.search_targets, &self.search_parts, self.search_pending) {
+            Merged::Loading => Load::Loading,
+            Merged::Ready(results) => Load::Ready(Arc::new(results)),
+            Merged::Failed(err) => Load::Failed(err.into()),
+        };
+        // The results take over: the suggestions were only there while waiting.
+        if !self.search.is_loading() {
+            self.suggestions_open = false;
+        }
+        if self.search_pending == 0 {
+            let failed = scope::failed_sources(&self.search_targets, &self.search_parts);
+            if !failed.is_empty() {
+                let names: Vec<String> = failed
+                    .into_iter()
+                    .map(|id| {
+                        self.hub
+                            .by_id(id)
+                            .map_or_else(|| id.to_string(), |provider| provider.info().name)
+                    })
+                    .collect();
+                self.say(format!("No se pudo buscar en {}", names.join(", ")), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asks the first source that has suggestions and keeps them if nobody searched in the
+    /// meantime.
     fn spawn_suggestions(&mut self, query: String, generation: u64, cx: &mut Context<Self>) {
         let hub = self.hub.clone();
+        let order = self.search_target_ids();
         let label = query.clone();
         cx.spawn(async move |this, cx| {
             let list = cx
                 .background_spawn(async move {
-                    providers::catalog_provider(&hub).and_then(|id| hub.search_suggestions(&id, &query))
+                    scope::first_suggestions(&order, |id| hub.search_suggestions(id, &query))
                 })
                 .await;
             this.update(cx, |model, cx| {
@@ -1034,6 +1184,8 @@ impl Model {
                         model.suggestions = list;
                         model.suggestion_selected = 0;
                     }
+                    // No source suggests: the field just has none, which is not worth a warning.
+                    Err(ProviderError::Unsupported) => {}
                     Err(err) => log::warn!("suggestions «{label}» failed: {err}"),
                 }
                 cx.notify();
@@ -1944,6 +2096,11 @@ impl Model {
             hash = hash.wrapping_mul(16777619);
         }
         Some(hsla((hash % 360) as f32 / 360., 0.4, 0.45, 1.))
+    }
+
+    /// The quality badge of the song that is playing, when the source and the format are known.
+    pub fn quality_badge(&self) -> Option<crate::badge::QualityBadge> {
+        crate::badge::quality_badge(self.now_source.as_ref(), self.audio.current_format().as_ref())
     }
 
     /// Why there is no sound, when the engine could not start at all.

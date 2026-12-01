@@ -38,6 +38,31 @@ const NOTIFY_BATCH: Duration = Duration::from_millis(90);
 
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) atic-play/0.1";
 
+/// The biggest cover file read from disk: a cover is a few hundred KB, so anything past this is
+/// not one (or would only waste memory).
+const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Where a cover comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum CoverSource {
+    /// A file on this computer (`file:///…` as the local library writes it, or a plain path).
+    File(PathBuf),
+    /// Anything else is downloaded.
+    Remote,
+}
+
+impl CoverSource {
+    /// `http(s)://` is always remote, even where it would also read as a path; a `file://` URI
+    /// or an absolute path is a file.
+    fn of(url: &str) -> Self {
+        let lower = url.get(..8).unwrap_or(url).to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Self::Remote;
+        }
+        play_local::path_from_file_uri(url).map_or(Self::Remote, Self::File)
+    }
+}
+
 /// Which of the two decoded sizes to ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtSize {
@@ -170,7 +195,12 @@ impl CoverCache {
     /// on disk, not the decoded sprite of the app). It is written when the big cover arrives and
     /// survives restarts, so it is looked up on disk and not in memory.
     pub fn artwork(&self, url: Option<&str>) -> Option<PathBuf> {
-        let path = artwork_file_path(url?)?;
+        let url = url?;
+        // A cover that already is a file needs no copy: the panel reads it where it is.
+        if let CoverSource::File(path) = CoverSource::of(url) {
+            return path.is_file().then_some(path);
+        }
+        let path = artwork_file_path(url)?;
         path.is_file().then_some(path)
     }
 
@@ -225,10 +255,17 @@ impl CoverCache {
             let agent = self.agent.clone();
             let fetched = url.clone();
             cx.spawn(async move |this, cx| {
+                let source = CoverSource::of(&fetched);
+                let is_file = matches!(source, CoverSource::File(_));
                 let download = {
                     let agent = agent.clone();
                     let url = fetched.clone();
-                    async move { fetch(&agent, &url) }
+                    async move {
+                        match source {
+                            CoverSource::File(path) => read_file(&path),
+                            CoverSource::Remote => fetch(&agent, &url),
+                        }
+                    }
                 };
                 let bytes = cx.background_spawn(download).await;
                 let decoded = match bytes {
@@ -236,7 +273,7 @@ impl CoverCache {
                         // The panel of the system wants a file; the big cover is the one it
                         // shows. Writing it here means it is ready before the track is asked
                         // about, and it is not downloaded twice on the next launch.
-                        if size == ArtSize::Large {
+                        if size == ArtSize::Large && !is_file {
                             let stored = bytes.clone();
                             let for_url = url.clone();
                             let written = cx
@@ -382,6 +419,19 @@ fn fetch(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
         return Err("la respuesta vino vacía".into());
     }
     Ok(bytes)
+}
+
+/// The bytes of a cover file. The errors read like the download's, so the retry and its log work
+/// the same for both.
+fn read_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let length = std::fs::metadata(path).map_err(|err| err.to_string())?.len();
+    if length == 0 {
+        return Err("el archivo de la portada está vacío".into());
+    }
+    if length > MAX_FILE_BYTES {
+        return Err("el archivo de la portada es demasiado grande".into());
+    }
+    std::fs::read(path).map_err(|err| err.to_string())
 }
 
 /// Center-crops to a square, resizes to the size asked for and prepares it for GPUI's sprite
@@ -576,6 +626,43 @@ mod tests {
         assert_eq!(retry_delay(3), Duration::from_secs(30));
         assert!(retry_delay(3) > retry_delay(2));
         assert!(retry_delay(2) > retry_delay(1));
+    }
+
+    #[test]
+    fn a_file_cover_is_told_from_a_download() {
+        let folder = std::env::temp_dir().join("música de prueba").join("portada #1.jpg");
+        let uri = play_local::file_uri(&folder);
+        assert_eq!(CoverSource::of(&uri), CoverSource::File(folder.clone()));
+        // A plain absolute path is a file too.
+        assert_eq!(
+            CoverSource::of(&folder.to_string_lossy()),
+            CoverSource::File(folder)
+        );
+        for remote in [
+            "https://lh3.googleusercontent.com/abc=w544",
+            "http://musica.local:4533/rest/getCoverArt?id=1",
+            "HTTPS://Example.test/a.jpg",
+            "relative/cover.jpg",
+            "",
+        ] {
+            assert_eq!(CoverSource::of(remote), CoverSource::Remote, "{remote}");
+        }
+    }
+
+    #[test]
+    fn a_missing_or_empty_cover_file_fails_like_a_download_so_it_backs_off() {
+        let dir = std::env::temp_dir().join(format!("atic-play-cover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.jpg");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(read_file(&empty).is_err());
+        assert!(read_file(&dir.join("missing.jpg")).is_err());
+        let real = dir.join("real.png");
+        std::fs::write(&real, b"not really a png").unwrap();
+        assert_eq!(read_file(&real).unwrap(), b"not really a png");
+        // The bytes are not an image: the decode fails and the usual backoff takes over.
+        assert!(decode(&read_file(&real).unwrap(), ArtSize::Thumb).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

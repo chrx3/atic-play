@@ -10,7 +10,7 @@ use gpui::{
     WindowAppearance, div, prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
-    Button, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, Switch, TextArea,
+    Button, ChoiceRow, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, Switch, TextArea,
     TextField, Theme,
     theme::{
         type_scale::{LABEL_MEDIUM, TypeScaleExt},
@@ -20,9 +20,10 @@ use gpui_m3::{
 use crate::icons::icon;
 use crate::library::{LibTab, Support};
 use crate::model::{Load, Model};
+use crate::output;
 use crate::settings;
 use crate::sources;
-use play_provider::Track;
+use play_provider::{Track, ids};
 
 /// What is open, if anything.
 pub struct Dialogs {
@@ -90,11 +91,16 @@ impl Model {
         self.dialogs.song = None;
         self.dialogs.shortcuts = false;
         let support = self.write_support(&track.id);
+        // The song goes to the playlists of the source it belongs to, wherever it was found.
+        let owner = ids::provider_of(&track.id).map(str::to_string);
+        let playlists = self.playlists_of(&track.id);
         self.dialogs.add = Some(track);
         match support {
             Support::Yes => {
-                if self.library.playlists.ready().is_none() {
-                    self.library_retry(LibTab::Playlists, cx);
+                if let Some(owner) = owner
+                    && playlists.ready().is_none()
+                {
+                    self.library_retry_in(&owner, LibTab::Playlists, cx);
                 }
             }
             Support::NeedsLogin => self.say("Inicia sesión para guardar canciones en tus listas", cx),
@@ -296,12 +302,12 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
         .into_any_element()
 }
 
-/// The account's playlists, plus a new one.
+/// The playlists of the source the song belongs to, plus a new one.
 fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let (state, field) = {
         let model = model.read(cx);
-        (model.library.playlists.clone(), model.dialogs.text.clone())
+        (model.playlists_of(&track.id), model.dialogs.text.clone())
     };
 
     let mut rows = div().flex().flex_col().gap(px(2.));
@@ -383,7 +389,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
                 .text_color(s.on_surface_variant)
                 .child(format!("«{}» — {}", track.title, track.artist)),
         )
-        // Every list of the account, scrolling when they do not fit.
+        // Every list of that source, scrolling when they do not fit.
         .child(
             div()
                 .id("add-to-playlist-scroll")
@@ -688,9 +694,16 @@ fn sources_row(model: &Entity<Model>) -> AnyElement {
 /// change is saved and reaches the next song at once.
 fn audio_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
-    let (audio, normalization) = {
+    let (audio, normalization, engine_ready, rows, listing, native_rate) = {
         let model = model.read(cx);
-        (model.prefs.audio.clone(), model.normalization_choice())
+        (
+            model.prefs.audio.clone(),
+            model.normalization_choice(),
+            model.audio.available(),
+            output::device_rows(&model.output.devices, model.output.chosen.as_deref()),
+            model.output.listing && !model.output.listed,
+            model.output.native_rate,
+        )
     };
 
     let quality = SegmentedButtons::new(
@@ -782,6 +795,59 @@ fn audio_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             "Si una fuente no puede sonar la canción, se intenta con la que sigue.",
             fallback,
         ))
+        // Without an engine there is no sound to send anywhere.
+        .when(engine_ready, |block| {
+            block
+                .child(output_picker(model, &s, rows, listing))
+                .child(pref_row(
+                    &s,
+                    "Usar la frecuencia original de la canción",
+                    "Evita convertirla si tu dispositivo lo permite. Se nota desde la siguiente canción.",
+                    Switch::new("audio-native-rate", native_rate).on_toggle({
+                        let model = model.clone();
+                        move |on, _, cx| model.update(cx, |model, cx| model.set_native_rate(on, cx))
+                    }),
+                ))
+        })
+        .into_any_element()
+}
+
+/// "Salida de audio": the system's default and every device, one to choose. The list was asked
+/// for away from the window when the preferences opened.
+fn output_picker(
+    model: &Entity<Model>,
+    s: &gpui_m3::Scheme,
+    rows: Vec<output::DeviceRow>,
+    listing: bool,
+) -> AnyElement {
+    let mut list = div().flex().flex_col().gap(px(4.));
+    for (index, row) in rows.into_iter().enumerate() {
+        let model = model.clone();
+        let id = row.id.clone();
+        let mut choice = ChoiceRow::radio(("audio-output", index), row.label, row.selected)
+            .on_click(move |_, _, cx| {
+                let id = id.clone();
+                model.update(cx, |model, cx| model.choose_output_device(id, cx));
+            });
+        if let Some(description) = row.description {
+            choice = choice.description(description);
+        }
+        list = list.child(choice);
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(div().text_size(px(13.)).text_color(s.on_surface).child("Salida de audio"))
+        .child(list)
+        .when(listing, |column| {
+            column.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(s.on_surface_variant)
+                    .child("Buscando dispositivos…"),
+            )
+        })
         .into_any_element()
 }
 

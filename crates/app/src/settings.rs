@@ -183,6 +183,65 @@ where
     Ok(sources::parse_list(&value))
 }
 
+/// Where the sound goes. Read field by field, like [`Prefs`]: a damaged field only loses itself.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputPrefs {
+    /// The output device the user chose (its id in the audio engine); `None` follows the
+    /// system's default output.
+    pub device: Option<String>,
+    /// Run the output at the sample rate of each song, when the device allows it.
+    pub native_sample_rate: bool,
+}
+
+impl OutputPrefs {
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        Self {
+            device: object
+                .get("device")
+                .and_then(|device| device.as_str())
+                .map(str::trim)
+                .filter(|device| !device.is_empty())
+                .map(str::to_string),
+            native_sample_rate: object
+                .get("native_sample_rate")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// What the Biblioteca and the search remember about which source they look at. Read field by
+/// field, like [`OutputPrefs`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowsePrefs {
+    /// The source whose library the Biblioteca shows; `None` is the first one that has a library.
+    pub library_source: Option<String>,
+    /// The source the search asks; `None` is all of them.
+    pub search_scope: Option<String>,
+}
+
+impl BrowsePrefs {
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        let id = |key: &str| {
+            object
+                .get(key)
+                .and_then(|id| id.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        };
+        Self { library_source: id("library_source"), search_scope: id("search_scope") }
+    }
+}
+
 /// Everything the file holds. Every field is optional so an old file still reads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -203,6 +262,10 @@ pub struct Settings {
     pub sources: Vec<SourceConfig>,
     /// Which ReplayGain value evens out the volume, when normalization is on.
     pub replay_gain: GainChoice,
+    /// The output device and the sample rate.
+    pub output: OutputPrefs,
+    /// Which source the Biblioteca and the search look at.
+    pub browse: BrowsePrefs,
 }
 
 impl Settings {
@@ -262,6 +325,8 @@ impl Settings {
             // Each source reads on its own: a damaged one only loses itself.
             sources: map.get("sources").map_or_else(Vec::new, sources::parse_list),
             replay_gain: section(&map, "replay_gain").unwrap_or_default(),
+            output: map.get("output").map_or_else(OutputPrefs::default, OutputPrefs::from_value),
+            browse: map.get("browse").map_or_else(BrowsePrefs::default, BrowsePrefs::from_value),
         })
     }
 }
@@ -439,6 +504,30 @@ pub fn replay_gain() -> GainChoice {
 
 pub fn save_replay_gain(choice: GainChoice) {
     update(|settings| settings.replay_gain = choice);
+}
+
+/// The output device and the sample rate the user chose.
+pub fn output() -> OutputPrefs {
+    get().output
+}
+
+pub fn save_output(output: &OutputPrefs) {
+    if get().output == *output {
+        return;
+    }
+    update(|settings| settings.output = output.clone());
+}
+
+/// The source the Biblioteca and the search were left on.
+pub fn browse() -> BrowsePrefs {
+    get().browse
+}
+
+pub fn save_browse(browse: &BrowsePrefs) {
+    if get().browse == *browse {
+        return;
+    }
+    update(|settings| settings.browse = browse.clone());
 }
 
 /// Where a local library keeps the index of its last scan: `<data dir>/atic-play/local-<id>.json`
@@ -798,6 +887,26 @@ mod tests {
         let settings = Settings::parse(raw).unwrap().sanitized();
         assert_eq!(settings.session, None);
         assert!(!settings.music.audio.fallback);
+    }
+
+    #[test]
+    fn the_output_and_browse_sections_read_field_by_field() {
+        let raw = r#"{"output": {"device": "  Auriculares  ", "native_sample_rate": "yes"},
+                      "browse": {"library_source": "casa", "search_scope": 7}}"#;
+        let settings = Settings::parse(raw).unwrap().sanitized();
+        // The damaged field falls back alone; what was fine is kept (and trimmed).
+        assert_eq!(settings.output.device.as_deref(), Some("Auriculares"));
+        assert!(!settings.output.native_sample_rate);
+        assert_eq!(settings.browse.library_source.as_deref(), Some("casa"));
+        assert_eq!(settings.browse.search_scope, None);
+        // An empty id is no choice; a section that is not an object is the default.
+        let raw = r#"{"output": {"device": "", "native_sample_rate": true}, "browse": "broken"}"#;
+        let settings = Settings::parse(raw).unwrap().sanitized();
+        assert_eq!(settings.output, OutputPrefs { device: None, native_sample_rate: true });
+        assert_eq!(settings.browse, BrowsePrefs::default());
+        // Files from before these sections still read.
+        let old = Settings::parse(r#"{"dark": true}"#).unwrap();
+        assert_eq!((old.output, old.browse), (OutputPrefs::default(), BrowsePrefs::default()));
     }
 
     // ------------------------------------------------------------ sources

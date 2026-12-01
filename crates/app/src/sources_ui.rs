@@ -126,6 +126,10 @@ impl SourcesState {
         let field = |cx: &mut Context<Model>, label: &'static str, hint: &'static str| {
             cx.new(|cx| TextField::new(cx).label(label).placeholder(hint))
         };
+        // The password and the API key are drawn as dots and cannot be copied out of the field.
+        let secret = |cx: &mut Context<Model>, label: &'static str, hint: &'static str| {
+            cx.new(|cx| TextField::new(cx).label(label).placeholder(hint).secret(true))
+        };
         let form = FormState {
             editing: None,
             has_secret: false,
@@ -139,8 +143,8 @@ impl SourcesState {
             name: field(cx, "Nombre", "Mi Navidrome"),
             url: field(cx, "Dirección del servidor", "https://demo.navidrome.org"),
             username: field(cx, "Usuario", "Tu usuario"),
-            password: field(cx, "Contraseña", "Tu contraseña"),
-            api_key: field(cx, "Clave de API", "Tu clave de API"),
+            password: secret(cx, "Contraseña", "Tu contraseña"),
+            api_key: secret(cx, "Clave de API", "Tu clave de API"),
         };
         Self {
             open: false,
@@ -328,7 +332,7 @@ impl Model {
     /// in the order of preference. When that changes which provider the pages come from, they
     /// load again.
     fn rebuild_hub(&mut self, cx: &mut Context<Self>) {
-        let before = self.page_providers();
+        let catalog_before = providers::catalog_provider(&self.hub).ok();
         let mut list: Vec<Arc<dyn play_provider::Provider>> = self
             .hub
             .providers()
@@ -347,27 +351,20 @@ impl Model {
         self.hub = Arc::new(providers::hub_in_order(list, &self.prefs));
         let names: Vec<String> = self.hub.infos().into_iter().map(|info| info.id).collect();
         log::info!("music sources: {}", names.join(", "));
-        if before != self.page_providers() {
+        if catalog_before != providers::catalog_provider(&self.hub).ok() {
             self.refresh_home(cx);
-            self.library_reset(cx);
         }
+        // Each source keeps its own library: the ones that left are forgotten, the new ones load.
+        self.library_sources_changed(cx);
         cx.notify();
-    }
-
-    /// The providers Inicio / Buscar and Biblioteca come from right now.
-    fn page_providers(&self) -> (Option<String>, Option<String>) {
-        (providers::catalog_provider(&self.hub).ok(), providers::library_provider(&self.hub).ok())
     }
 
     /// The content of a source changed (a scan finished): the pages that show it load again.
     fn source_content_changed(&mut self, id: &str, cx: &mut Context<Self>) {
-        let (catalog, library) = self.page_providers();
-        if catalog.as_deref() == Some(id) {
+        if providers::catalog_provider(&self.hub).ok().as_deref() == Some(id) {
             self.refresh_home(cx);
         }
-        if library.as_deref() == Some(id) {
-            self.library_reset(cx);
-        }
+        self.library_source_changed(id, cx);
     }
 
     // ------------------------------------------------------------ status

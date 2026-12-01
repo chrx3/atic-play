@@ -45,6 +45,7 @@
 
 mod account;
 mod audio;
+mod badge;
 mod covers;
 mod dev;
 mod dialogs;
@@ -56,10 +57,12 @@ mod menus;
 mod media_controls;
 mod model;
 mod motion;
+mod output;
 mod page;
 mod player;
 mod providers;
 mod queue;
+mod scope;
 mod settings;
 mod shortcuts;
 mod sources;
@@ -210,10 +213,7 @@ impl Shell {
             App::on_action(cx, move |_: &crate::menus::Preferences, cx| {
                 preferences
                     .update(cx, |shell, cx| {
-                        shell.model.update(cx, |model, cx| {
-                            model.dialogs.preferences = true;
-                            cx.notify();
-                        });
+                        shell.model.update(cx, |model, cx| model.open_preferences(cx));
                         cx.notify();
                     })
                     .ok();
@@ -383,10 +383,7 @@ impl Shell {
                 });
             }
             dev::Open::Preferences => {
-                let _ = model.update(cx, |model, cx| {
-                    model.dialogs.preferences = true;
-                    cx.notify();
-                });
+                let _ = model.update(cx, |model, cx| model.open_preferences(cx));
             }
             dev::Open::Sources => {
                 let _ = model.update(cx, |model, cx| model.open_sources(cx));

@@ -105,6 +105,18 @@ impl Now {
     }
 }
 
+/// The address the Windows panel is given for a cover: a web address or a `file://` URI as they
+/// are, and an absolute path (the local library may hand one over) as a `file://` URI. Anything
+/// else is no cover.
+pub fn cover_uri(thumbnail: &str) -> Option<String> {
+    let lower = thumbnail.get(..8).unwrap_or(thumbnail).to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") {
+        return Some(thumbnail.to_string());
+    }
+    let path = std::path::Path::new(thumbnail);
+    path.is_absolute().then(|| play_local::file_uri(path))
+}
+
 pub struct MediaControls {
     sender: Sender<MediaCommand>,
     receiver: Receiver<MediaCommand>,
@@ -382,9 +394,9 @@ mod windows_smtc {
                 music.SetAlbumArtist(&HSTRING::from(now.artist.as_str()))?;
                 music.SetAlbumTitle(&HSTRING::from(now.album.as_str()))?;
 
-                let thumbnail = now.thumbnail.as_deref().and_then(|url| {
+                let thumbnail = now.thumbnail.as_deref().and_then(super::cover_uri).and_then(|url| {
                     // A cover that cannot be read is not a reason to fail the whole update.
-                    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
+                    let uri = Uri::CreateUri(&HSTRING::from(url.as_str())).ok()?;
                     RandomAccessStreamReference::CreateFromUri(&uri).ok()
                 });
                 if let Some(thumbnail) = thumbnail {
@@ -433,6 +445,17 @@ mod tests {
             position: Duration::from_secs(30),
             duration: Duration::from_secs(200),
         }
+    }
+
+    #[test]
+    fn the_panel_accepts_web_and_file_covers() {
+        assert_eq!(cover_uri("https://example.test/c.jpg").as_deref(), Some("https://example.test/c.jpg"));
+        assert_eq!(cover_uri("HTTP://example.test/c.jpg").as_deref(), Some("HTTP://example.test/c.jpg"));
+        assert_eq!(cover_uri("file:///music/a%20b.jpg").as_deref(), Some("file:///music/a%20b.jpg"));
+        let path = std::env::temp_dir().join("a b.jpg");
+        assert_eq!(cover_uri(&path.to_string_lossy()), Some(play_local::file_uri(&path)));
+        assert_eq!(cover_uri("cover.jpg"), None);
+        assert_eq!(cover_uri(""), None);
     }
 
     #[test]

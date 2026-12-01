@@ -243,9 +243,11 @@ impl Model {
         self.account.info = Load::Idle;
         self.account.expired = false;
         self.library_clear();
-        if self.view.kind() == ViewKind::Library {
+        // A server or a folder keeps its library when the account goes.
+        if self.view.kind() == ViewKind::Library && !self.library_available() {
             self.go_home(cx);
         }
+        self.library_sources_changed(cx);
         self.refresh_home(cx);
         cx.notify();
     }
@@ -301,9 +303,11 @@ impl Model {
         self.account.info = Load::Idle;
         self.replace_provider(providers::anonymous_ytm("es", "CL"));
         self.library_clear();
-        if self.view.kind() == ViewKind::Library {
+        // A server or a folder keeps its library when the account goes.
+        if self.view.kind() == ViewKind::Library && !self.library_available() {
             self.go_home(cx);
         }
+        self.library_sources_changed(cx);
         self.refresh_home(cx);
         self.say(
             "Tu sesión de YouTube Music venció. Inicia sesión de nuevo.",
@@ -710,8 +714,7 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
                 .on_click(move |_, _, cx| {
                     model.update(cx, |model, cx| {
                         model.close_account_sheet(cx);
-                        model.dialogs.preferences = true;
-                        cx.notify();
+                        model.open_preferences(cx);
                     });
                 })
         };

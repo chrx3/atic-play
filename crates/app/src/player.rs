@@ -87,7 +87,7 @@ impl MiniPlayer {
 impl Render for MiniPlayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = *Theme::of(cx);
-        let (track, playing, loading, volume, shuffle, repeat, dark) = {
+        let (track, playing, loading, volume, shuffle, repeat, dark, badge) = {
             let model = self.model.read(cx);
             (
                 model.current.clone(),
@@ -97,6 +97,7 @@ impl Render for MiniPlayer {
                 model.shuffle,
                 model.repeat,
                 model.dark,
+                model.quality_badge(),
             )
         };
         let clock = {
@@ -174,10 +175,25 @@ impl Render for MiniPlayer {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(s.on_surface_variant)
-                            .truncate()
-                            .child(subtitle),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(s.on_surface_variant)
+                                    .truncate()
+                                    .child(subtitle),
+                            )
+                            // A narrow bar keeps the room for the title and the controls.
+                            .children(
+                                badge
+                                    .as_ref()
+                                    .filter(|_| layout.total)
+                                    .map(|badge| crate::badge::chip("mini-quality", badge)),
+                            ),
                     ),
             );
 
@@ -783,7 +799,7 @@ impl NowPlaying {
 impl Render for NowPlaying {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = *Theme::of(cx);
-        let (track, playing, loading, volume, shuffle, repeat, dark, queue) = {
+        let (track, playing, loading, volume, shuffle, repeat, dark, queue, badge) = {
             let model = self.model.read(cx);
             (
                 model.current.clone(),
@@ -794,6 +810,7 @@ impl Render for NowPlaying {
                 model.repeat,
                 model.dark,
                 model.queue.iter().take(6).cloned().collect::<Vec<Track>>(),
+                model.quality_badge(),
             )
         };
         let queue_len = self.model.read(cx).queue.len();
@@ -854,9 +871,22 @@ impl Render for NowPlaying {
             .child(div().type_emphasized(HEADLINE_SMALL).child(title))
             .child(
                 div()
-                    .type_style(BODY_MEDIUM)
-                    .text_color(s.on_surface_variant)
-                    .child(subtitle),
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(8.))
+                    .gap_y(px(4.))
+                    .child(
+                        div()
+                            .type_style(BODY_MEDIUM)
+                            .text_color(s.on_surface_variant)
+                            .child(subtitle),
+                    )
+                    .children(
+                        badge
+                            .as_ref()
+                            .map(|badge| crate::badge::chip("now-quality", badge)),
+                    ),
             );
 
         // The heart of the song that is playing: right there, next to its name.

@@ -20,7 +20,7 @@ use gpui::{FocusHandle, KeyDownEvent,
     prelude::FluentBuilder as _,
 };
 use gpui_m3::{
-    Banner, Button, Carousel, CarouselItem, Elevation, Icon, IconButton, ListItem, LoadingIndicator,
+    Banner, Button, Carousel, CarouselItem, Chip, ChipSize, Elevation, Icon, IconButton, ListItem, LoadingIndicator,
     Scheme, Search, SearchBar, Segment, SegmentedButtons, SuggestionAccept, SuggestionDismiss,
     SuggestionNext, SuggestionPrevious, TextFieldEvent, Theme, TopAppBar,
     TopAppBarSize, collapse_progress, collapse_range, interaction::{
@@ -40,6 +40,7 @@ use crate::covers::{ArtSize, CoverCache};
 use crate::icons::icon;
 use crate::model::{Load, LoadError, Model, View, ViewKind, length_text, total_duration};
 use crate::motion::{CALM, CALM_SECS, calm_ease};
+use crate::scope::SearchScope;
 use crate::model::clock_text;
 use play_provider::{AlbumCard, AlbumDetail, ArtistCard, Card, PlaylistCard, Shelf, Track};
 
@@ -125,6 +126,8 @@ struct ListGeom {
 struct RowHints<'a> {
     album: Option<&'a str>,
     artist: Option<&'a str>,
+    /// Each row says which source it comes from: a search that mixes several.
+    origin: bool,
 }
 
 impl Page {
@@ -295,12 +298,14 @@ impl Page {
     // -------------------------------------------------------- search bar
 
     fn search_block(&mut self, s: &Scheme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (suggestions, open, selected) = {
+        let (suggestions, open, selected, searchable, scope) = {
             let model = self.model.read(cx);
             (
                 model.suggestions.clone(),
                 model.suggestions_open,
                 model.suggestion_selected(),
+                model.searchable_sources(),
+                model.search_scope_now(),
             )
         };
         // ↑ ↓ Enter Tab Esc navigate the list instead of the text while it is on screen.
@@ -386,6 +391,35 @@ impl Page {
             )
             .with_priority(1)
         });
+        // Where to look: "Todo" or one source. With a single source there is nothing to choose.
+        let scope_chips = (searchable.len() > 1).then(|| {
+            let choose = |scope: SearchScope| {
+                let model = model.clone();
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    model.update(cx, |model, cx| model.set_search_scope(scope.clone(), cx));
+                }
+            };
+            let all = Chip::new("search-scope-all", "Todo")
+                .size(ChipSize::Small)
+                .filter(scope == SearchScope::All)
+                .on_click(choose(SearchScope::All));
+            let sources = searchable.iter().enumerate().map(|(index, info)| {
+                let this = SearchScope::Source(info.id.clone());
+                Chip::new(("search-scope", index), info.name.clone())
+                    .size(ChipSize::Small)
+                    .filter(scope == this)
+                    .max_w(px(180.))
+                    .on_click(choose(this))
+            });
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .pt(px(8.))
+                .child(all)
+                .children(sources)
+        });
         div()
             .relative()
             .w_full()
@@ -394,6 +428,7 @@ impl Page {
             // A press here belongs to the search: only clicks elsewhere put the list away.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(SearchBar::new("app-search-bar", &self.search).open_on_press(false))
+            .children(scope_chips)
             .children(panel)
             .into_any_element()
     }
@@ -854,10 +889,22 @@ impl Page {
         let model = self.model.clone();
         let shared = shared.clone();
         let is_current = current == Some(track.id.as_str());
+        // In a search that mixes sources, a small mark says where the song is from.
+        let origin = hints
+            .origin
+            .then(|| self.model.read(cx).source_name_of(&track.id))
+            .flatten();
         let trailing = div()
             .flex()
             .items_center()
             .gap(px(14.))
+            .children(origin.map(|name| {
+                Chip::new(("row-origin", index), name)
+                    .size(ChipSize::Small)
+                    .inert(true)
+                    .muted(true)
+                    .max_w(px(120.))
+            }))
             // The menu of the song (Me gusta, agregar a lista, a la cola) is on every row: albums,
             // playlists, Me gusta and Historial play as a queue, and need it as much as search does.
             .child(crate::dialogs::song_menu_button(
@@ -957,7 +1004,7 @@ impl Page {
     // -------------------------------------------------------- search
 
     fn search_body(&mut self, s: &Scheme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (query, search, tab, dark, suggestions_open) = {
+        let (query, search, tab, dark, suggestions_open, origin, place) = {
             let model = self.model.read(cx);
             (
                 model.query.clone(),
@@ -965,6 +1012,8 @@ impl Page {
                 model.search_tab,
                 model.dark,
                 model.suggestions_open,
+                model.search_shows_origin(),
+                model.search_place(),
             )
         };
         let mut column = div()
@@ -978,7 +1027,7 @@ impl Page {
                 .child(hint_block(
                     s,
                     "search",
-                    "Busca en YouTube Music",
+                    &format!("Busca en {place}"),
                     "Escribe el nombre de una canción, un álbum, un artista o una lista.",
                 ))
                 .into_any_element();
@@ -1048,7 +1097,7 @@ impl Page {
                                 &results.songs,
                                 false,
                                 "search",
-                                RowHints::default(),
+                                RowHints { origin, ..RowHints::default() },
                                 dark,
                                 Some(window),
                                 cx,
@@ -1206,6 +1255,7 @@ impl Page {
                         RowHints {
                             album: Some(&detail.album.title),
                             artist: None,
+                            ..RowHints::default()
                         },
                         dark,
                         Some(window),
@@ -1311,6 +1361,7 @@ impl Page {
                             RowHints {
                                 album: None,
                                 artist: Some(&detail.artist.name),
+                                ..RowHints::default()
                             },
                             dark,
                             Some(window),

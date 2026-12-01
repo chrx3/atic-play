@@ -183,6 +183,18 @@ pub fn has_account(info: &ProviderInfo) -> bool {
     info.kind == YTM_KIND || info.kind == FAKE_KIND
 }
 
+/// What a source that carries no account says when it refuses its credentials. The error stays
+/// about that source: only the account's own `SignedOut` means that the session expired, and the
+/// app answers that one by signing the account out.
+pub fn foreign_error(error: ProviderError) -> ProviderError {
+    match error {
+        ProviderError::SignedOut => ProviderError::Unavailable(
+            "esta fuente no aceptó tus datos de acceso. Revísalos en «Fuentes de música»".to_string(),
+        ),
+        other => other,
+    }
+}
+
 /// Whether this kind of provider is a folder of files (its songs are not "liked", they are all
 /// the songs).
 pub fn is_local(info: &ProviderInfo) -> bool {
@@ -191,9 +203,9 @@ pub fn is_local(info: &ProviderInfo) -> bool {
 
 // ---------------------------------------------------------------- choosing a provider
 
-/// The provider that the pages with no composite id behind them (home, search, library) use:
-/// the first of the hub, in its order, that can do `wants`. Choosing another one is a job for
-/// the UI that comes with more than one provider.
+/// The first provider of the hub, in its order, that can do `wants`: the one the pages with no
+/// composite id behind them (home) use. The library and the search choose their sources by
+/// themselves.
 pub fn first_with(hub: &Hub, wants: impl Fn(&Capabilities) -> bool) -> Result<String, ProviderError> {
     hub.infos()
         .into_iter()
@@ -204,14 +216,6 @@ pub fn first_with(hub: &Hub, wants: impl Fn(&Capabilities) -> bool) -> Result<St
 
 pub fn catalog_provider(hub: &Hub) -> Result<String, ProviderError> {
     first_with(hub, |caps| caps.catalog)
-}
-
-pub fn library_provider(hub: &Hub) -> Result<String, ProviderError> {
-    first_with(hub, |caps| caps.library)
-}
-
-pub fn history_provider(hub: &Hub) -> Result<String, ProviderError> {
-    first_with(hub, |caps| caps.history)
 }
 
 /// The provider that has the account the rail and the account sheet show: YouTube Music, or the
@@ -350,6 +354,16 @@ mod tests {
     }
 
     #[test]
+    fn another_source_refusing_its_credentials_is_not_a_session_that_expired() {
+        let refused = foreign_error(ProviderError::SignedOut);
+        assert!(!refused.is_signed_out());
+        assert!(friendly(&refused).unwrap().starts_with("Esta fuente no aceptó tus datos"));
+        // Anything else goes through as it came.
+        assert_eq!(foreign_error(ProviderError::NotFound), ProviderError::NotFound);
+        assert_eq!(foreign_error(ProviderError::Network("x".into())), ProviderError::Network("x".into()));
+    }
+
+    #[test]
     fn engine_messages_get_a_sentence_only_when_they_are_about_the_connection() {
         assert_eq!(friendly_text("network error: dns lookup failed"), Some(OFFLINE_TEXT));
         assert_eq!(friendly_text("HTTP 500"), Some(NO_ANSWER_TEXT));
@@ -448,14 +462,14 @@ mod tests {
     fn pages_without_an_id_use_the_first_provider_with_the_capability() {
         let (_, _, hub) = two();
         assert_eq!(catalog_provider(&hub).unwrap(), "ytm");
-        assert_eq!(library_provider(&hub).unwrap(), "ytm");
+        assert_eq!(first_with(&hub, |caps| caps.library).unwrap(), "ytm");
         let no_library = Hub::new(vec![
             Arc::new(FakeProvider::new("ytm", play_provider::testing::catalog_caps())),
             Arc::new(FakeProvider::new("casa", full_caps())),
         ]);
         assert_eq!(catalog_provider(&no_library).unwrap(), "ytm");
-        assert_eq!(library_provider(&no_library).unwrap(), "casa");
-        assert_eq!(history_provider(&no_library).unwrap(), "casa");
+        assert_eq!(first_with(&no_library, |caps| caps.library).unwrap(), "casa");
+        assert_eq!(first_with(&no_library, |caps| caps.history).unwrap(), "casa");
         let none = Hub::new(Vec::new());
         assert_eq!(catalog_provider(&none), Err(ProviderError::Unsupported));
     }
@@ -617,7 +631,7 @@ mod tests {
         assert_eq!(entry.status, ProviderStatus::SignedOut);
         assert_eq!(entry.info.kind, KIND_SUBSONIC);
         assert_eq!(catalog_provider(&hub), Err(ProviderError::Unsupported));
-        assert_eq!(library_provider(&hub), Err(ProviderError::Unsupported));
+        assert_eq!(first_with(&hub, |caps| caps.library), Err(ProviderError::Unsupported));
         assert!(account_provider(&hub).is_none());
         assert_eq!(hub.home("casa"), Err(ProviderError::Unsupported));
     }

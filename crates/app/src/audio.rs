@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::Duration;
 
-use play_audio::{Event, Player, Source, TrackOptions};
+use play_audio::{DeviceInfo, Event, PlayedFormat, Player, Source, TrackOptions};
 use play_provider::{StreamInfo, StreamLocation};
 
 pub struct Engine {
@@ -94,6 +94,32 @@ impl Engine {
 
     pub fn set_volume(&self, volume: f32) -> bool {
         self.with(|player| player.set_volume(volume.clamp(0., 1.)))
+    }
+
+    /// What is really playing (codec, the file's rate and depth, the rate of the output), once
+    /// the engine has read the start of the file.
+    pub fn current_format(&self) -> Option<PlayedFormat> {
+        match &self.player {
+            Some(player) => catch_unwind(AssertUnwindSafe(|| player.current_format()))
+                .ok()
+                .flatten(),
+            None => None,
+        }
+    }
+
+    /// The output devices of the system. It asks the system, so it belongs on a background thread.
+    pub fn output_devices() -> Vec<DeviceInfo> {
+        catch_unwind(Player::output_devices).unwrap_or_default()
+    }
+
+    /// Plays on the device with this id, or on the system's default with `None`.
+    pub fn set_output_device(&self, id: Option<String>) -> bool {
+        self.with(|player| player.set_output_device(id))
+    }
+
+    /// Runs the output at the sample rate of each song, when the device allows it.
+    pub fn set_native_sample_rate(&self, enabled: bool) -> bool {
+        self.with(|player| player.set_native_sample_rate(enabled))
     }
 
     /// Where the last error interrupted the song, to carry on from there with a new stream.
