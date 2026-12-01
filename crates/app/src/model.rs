@@ -1718,7 +1718,8 @@ impl Model {
         let _ = self.audio.poll_events();
         if self.audio.load_at(&info, resume.unwrap_or_default()) {
             self.audio_ready = true;
-            self.audio.set_volume(self.volume / 100.);
+            // A manual jump during the sleep fade must not pop back to full volume.
+            self.audio.set_volume(faded_volume(self.volume, self.sleep.fading));
             // Paused while the stream was resolving: the song loads, but waits.
             if self.playing {
                 self.audio.play();
@@ -2020,12 +2021,7 @@ impl Model {
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.volume = volume.clamp(0., 100.);
         // While the sleep timer fades, the engine glides below the user's level: keep the fade.
-        let scale = if self.sleep.fading > 0.0 {
-            SleepTimer::fade_scale(self.sleep.fading)
-        } else {
-            1.0
-        };
-        self.audio.set_volume((self.volume / 100.) * scale);
+        self.audio.set_volume(faded_volume(self.volume, self.sleep.fading));
         cx.notify();
     }
 
@@ -3159,6 +3155,13 @@ fn handover_extra_server_reports() -> u32 {
     0
 }
 
+/// The engine volume for the user's level while the sleep timer fades: the fade scale applies,
+/// so jumping songs mid-fade never pops back to full volume.
+fn faded_volume(volume: f32, fading: f32) -> f32 {
+    let scale = if fading > 0.0 { SleepTimer::fade_scale(fading) } else { 1.0 };
+    (volume / 100.) * scale
+}
+
 /// "4 h 7 min", "43 min" or "45 s" for a total length; nothing when it is unknown. Hours save
 /// the reader from counting three-digit minutes.
 pub fn length_text(total: Duration) -> String {
@@ -3404,5 +3407,13 @@ mod tests {
         reports += 1;
         reports += handover_extra_server_reports();
         assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn jumping_songs_mid_fade_keeps_the_fade() {
+        // Halfway through the sleep fade a new song still glides below the user's level.
+        assert!((faded_volume(72., 5.0) - 0.36).abs() < 1e-6);
+        assert!((faded_volume(72., 0.0) - 0.72).abs() < 1e-6);
+        assert_eq!(faded_volume(72., -1.0), 0.72);
     }
 }
