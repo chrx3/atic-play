@@ -649,6 +649,23 @@ pub fn local_index_path(provider_id: &str) -> PathBuf {
     path().with_file_name(format!("local-{provider_id}.json"))
 }
 
+/// Where the external adapters live: `<data dir>/atic-play/providers/<adapter-id>/provider.json`,
+/// next to the settings. It is created on demand, so discovering without adapters is an empty list.
+pub fn external_adapters_dir() -> PathBuf {
+    path().with_file_name("providers")
+}
+
+/// Where each approved adapter keeps its own data (`ATIC_DATA_DIR`): `<data dir>/atic-play/adapter-data`.
+pub fn external_data_dir() -> PathBuf {
+    path().with_file_name("adapter-data")
+}
+
+/// Where the user's approvals of external adapters live: `<data dir>/atic-play/external-consent.json`,
+/// handled by `play_external::ConsentStore`. It holds hashes and permissions, never secrets.
+pub fn external_consent_path() -> PathBuf {
+    path().with_file_name("external-consent.json")
+}
+
 // ---------------------------------------------------------------- matched songs
 
 /// `<data dir>/atic-play/matches.json`, next to the settings.
@@ -1174,6 +1191,14 @@ mod tests {
         let index = local_index_path("mi-disco");
         assert_eq!(index.file_name().unwrap(), "local-mi-disco.json");
         assert_eq!(index.parent(), path().parent());
+    }
+
+    #[test]
+    fn external_paths_live_next_to_the_settings() {
+        let parent = path().parent().unwrap().to_path_buf();
+        assert_eq!(external_adapters_dir(), parent.join("providers"));
+        assert_eq!(external_data_dir(), parent.join("adapter-data"));
+        assert_eq!(external_consent_path(), parent.join("external-consent.json"));
     }
 
     // ------------------------------------------------------------ matches.json

@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::providers::{FAKE_ID, YTM_ID, YTM_KIND};
 
 pub const KIND_SUBSONIC: &str = "subsonic";
+pub const KIND_JELLYFIN: &str = "jellyfin";
+pub const KIND_EXTERNAL: &str = "external";
 pub const KIND_LOCAL: &str = "local";
 
 /// The longest id we make from a name.
@@ -93,6 +95,26 @@ pub struct LocalSettings {
     pub folders: Vec<String>,
 }
 
+/// What the app remembers about a Jellyfin server, apart from its secret.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JellyfinSettings {
+    pub base_url: String,
+    pub username: String,
+    pub auth: AuthKind,
+    pub allow_invalid_certs: bool,
+}
+
+/// What the app remembers about an approved external adapter: when it was added. The approval
+/// itself (hash and permissions) lives in `external-consent.json`, handled by `ConsentStore`;
+/// secrets never reach this file because the adapter keeps its own tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExternalSettings {
+    /// Seconds since the epoch, as text; empty when an old file did not keep it.
+    pub added_at: String,
+}
+
 impl LocalSettings {
     pub fn paths(&self) -> Vec<PathBuf> {
         self.folders.iter().map(PathBuf::from).collect()
@@ -103,6 +125,8 @@ impl LocalSettings {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SourceSettings {
     Subsonic(SubsonicSettings),
+    Jellyfin(JellyfinSettings),
+    External(ExternalSettings),
     Local(LocalSettings),
 }
 
@@ -121,6 +145,8 @@ impl SourceConfig {
     pub fn kind(&self) -> &'static str {
         match self.settings {
             SourceSettings::Subsonic(_) => KIND_SUBSONIC,
+            SourceSettings::Jellyfin(_) => KIND_JELLYFIN,
+            SourceSettings::External(_) => KIND_EXTERNAL,
             SourceSettings::Local(_) => KIND_LOCAL,
         }
     }
@@ -468,6 +494,188 @@ pub fn subsonic_config(settings: &SubsonicSettings, secret: &str) -> SubsonicCon
     config.allow_invalid_certs = settings.allow_invalid_certs;
     config.replay_gain = settings.replay_gain.subsonic();
     config
+}
+
+// ---------------------------------------------------------------- the Jellyfin form
+
+/// What the "Agregar servidor Jellyfin" form holds. The secret is only here while the form is open.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct JellyfinForm {
+    pub name: String,
+    pub url: String,
+    pub username: String,
+    pub secret: String,
+    pub auth: AuthKind,
+    pub allow_invalid_certs: bool,
+}
+
+impl fmt::Debug for JellyfinForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JellyfinForm")
+            .field("name", &self.name)
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("secret", &"<redacted>")
+            .field("auth", &self.auth)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Checks the Jellyfin form. `keep_secret` is for editing a server whose secret is already saved:
+/// an empty field then means "keep the one I have". The user is always needed: an API key
+/// belongs to one user of the server.
+pub fn validate_jellyfin(form: &JellyfinForm, keep_secret: bool) -> FormErrors {
+    let mut errors = FormErrors { url: normalize_url(&form.url).err(), ..FormErrors::default() };
+    if form.username.trim().is_empty() {
+        errors.username = Some("Escribe tu usuario");
+    }
+    if form.secret.trim().is_empty() && !keep_secret {
+        errors.secret = Some(match form.auth {
+            AuthKind::Password => "Escribe tu contraseña",
+            AuthKind::ApiKey => "Escribe la clave de API",
+        });
+    }
+    errors
+}
+
+/// The name shown for a Jellyfin server: what was typed, or else its host.
+pub fn jellyfin_display_name(form: &JellyfinForm) -> String {
+    let typed = form.name.trim();
+    if !typed.is_empty() {
+        return typed.to_string();
+    }
+    normalize_url(&form.url)
+        .ok()
+        .and_then(|url| {
+            let rest = url.split_once("://")?.1.to_string();
+            Some(rest.split('/').next()?.to_string())
+        })
+        .unwrap_or_else(|| "Servidor".to_string())
+}
+
+/// The part of the Jellyfin form that is kept in `settings.json`.
+pub fn jellyfin_settings(form: &JellyfinForm) -> JellyfinSettings {
+    JellyfinSettings {
+        base_url: normalize_url(&form.url).unwrap_or_else(|_| form.url.trim().to_string()),
+        username: form.username.trim().to_string(),
+        auth: form.auth,
+        allow_invalid_certs: form.allow_invalid_certs,
+    }
+}
+
+/// The configuration the Jellyfin adapter takes, from what is kept and the secret. The device id
+/// is stable per source so the server does not pile up a session per start.
+pub fn jellyfin_config(id: &str, settings: &JellyfinSettings, secret: &str) -> play_jellyfin::JellyfinConfig {
+    let auth = match settings.auth {
+        AuthKind::Password => play_jellyfin::Auth::Password(secret.to_string()),
+        AuthKind::ApiKey => play_jellyfin::Auth::ApiKey(secret.to_string()),
+    };
+    let mut config = play_jellyfin::JellyfinConfig::new(settings.base_url.clone(), settings.username.clone(), auth);
+    config.allow_invalid_certs = settings.allow_invalid_certs;
+    config.device_id = format!("atic-play-{id}");
+    config
+}
+
+// ---------------------------------------------------------------- the external adapters
+
+/// What the sheet knows about one discovered adapter, without touching its process.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExternalSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    /// Whether the stored consent covers the manifest and hash of right now.
+    pub approved: bool,
+    /// Whether its provider is registered in the hub right now.
+    pub active: bool,
+    /// Whether its process is running right now.
+    pub running: bool,
+    /// Whether the supervisor gave up after repeated crashes.
+    pub disabled: bool,
+    /// Whether the process died and waits for a respawn.
+    pub crashed: bool,
+    /// Whether the executable changed since the approval.
+    pub hash_changed: bool,
+    /// Why the adapter cannot run (`None` when it is runnable once approved).
+    pub problem: Option<String>,
+}
+
+/// How one discovered adapter is doing, for the "Fuentes externas" section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalState {
+    /// The manifest cannot be used; the reason travels along.
+    Invalid(String),
+    /// The executable changed since the approval: needs a new approval, never starts.
+    NeedsApproval,
+    /// Approved and registered in the hub, process running.
+    Active,
+    /// Approved and registered, but the process died and waits for a respawn.
+    Crashed,
+    /// The supervisor gave up after repeated crashes; needs a manual reactivation.
+    Disabled,
+    /// Approved but not in the hub (the user turned the source off).
+    Approved,
+    /// Never approved.
+    Unverified,
+}
+
+impl ExternalState {
+    /// From a summary of the discovery, the consent and the supervisor. A broken manifest wins
+    /// over everything else; a changed hash wins over the approval.
+    pub fn of(summary: &ExternalSummary) -> Self {
+        if let Some(problem) = summary.problem.clone().filter(|problem| !problem.trim().is_empty()) {
+            return ExternalState::Invalid(problem);
+        }
+        if summary.hash_changed {
+            return ExternalState::NeedsApproval;
+        }
+        if summary.disabled {
+            return ExternalState::Disabled;
+        }
+        if summary.active && summary.running {
+            return ExternalState::Active;
+        }
+        if summary.active && summary.crashed {
+            return ExternalState::Crashed;
+        }
+        if summary.approved {
+            return ExternalState::Approved;
+        }
+        ExternalState::Unverified
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            ExternalState::Invalid(problem) => format!("Manifiesto inválido: {problem}"),
+            ExternalState::NeedsApproval => "Requiere aprobar de nuevo".into(),
+            ExternalState::Active => "Activo".into(),
+            ExternalState::Crashed => "Caído".into(),
+            ExternalState::Disabled => "Desactivado por fallos".into(),
+            ExternalState::Approved => "Aprobado".into(),
+            ExternalState::Unverified => "Sin verificar".into(),
+        }
+    }
+}
+
+/// Whether the host may start the adapter: only when the stored consent covers the manifest and
+/// hash of right now and nothing says it cannot run. Discovery and opening the app never start
+/// anything through any other path.
+pub fn may_start_adapter(summary: &ExternalSummary) -> bool {
+    summary.problem.as_ref().is_none_or(|problem| problem.trim().is_empty())
+        && summary.approved
+        && !summary.hash_changed
+}
+
+/// The sha256 as the consent dialog shows it: the first bytes, not the whole hash.
+pub fn short_hash(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+/// Seconds since the epoch, as text, for `ExternalSettings::added_at`.
+pub fn now_secs() -> String {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(String::new(), |elapsed| elapsed.as_secs().to_string())
 }
 
 // ---------------------------------------------------------------- status words
@@ -844,5 +1052,160 @@ mod tests {
         assert_eq!(GainChoice::Album.subsonic(), ReplayGainMode::Album);
         assert_eq!(GainChoice::Track.local(), play_local::GainMode::Track);
         assert_eq!(GainChoice::Album.local(), play_local::GainMode::Album);
+    }
+
+    // ------------------------------------------------------------ jellyfin
+
+    fn jellyfin(id: &str, name: &str) -> SourceConfig {
+        SourceConfig {
+            id: id.into(),
+            name: name.into(),
+            settings: SourceSettings::Jellyfin(JellyfinSettings {
+                base_url: "https://jelly.example.org".into(),
+                username: "ana".into(),
+                ..JellyfinSettings::default()
+            }),
+        }
+    }
+
+    fn jellyform(url: &str, user: &str, secret: &str) -> JellyfinForm {
+        JellyfinForm { url: url.into(), username: user.into(), secret: secret.into(), ..JellyfinForm::default() }
+    }
+
+    #[test]
+    fn the_jellyfin_form_needs_an_address_a_user_and_a_secret() {
+        assert!(validate_jellyfin(&jellyform("https://j.example", "ana", "clave"), false).is_empty());
+        let empty = validate_jellyfin(&jellyform("", "", ""), false);
+        assert!(empty.url.is_some() && empty.username.is_some() && empty.secret.is_some());
+        // An API key still needs its user: the key belongs to one user of the server.
+        let mut with_key = jellyform("https://j.example", "", "clave-api");
+        with_key.auth = AuthKind::ApiKey;
+        assert_eq!(validate_jellyfin(&with_key, false).username, Some("Escribe tu usuario"));
+        with_key.username = "ana".into();
+        with_key.secret.clear();
+        assert_eq!(validate_jellyfin(&with_key, false).secret, Some("Escribe la clave de API"));
+        // Editing a server whose secret is saved: an empty field keeps it.
+        assert!(validate_jellyfin(&jellyform("https://j.example", "ana", ""), true).is_empty());
+    }
+
+    #[test]
+    fn the_jellyfin_name_falls_back_to_the_host() {
+        assert_eq!(jellyfin_display_name(&JellyfinForm { name: " Casa ".into(), ..jellyform("https://j.example", "a", "b") }), "Casa");
+        assert_eq!(jellyfin_display_name(&jellyform("https://demo.jellyfin.org/stable/", "demo", "")), "demo.jellyfin.org");
+        assert_eq!(jellyfin_display_name(&jellyform("", "a", "b")), "Servidor");
+    }
+
+    #[test]
+    fn the_jellyfin_adapter_config_comes_from_the_fields_and_the_secret() {
+        let mut fields = jellyform("jelly.example.org/sub", " demo ", "S3CRET-xyz");
+        fields.allow_invalid_certs = true;
+        let kept = jellyfin_settings(&fields);
+        assert_eq!(kept.base_url, "https://jelly.example.org/sub", "the subpath is kept");
+        assert_eq!(kept.username, "demo");
+        let config = jellyfin_config("casa", &kept, "S3CRET-xyz");
+        assert_eq!(config.base_url, "https://jelly.example.org/sub");
+        assert_eq!(config.username, "demo");
+        assert!(config.allow_invalid_certs);
+        assert_eq!(config.device_name, "Atic Play");
+        assert!(config.device_id.contains("casa"), "stable per source: {}", config.device_id);
+        assert_eq!(jellyfin_config("casa", &kept, "S3CRET-xyz").device_id, config.device_id);
+        // The secret never reaches the file or the debug text.
+        let source = SourceConfig { id: "casa".into(), name: jellyfin_display_name(&fields), settings: SourceSettings::Jellyfin(kept) };
+        let json = serde_json::to_string(&vec![source.clone()]).unwrap();
+        assert!(!json.contains("S3CRET"), "{json}");
+        assert!(!format!("{source:?}").contains("S3CRET"));
+        assert!(!format!("{:?}", jellyform("u", "a", "S3CRET-x")).contains("S3CRET"));
+        assert!(!format!("{config:?}").contains("S3CRET"));
+    }
+
+    // ------------------------------------------------------------ external adapters
+
+    fn summary(id: &str) -> ExternalSummary {
+        ExternalSummary { id: id.into(), name: "Demo".into(), version: "1.0".into(), ..ExternalSummary::default() }
+    }
+
+    #[test]
+    fn the_external_state_follows_discovery_consent_and_supervisor() {
+        assert_eq!(ExternalState::of(&summary("a")).text(), "Sin verificar");
+        let mut approved = summary("a");
+        approved.approved = true;
+        assert_eq!(ExternalState::of(&approved).text(), "Aprobado");
+        let mut active = approved.clone();
+        active.active = true;
+        active.running = true;
+        assert_eq!(ExternalState::of(&active).text(), "Activo");
+        let mut crashed = approved.clone();
+        crashed.active = true;
+        crashed.crashed = true;
+        assert_eq!(ExternalState::of(&crashed).text(), "Caído");
+        let mut disabled = approved.clone();
+        disabled.disabled = true;
+        assert_eq!(ExternalState::of(&disabled).text(), "Desactivado por fallos");
+        // A changed hash wins over the approval: never start, ask again.
+        let mut changed = approved.clone();
+        changed.hash_changed = true;
+        changed.active = true;
+        changed.running = true;
+        assert_eq!(ExternalState::of(&changed).text(), "Requiere aprobar de nuevo");
+        // A broken manifest wins over everything and says why.
+        let mut broken = active.clone();
+        broken.problem = Some("el ejecutable del adaptador no existe".into());
+        assert!(ExternalState::of(&broken).text().starts_with("Manifiesto inválido:"));
+    }
+
+    #[test]
+    fn only_an_approved_consent_start_an_adapter() {
+        let mut approved = summary("a");
+        approved.approved = true;
+        assert!(may_start_adapter(&approved));
+        let mut changed = approved.clone();
+        changed.hash_changed = true;
+        assert!(!may_start_adapter(&changed));
+        assert!(!may_start_adapter(&summary("a")), "never approved");
+        let mut broken = approved.clone();
+        broken.problem = Some("el providerId no coincide con su carpeta".into());
+        assert!(!may_start_adapter(&broken));
+        let mut disabled = approved.clone();
+        disabled.disabled = true;
+        assert!(may_start_adapter(&disabled), "reactivation is decided by the supervisor, not the rule");
+        assert_eq!(short_hash(&"e".repeat(64)), "e".repeat(12));
+    }
+
+    #[test]
+    fn jellyfin_and_external_sources_round_trip_without_any_secret() {
+        let sources = vec![
+            jellyfin("jelly", "Jelly"),
+            SourceConfig {
+                id: "demo".into(),
+                name: "Demo".into(),
+                settings: SourceSettings::External(ExternalSettings { added_at: "1700000000".into() }),
+            },
+            local("local", &["/m"]),
+        ];
+        let json = serde_json::to_value(&sources).unwrap();
+        assert_eq!(json[0]["kind"], "jellyfin");
+        assert_eq!(json[1]["kind"], "external");
+        assert_eq!(parse_list(&json), sources);
+        // Damaged or future entries only lose themselves.
+        let value = serde_json::json!([
+            {"id": "jelly", "kind": "jellyfin", "name": "J", "base_url": "https://j.example", "username": "ana"},
+            {"id": "demo", "kind": "external", "added_at": "ayer"},
+            {"id": "futuro", "kind": "holograma"},
+            7,
+        ]);
+        let list = parse_list(&value);
+        let ids: Vec<&str> = list.iter().map(|source| source.id.as_str()).collect();
+        assert_eq!(ids, ["jelly", "demo"]);
+    }
+
+    #[test]
+    fn the_file_never_holds_an_external_secret_either() {
+        let json = serde_json::to_vec_pretty(&vec![jellyfin("jelly", "J")]).unwrap();
+        let text = String::from_utf8(json).unwrap();
+        // The auth *kind* ("password") is kept, but no secret value or secret field is.
+        assert!(!text.to_lowercase().contains("S3CRET"));
+        for key in ["secret", "token", "passwd", "api_key", "apikey"] {
+            assert!(!text.to_lowercase().contains(&format!("\"{key}\"")), "{text}");
+        }
     }
 }
