@@ -1,0 +1,10 @@
+{
+  "headers": {
+    "status": "failed",
+    "code": 5,
+    "error_message": "[Invalid Client Id] The client Id received does not exists or cannot be validated",
+    "warnings": "",
+    "results_count": 0
+  },
+  "results": []
+}

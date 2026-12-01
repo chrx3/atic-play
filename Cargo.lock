@@ -5150,15 +5150,19 @@ dependencies = [
 name = "play-adapter-archive"
 version = "0.1.0"
 dependencies = [
+ "play-external",
+ "play-provider",
  "serde",
  "serde_json",
  "ureq",
 ]
 
 [[package]]
-name = "play-adapter-radio"
+name = "play-adapter-jamendo"
 version = "0.1.0"
 dependencies = [
+ "play-external",
+ "play-provider",
  "serde",
  "serde_json",
  "ureq",

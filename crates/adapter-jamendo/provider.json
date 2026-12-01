@@ -1,0 +1,19 @@
+{
+  "providerId": "jamendo",
+  "name": "Jamendo",
+  "version": "0.1.0",
+  "apiVersion": "1.0",
+  "entry": { "command": "play-adapter-jamendo", "args": [] },
+  "capabilities": ["catalog", "stream", "lyrics"],
+  "permissions": {
+    "networkHosts": ["api.jamendo.com", "storage.jamendo.com", "usercontent.jamendo.com"],
+    "allowLocalFileAudio": false,
+    "allowBrowserOpen": false
+  },
+  "auth": {
+    "kind": "fields",
+    "loginUrl": "https://devportal.jamendo.com",
+    "fields": [{ "key": "client_id", "label": "Client ID de Jamendo", "secret": true }]
+  },
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}

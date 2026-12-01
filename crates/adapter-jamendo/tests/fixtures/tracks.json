@@ -1,0 +1,39 @@
+{
+  "headers": {
+    "status": "success",
+    "code": 0,
+    "error_message": "",
+    "warnings": "",
+    "results_count": 2
+  },
+  "results": [
+    {
+      "id": "1234",
+      "name": "Canción de prueba",
+      "duration": 189,
+      "artist_id": "42",
+      "artist_name": "Artista Demo",
+      "album_id": "77",
+      "album_name": "Disco Demo",
+      "album_image": "https://usercontent.jamendo.com?type=album&id=77&width=200",
+      "image": "https://usercontent.jamendo.com?type=album&id=77&width=200",
+      "audio": "https://api.test/audio/track1234.mp32",
+      "audiodownload": "https://api.test/audio/track1234.flac",
+      "audiodownload_allowed": true,
+      "license_ccurl": "https://creativecommons.org/licenses/by-nc-sa/3.0/"
+    },
+    {
+      "id": "1235",
+      "name": "Sencillo sin disco",
+      "duration": 200,
+      "artist_id": "42",
+      "artist_name": "Artista Demo",
+      "album_id": "",
+      "album_name": "",
+      "image": "https://usercontent.jamendo.com?type=artist&id=42&width=200",
+      "audio": "https://api.test/audio/track1235.mp32",
+      "audiodownload": "",
+      "audiodownload_allowed": false
+    }
+  ]
+}

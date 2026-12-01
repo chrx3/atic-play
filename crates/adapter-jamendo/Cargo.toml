@@ -1,0 +1,20 @@
+[package]
+name = "play-adapter-jamendo"
+description = "Example external adapter: Jamendo Creative Commons music"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+play-external = { path = "../external" }
+play-provider = { path = "../provider" }
+
+[[bin]]
+name = "play-adapter-jamendo"
+path = "src/main.rs"
