@@ -526,6 +526,9 @@ pub struct Model {
     playback_saved_at: Instant,
     /// The song decoded ahead, with who gave its stream. `None` when nothing valid waits.
     preloaded: Option<Preloaded>,
+    /// The handover metadata the end-of-track timer keeps aside while it waits: a crossfade
+    /// that already melted cannot be undone, so the tick applies it from here and pauses.
+    sleep_handover: Option<Preloaded>,
     /// Counts preload schedules: a resolve that comes back late with an old number is dropped.
     preload_tag: u64,
     preload_generation: u64,
@@ -626,6 +629,7 @@ impl Model {
             playback_dirty: false,
             playback_saved_at: Instant::now(),
             preloaded: None,
+            sleep_handover: None,
             preload_tag: 0,
             preload_generation: 0,
             sleep: SleepTimer::default(),
@@ -2478,10 +2482,30 @@ impl Model {
         // `Ended` in between. The clock, the duration and the format already belong to it.
         if !self.resolving {
             while let Some(change) = self.audio.take_track_change() {
-                // The sleep timer ("al terminar") forbids starting another song.
-                if self.sleep.is_end_of_track() {
-                    self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
-                    continue;
+                // The sleep timer ("al terminar") forbids starting another song, but a handover
+                // that already melted in cannot be undone: apply it and pause on the new song,
+                // so the model matches what the engine already plays.
+                if let Some(action) = crate::sleep::sleep_handover_action(self.sleep.is_end_of_track()) {
+                    match action {
+                        crate::sleep::SleepHandover::AdvanceThenPause => {
+                            // The timer kept the handover metadata aside: a queue edit on the
+                            // way here must not lose the song the engine already plays.
+                            if self.preloaded.is_none() {
+                                self.preloaded = self.sleep_handover.clone();
+                            }
+                            self.sleep_handover = None;
+                            self.handle_preloaded(change.tag, change.position, cx);
+                            self.sleep.cancel();
+                            self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
+                            self.audio.pause();
+                            self.playing = false;
+                            self.report_server_pause(self.clock.read(cx).position);
+                            self.session_dirty = true;
+                            self.say("Temporizador: reproducción pausada", cx);
+                            cx.notify();
+                            continue;
+                        }
+                    }
                 }
                 self.handle_preloaded(change.tag, change.position, cx);
             }
@@ -2502,6 +2526,7 @@ impl Model {
                 && self.current_id() == Some(waited.as_str())
             {
                 self.sleep.cancel();
+                self.sleep_handover = None;
                 self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
                 self.finish_scrobble(position);
                 self.playing = false;
@@ -2820,6 +2845,7 @@ impl Model {
     /// The sleep timer: wait `minutes` wall minutes, then fade and pause.
     pub fn set_sleep_minutes(&mut self, minutes: u32, cx: &mut Context<Self>) {
         self.sleep.set_minutes(minutes);
+        self.sleep_handover = None;
         self.sleep_ticked_at = Instant::now();
         cx.notify();
     }
@@ -2831,6 +2857,10 @@ impl Model {
             return;
         };
         self.sleep.set_end_of_track(current.id);
+        // Forbid starting another song. A crossfade that already melted into the next track
+        // cannot be undone, so its metadata waits in `sleep_handover`: if the handover lands,
+        // the tick applies it and pauses on the new song (see `sleep_handover_action`).
+        self.sleep_handover = self.preloaded.clone();
         self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
         self.sleep_ticked_at = Instant::now();
         self.say("Se pausará al terminar esta canción", cx);
@@ -2843,6 +2873,7 @@ impl Model {
         }
         let fading = self.sleep.fading > 0.0;
         self.sleep.cancel();
+        self.sleep_handover = None;
         if fading {
             // The volume glided down for a timer that is gone: give the user's level back.
             self.audio.set_volume(self.volume / 100.);

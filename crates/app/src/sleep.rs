@@ -145,6 +145,24 @@ pub struct SleepTick {
     pub finished: bool,
 }
 
+/// What the model does when a preloaded handover lands while the end-of-track timer is active.
+///
+/// A crossfade that already melted into the next track cannot be undone (the mixed audio is
+/// queued): the handover must be applied and the pause lands on the new song, so the model
+/// matches what the engine already plays. Discarding it would leave the engine on song B while
+/// the model still shows song A.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SleepHandover {
+    /// Apply the handover, then pause on the new song with the timer toast.
+    AdvanceThenPause,
+}
+
+/// How a track change is treated while the sleep timer is active: handovers of the waited song
+/// pause on the new track; anything else is applied normally.
+pub fn sleep_handover_action(end_of_track: bool) -> Option<SleepHandover> {
+    end_of_track.then_some(SleepHandover::AdvanceThenPause)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +224,15 @@ mod tests {
         timer.cancel();
         assert!(!timer.is_active());
         assert_eq!(timer.remaining_text(), "");
+    }
+
+    #[test]
+    fn a_handover_during_end_of_track_pauses_on_the_new_song() {
+        // The waited song already melted into the next one: apply the handover, then pause.
+        assert_eq!(
+            sleep_handover_action(true),
+            Some(SleepHandover::AdvanceThenPause)
+        );
+        assert_eq!(sleep_handover_action(false), None);
     }
 }
