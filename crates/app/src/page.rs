@@ -364,7 +364,8 @@ impl Page {
                     )
                     .child(div().flex_1().min_w_0().child(
                         crate::ellipsis::carousel(format!("suggest-text-{index}"), text)
-                            .active(hovered || current),
+                            .active(hovered || current)
+                            .fade(s.surface_container_high),
                     ))
                     .on_click(move |_, _, cx| {
                         // Choosing a suggestion fills the field and searches it right away.
@@ -710,7 +711,8 @@ impl Page {
                     .tooltip(Tooltip::text(title.clone()))
                     .child(
                         crate::ellipsis::carousel(format!("card-{scope}-title-{}", card.key()), title)
-                            .active(riding),
+                            .active(riding)
+                            .fade(s.surface),
                     ),
             )
             .child(
@@ -724,7 +726,8 @@ impl Page {
                             format!("card-{scope}-subtitle-{}", card.key()),
                             subtitle,
                         )
-                        .active(riding),
+                        .active(riding)
+                        .fade(s.surface),
                     ),
             );
         if let Some(state) = &state {

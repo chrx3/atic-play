@@ -10,20 +10,20 @@
 //! asks for no more room than the text needs (never more than there is). Give the box around it
 //! a width the layout can work out (`flex_1().min_w_0()` in a row, or just stretch in a column).
 //!
-//! Long texts can also ride a vertical carousel ([`carousel`]): when the text does not fit, it is
-//! split into wrapped lines and the box (still a single line tall, so the layout never moves)
-//! slides them up one by one and loops. The carousel only moves while its view redraws it:
-//! during the slides it asks for frames, during the reading pauses a single timer wakes the view
-//! for the next slide.
+//! Long texts can also ride a horizontal marquee ([`carousel`]): when the text does not fit, the
+//! single line scrolls from right to left inside its box (still a single line tall, so the
+//! layout never moves) and loops. The marquee only moves while its view redraws it: while it
+//! scrolls it asks for frames, during the reading pauses a single timer wakes the view for what
+//! comes next.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AvailableSpace, Bounds, ContentMask, Element, ElementId, EntityId, GlobalElementId,
+    App, AvailableSpace, Bounds, ContentMask, Element, ElementId, EntityId, GlobalElementId, Hsla,
     InspectorElementId, IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Style, TextStyle,
-    Window, point, px, size,
+    Window, fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use gpui_m3::motion::{MotionSettings, elapsed};
 
@@ -59,106 +59,62 @@ pub fn truncate_to_width(text: &str, max: f32, measure: impl Fn(&str) -> f32) ->
     format!("{}…", text[..ends[low]].trim_end())
 }
 
-/// Seconds each carousel line stays still before it slides up.
-pub const READ_PAUSE_SECS: f32 = 1.8;
-/// Seconds the slide from one carousel line to the next takes, with [`crate::motion::calm_ease`].
-pub const SLIDE_SECS: f32 = 0.35;
+/// Seconds the marquee shows the start of the text before scrolling.
+pub const MARQUEE_START_SECS: f32 = 1.5;
+/// Seconds the marquee shows the end of the text before going back.
+pub const MARQUEE_END_SECS: f32 = 1.5;
+/// How fast the marquee scrolls, in pixels per second.
+pub const MARQUEE_SPEED: f32 = 42.;
+/// Seconds the trip back to the start takes, with the app's calm curve.
+pub const MARQUEE_RETURN_SECS: f32 = 0.6;
+/// How far past the box's edge the end of the text rests, in pixels.
+pub const MARQUEE_END_MARGIN: f32 = 16.;
+/// How wide the soft edge that melts the text into its background is, in pixels.
+pub const MARQUEE_FADE: f32 = 14.;
+/// How much of the scroll the speeding up and slowing down take, on each end.
+const MARQUEE_RAMP: f32 = 0.15;
 
-/// Splits `text` into lines of at most `max_width` (in the unit `measure` answers in): word by
-/// word, and a word wider than the width is split by characters. A single line when everything
-/// fits, empty when the text is blank or nothing fits. Never splits inside a character.
-pub fn wrap_lines(text: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.is_empty() || max_width <= 0. {
-        return Vec::new();
-    }
-    if measure(&flat) <= max_width {
-        return vec![flat];
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    for word in flat.split(' ') {
-        if word.is_empty() {
-            continue;
-        }
-        let candidate = if current.is_empty() {
-            word.to_string()
-        } else {
-            format!("{current} {word}")
-        };
-        if measure(&candidate) <= max_width {
-            current = candidate;
-            continue;
-        }
-        if !current.is_empty() {
-            lines.push(std::mem::take(&mut current));
-        }
-        if measure(word) <= max_width {
-            current = word.to_string();
-        } else {
-            let mut pieces = split_word(word, max_width, &measure);
-            if let Some(last) = pieces.pop() {
-                lines.extend(pieces);
-                current = last;
-            }
-        }
-    }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-/// Splits a word wider than the width into pieces that fit, by characters.
-fn split_word(word: &str, max_width: f32, measure: &impl Fn(&str) -> f32) -> Vec<String> {
-    let ends: Vec<usize> = word
-        .char_indices()
-        .map(|(index, _)| index)
-        .chain(std::iter::once(word.len()))
-        .collect();
-    let mut pieces = Vec::new();
-    let mut from = 0;
-    while from < ends.len() - 1 {
-        // The widest run of characters from `from` that fits (at least one, so it ends).
-        let (mut low, mut high) = (1, ends.len() - 1 - from);
-        while low < high {
-            let middle = (low + high).div_ceil(2);
-            if measure(&word[ends[from]..ends[from + middle]]) <= max_width {
-                low = middle;
-            } else {
-                high = middle - 1;
-            }
-        }
-        let chars = if measure(&word[ends[from]..ends[from + low]]) <= max_width {
-            low
-        } else {
-            1
-        };
-        let until = ends[from + chars].min(word.len());
-        pieces.push(word[ends[from]..until].to_string());
-        from += chars;
-    }
-    pieces
-}
-
-/// How long one full carousel turn takes for `line_count` lines (0 when a single line is enough:
-/// nothing moves). Two lines swing there and back; three or more roll up through every line and
-/// wrap around to the first one.
-pub fn carousel_period(line_count: usize) -> f32 {
-    match line_count {
-        0 | 1 => 0.,
-        2 => 2. * (READ_PAUSE_SECS + SLIDE_SECS),
-        lines => lines as f32 * (READ_PAUSE_SECS + SLIDE_SECS),
+/// How far the marquee travels for a text `full` pixels wide in a box `box_width` pixels wide:
+/// nothing when the text fits, otherwise up to its end plus a small margin.
+pub fn marquee_distance(full: f32, box_width: f32) -> f32 {
+    if full <= box_width + 0.5 {
+        0.
+    } else {
+        full - box_width + MARQUEE_END_MARGIN
     }
 }
 
-/// Where the carousel is at `at` seconds (animation time, already slowed by `ATIC_PLAY_SLOW`),
-/// in line heights above the first line: `0` shows the first line, `1` the second one, and so on.
-/// `ease` shapes each slide (the app passes its calm curve). With three lines or more the offset
-/// reaches `line_count` at the very end of the turn, which paints the same as `0`: the loop has
-/// no jump.
-pub fn carousel_offset(line_count: usize, at: f32, ease: impl Fn(f32) -> f32) -> f32 {
-    let period = carousel_period(line_count);
+/// How long one full marquee turn takes for `distance` pixels of travel (0 when the text fits:
+/// nothing moves).
+pub fn marquee_period(distance: f32) -> f32 {
+    if distance <= 0. {
+        0.
+    } else {
+        MARQUEE_START_SECS + distance / MARQUEE_SPEED + MARQUEE_END_SECS + MARQUEE_RETURN_SECS
+    }
+}
+
+/// How far into the scroll a `progress` of 0 to 1 is, eased: constant speed with a short ramp up
+/// and down (a trapezoid: linear ramps, flat middle). A bezier never holds a constant speed, so
+/// the scroll uses this and the trip back uses the app's calm curve instead.
+pub fn marquee_progress(progress: f32) -> f32 {
+    let clamped = progress.clamp(0., 1.);
+    // The area under the trapezoid is `1 - RAMP`: the ramps hold half of it each.
+    let area = 1. - MARQUEE_RAMP;
+    if clamped < MARQUEE_RAMP {
+        clamped * clamped / (2. * MARQUEE_RAMP * area)
+    } else if clamped <= 1. - MARQUEE_RAMP {
+        (MARQUEE_RAMP / 2. + (clamped - MARQUEE_RAMP)) / area
+    } else {
+        1. - (1. - clamped) * (1. - clamped) / (2. * MARQUEE_RAMP * area)
+    }
+}
+
+/// Where the marquee is at `at` seconds (animation time, already slowed by `ATIC_PLAY_SLOW`), in
+/// pixels left of the start: `0` shows the start, `distance` the end. `ease` shapes the trip
+/// back (the app's calm curve); the scroll itself keeps a constant speed with short ramps.
+pub fn marquee_offset(distance: f32, at: f32, ease: impl Fn(f32) -> f32) -> f32 {
+    let period = marquee_period(distance);
     if period <= 0. {
         return 0.;
     }
@@ -166,32 +122,24 @@ pub fn carousel_offset(line_count: usize, at: f32, ease: impl Fn(f32) -> f32) ->
     if moment < 0. {
         moment += period;
     }
-    if line_count == 2 {
-        if moment < READ_PAUSE_SECS {
-            0.
-        } else if moment < READ_PAUSE_SECS + SLIDE_SECS {
-            ease((moment - READ_PAUSE_SECS) / SLIDE_SECS)
-        } else if moment < 2. * READ_PAUSE_SECS + SLIDE_SECS {
-            1.
-        } else {
-            1. - ease((moment - 2. * READ_PAUSE_SECS - SLIDE_SECS) / SLIDE_SECS)
-        }
+    let scroll = distance / MARQUEE_SPEED;
+    if moment < MARQUEE_START_SECS {
+        0.
+    } else if moment < MARQUEE_START_SECS + scroll {
+        distance * marquee_progress((moment - MARQUEE_START_SECS) / scroll)
+    } else if moment < MARQUEE_START_SECS + scroll + MARQUEE_END_SECS {
+        distance
     } else {
-        let span = READ_PAUSE_SECS + SLIDE_SECS;
-        let line = (moment / span).floor();
-        let local = moment - line * span;
-        if local < READ_PAUSE_SECS {
-            line
-        } else {
-            line + ease((local - READ_PAUSE_SECS) / SLIDE_SECS)
-        }
+        distance
+            * (1. - ease((moment - MARQUEE_START_SECS - scroll - MARQUEE_END_SECS) / MARQUEE_RETURN_SECS))
     }
 }
 
-/// Whether the carousel is inside a slide at `at` seconds (and so needs a frame after this one).
-/// Reading pauses ask for nothing: a single timer wakes the view for the next slide.
-pub fn carousel_sliding(line_count: usize, at: f32) -> bool {
-    let period = carousel_period(line_count);
+/// Whether the marquee is travelling at `at` seconds (and so needs a frame after this one): the
+/// scroll there or the trip back. Reading pauses ask for nothing: a single timer wakes the view
+/// for what comes next.
+pub fn marquee_sliding(distance: f32, at: f32) -> bool {
+    let period = marquee_period(distance);
     if period <= 0. {
         return false;
     }
@@ -199,19 +147,15 @@ pub fn carousel_sliding(line_count: usize, at: f32) -> bool {
     if moment < 0. {
         moment += period;
     }
-    if line_count == 2 {
-        (READ_PAUSE_SECS..READ_PAUSE_SECS + SLIDE_SECS).contains(&moment)
-            || moment >= 2. * READ_PAUSE_SECS + SLIDE_SECS
-    } else {
-        moment - (moment / (READ_PAUSE_SECS + SLIDE_SECS)).floor() * (READ_PAUSE_SECS + SLIDE_SECS)
-            >= READ_PAUSE_SECS
-    }
+    let scroll = distance / MARQUEE_SPEED;
+    (MARQUEE_START_SECS..MARQUEE_START_SECS + scroll).contains(&moment)
+        || moment >= MARQUEE_START_SECS + scroll + MARQUEE_END_SECS
 }
 
-/// Seconds from `at` until the current hold or slide ends: when the view has to be woken.
-/// Infinite when a single line is enough.
-pub fn carousel_next_change(line_count: usize, at: f32) -> f32 {
-    let period = carousel_period(line_count);
+/// Seconds from `at` until the current hold or trip ends: when the view has to be woken.
+/// Infinite when the text fits.
+pub fn marquee_next_change(distance: f32, at: f32) -> f32 {
+    let period = marquee_period(distance);
     if period <= 0. {
         return f32::INFINITY;
     }
@@ -219,51 +163,30 @@ pub fn carousel_next_change(line_count: usize, at: f32) -> f32 {
     if moment < 0. {
         moment += period;
     }
-    if line_count == 2 {
-        for end in [
-            READ_PAUSE_SECS,
-            READ_PAUSE_SECS + SLIDE_SECS,
-            2. * READ_PAUSE_SECS + SLIDE_SECS,
-            period,
-        ] {
-            if end - moment > 1e-6 {
-                return end - moment;
-            }
-        }
-        period - moment
-    } else {
-        let span = READ_PAUSE_SECS + SLIDE_SECS;
-        let local = moment - (moment / span).floor() * span;
-        if local < READ_PAUSE_SECS {
-            READ_PAUSE_SECS - local
-        } else {
-            span - local
+    let scroll = distance / MARQUEE_SPEED;
+    for end in [
+        MARQUEE_START_SECS,
+        MARQUEE_START_SECS + scroll,
+        MARQUEE_START_SECS + scroll + MARQUEE_END_SECS,
+        period,
+    ] {
+        if end - moment > 1e-6 {
+            return end - moment;
         }
     }
+    period - moment
 }
 
-/// Which lines an `offset` (see [`carousel_offset`]) shows: the line leaving, the line entering
-/// (already wrapped around, so the last slide brings the first line back) and how far into the
-/// slide it is. A fraction of `0` means a single still line.
-pub fn carousel_visible(line_count: usize, offset: f32) -> (usize, usize, f32) {
-    let lines = line_count.max(1);
-    let clamped = offset.max(0.);
-    let base = clamped.floor() as usize;
-    let fraction = (clamped - clamped.floor()).clamp(0., 1.);
-    (base % lines, (base + 1) % lines, fraction)
+/// Whether the marquee has to start over: it was still and now runs, or the box changed width. A
+/// new text or a new size restarts the turn on its own (the full width is measured again), and a
+/// fresh hover or focus always begins at the start.
+pub fn carousel_restart(was_active: bool, was_box: i32, active: bool, box_width: i32) -> bool {
+    (!was_active && active) || (active && was_box != box_width)
 }
 
-/// Whether the carousel has to start over: it was still and now runs, or the text or the width
-/// changed. Coming back from hover or focus, or a new song, always begins on the first line.
-pub fn carousel_restart(
-    was_active: bool,
-    was_text: &str,
-    was_width: i32,
-    active: bool,
-    text: &str,
-    width: i32,
-) -> bool {
-    (!was_active && active) || was_text != text || was_width != width
+/// Whether the full width of the text has to be measured again: the text or the font changed.
+pub fn carousel_remeasure(was_text: &str, was_font: i32, text: &str, font: i32) -> bool {
+    was_text != text || was_font != font
 }
 
 /// A line of text cut with an ellipsis at the edge of its box.
@@ -278,18 +201,20 @@ pub fn ellipsis(text: impl Into<SharedString>) -> Ellipsis {
     Ellipsis { text }
 }
 
-/// A long text that rides a vertical carousel when it does not fit.
+/// A long text that rides a horizontal marquee when it does not fit.
 ///
 /// It looks and measures exactly like [`ellipsis`] (one line tall, so the row around it never
 /// moves) and paints the same ellipsis when still: with «Reducir movimiento», when `active` is
-/// false, or when the text fits. Otherwise the text is wrapped to the box width and the lines
-/// slide up one by one (see [`carousel_period`]) inside the box, clipped to it.
+/// false, or when the text fits. Otherwise the single line reads still for a moment, scrolls at
+/// a constant speed until its end is visible, reads again and rides back to the start, in a
+/// loop, clipped to its box. While an edge cuts the text, a short gradient melts it into the
+/// background ([`Carousel::fade`]).
 ///
-/// `id` identifies the carousel across frames and must be unique within the view: it keeps the
-/// wrapped lines and the start of the turn. `.active(true)` (the default) runs it on its own,
+/// `id` identifies the marquee across frames and must be unique within the view: it keeps the
+/// measured width and the start of the turn. `.active(true)` (the default) runs it on its own,
 /// for what is playing; `.active(hovered || focused)` only runs it while the pointer is over it
-/// or it has the keyboard focus, for cards, rows and suggestions. A new text, a new width, or a
-/// fresh hover always begins on the first line.
+/// or it has the keyboard focus, for cards, rows and suggestions. A new text, a resized box, or
+/// a fresh hover always begins at the start.
 pub fn carousel(id: impl Into<SharedString>, text: impl Into<SharedString>) -> Carousel {
     let text: SharedString = text.into();
     let text = if text.contains(['\n', '\r']) {
@@ -301,6 +226,7 @@ pub fn carousel(id: impl Into<SharedString>, text: impl Into<SharedString>) -> C
         id: id.into(),
         text,
         active: true,
+        fade: None,
     }
 }
 
@@ -308,13 +234,22 @@ pub struct Carousel {
     id: SharedString,
     text: SharedString,
     active: bool,
+    fade: Option<Hsla>,
 }
 
 impl Carousel {
-    /// Whether the carousel runs on its own (`true`) or only while hovered or focused (`false`
+    /// Whether the marquee runs on its own (`true`) or only while hovered or focused (`false`
     /// paints the ellipsis until the caller passes `true`).
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    /// The background the text melts into at the edges while it scrolls: the solid color of the
+    /// container right behind the text (the sheet for the «Reproduciendo» title, the bar for the
+    /// mini player, the page for the cards). Without it the text is cut hard at the box's edge.
+    pub fn fade(mut self, color: impl Into<Hsla>) -> Self {
+        self.fade = Some(color.into());
         self
     }
 }
@@ -434,14 +369,15 @@ impl Element for Ellipsis {
     }
 }
 
-/// What a running carousel keeps across frames: the wrapped lines and when the turn started.
-/// It lives only while the element is drawn in consecutive frames, so hiding the sheet or the
-/// window drops it and the text begins on the first line when it comes back.
+/// What a running marquee keeps across frames: the full width of the text and when the turn
+/// started. It lives only while the element is drawn in consecutive frames, so hiding the sheet
+/// or the window drops it and the text begins at the start when it comes back.
 #[derive(Clone)]
 struct CarouselState {
     text: SharedString,
-    width: i32,
-    lines: Vec<String>,
+    font: i32,
+    full: f32,
+    box_width: i32,
     start: Instant,
     active: bool,
 }
@@ -450,27 +386,28 @@ impl Default for CarouselState {
     fn default() -> Self {
         Self {
             text: SharedString::from(""),
-            width: -1,
-            lines: Vec::new(),
+            font: -1,
+            full: 0.,
+            box_width: -1,
             start: Instant::now(),
             active: false,
         }
     }
 }
 
-// Views with a carousel wake already scheduled: one timer per carousel, not one per frame.
+// Views with a marquee wake already scheduled: one timer per marquee, not one per frame.
 thread_local! {
     static CAROUSEL_WAKES: RefCell<HashSet<(EntityId, String)>> = RefCell::new(HashSet::new());
 }
 
-/// Wakes `view` in `delay_secs`, once: the redrawing the carousel needs at the end of a reading
+/// Wakes `view` in `delay_secs`, once: the redrawing the marquee needs at the end of a reading
 /// pause. While the view redraws for other reasons anyway the timer simply fires into a fresh
 /// pause and schedules the next one.
 fn wake_view_for_carousel(view: EntityId, key: String, delay_secs: f32, cx: &mut App) {
     if !delay_secs.is_finite() || !CAROUSEL_WAKES.with(|wakes| wakes.borrow_mut().insert((view, key.clone()))) {
         return;
     }
-    let delay = Duration::from_secs_f32(delay_secs.clamp(0.02, 5.));
+    let delay = Duration::from_secs_f32(delay_secs.clamp(0.02, 8.));
     let timer = cx.background_executor().timer(delay);
     cx.spawn(async move |cx| {
         timer.await;
@@ -480,19 +417,20 @@ fn wake_view_for_carousel(view: EntityId, key: String, delay_secs: f32, cx: &mut
     .detach();
 }
 
-/// What the carousel decided at paint time: a still line like [`ellipsis`], or the two lines
-/// around the current offset.
+/// What the marquee decided at paint time: a still line like [`ellipsis`], or the line riding at
+/// an offset, melting into its background at the edges that cut it.
 pub enum CarouselPrepaint {
     Still(Option<Box<ShapedLine>>),
-    Moving(Box<MovingLines>),
+    Moving(Box<MovingLine>),
 }
 
-/// The two lines around the current carousel offset.
-pub struct MovingLines {
-    top: ShapedLine,
-    bottom: Option<ShapedLine>,
-    /// How far into the next line the slide is, in pixels.
+/// The line and how far left of the start it is, with the background it melts into.
+pub struct MovingLine {
+    line: ShapedLine,
+    /// Pixels the line moved left.
     shift: f32,
+    distance: f32,
+    fade: Option<Hsla>,
 }
 
 impl IntoElement for Carousel {
@@ -556,10 +494,10 @@ impl Element for Carousel {
         window: &mut Window,
         cx: &mut App,
     ) -> CarouselPrepaint {
-        let shape = |window: &Window, text: &str| {
+        let shape = |window: &Window| {
             Ellipsis::shape(
                 window,
-                &SharedString::from(text.to_string()),
+                &self.text,
                 &measured.style,
                 measured.font_size,
             )
@@ -568,79 +506,79 @@ impl Element for Carousel {
         if self.text.is_empty() {
             return still(None);
         }
-        let width = bounds.size.width;
+        let box_width = f32::from(bounds.size.width);
         // Half a pixel of slack, like `ellipsis`.
-        if measured.full <= width + px(0.5) {
-            return still(Some(shape(window, &self.text)));
+        if measured.full <= bounds.size.width + px(0.5) {
+            return still(Some(shape(window)));
         }
         let reduced = MotionSettings::get(cx).reduced;
-        let running = self.active && !reduced && width > px(1.);
-        let width_key = f32::from(width).round() as i32;
-        // The wrapped lines, once per text and width: a new song, a resized window or a fresh
-        // hover begins on the first line.
-        let (lines, start) = match id {
+        let font_key = (f32::from(measured.font_size) * 4.).round() as i32;
+        let box_key = box_width.round() as i32;
+        // The full width, once per text and font: a new song restarts the turn on its own.
+        // The turn also restarts when the box changes width or the marquee wakes up.
+        let (full, start) = match id {
             Some(global) => window.with_element_state(
                 global,
                 |state: Option<CarouselState>, window| {
                     let mut state = state.unwrap_or_default();
-                    if carousel_restart(
-                        state.active,
-                        &state.text,
-                        state.width,
-                        running,
-                        &self.text,
-                        width_key,
-                    ) {
-                        let lines = if running {
-                            wrap_lines(&self.text, f32::from(width), |text| {
-                                f32::from(shape(window, text).width)
-                            })
-                        } else {
-                            Vec::new()
-                        };
-                        state = CarouselState {
-                            text: self.text.clone(),
-                            width: width_key,
-                            lines,
-                            start: Instant::now(),
-                            active: running,
-                        };
-                    } else {
-                        state.active = running;
+                    if carousel_remeasure(&state.text, state.font, &self.text, font_key) {
+                        state.full =
+                            f32::from(Ellipsis::shape(window, &self.text, &measured.style, measured.font_size).width);
+                        state.text = self.text.clone();
+                        state.font = font_key;
+                        state.start = Instant::now();
                     }
-                    let out = (state.lines.clone(), state.start);
+                    let distance = marquee_distance(state.full, box_width);
+                    let running = self.active && !reduced && distance > 0.;
+                    if carousel_restart(state.active, state.box_width, running, box_key) {
+                        state.start = Instant::now();
+                    }
+                    state.active = running;
+                    state.box_width = box_key;
+                    let out = (state.full, state.start);
                     (out, state)
                 },
             ),
-            None => (Vec::new(), Instant::now()),
+            None => (f32::from(measured.full), Instant::now()),
         };
-        if !running || lines.len() < 2 {
-            // Still, hovered out, or room for a single line after all: the ellipsis, as before.
-            let cut = truncate_to_width(&self.text, f32::from(width), |text| {
-                f32::from(shape(window, text).width)
+        let distance = marquee_distance(full, box_width);
+        if !self.active || reduced || distance <= 0. {
+            // Still, hovered out, or room for the whole line after all: the ellipsis, as before.
+            let cut = truncate_to_width(&self.text, box_width, |text| {
+                f32::from(
+                    Ellipsis::shape(
+                        window,
+                        &SharedString::from(text.to_string()),
+                        &measured.style,
+                        measured.font_size,
+                    )
+                    .width,
+                )
             });
-            return still((!cut.is_empty()).then(|| shape(window, &cut)));
+            return still((!cut.is_empty()).then(|| Ellipsis::shape(
+                window,
+                &SharedString::from(cut),
+                &measured.style,
+                measured.font_size,
+            )));
         }
         let at = elapsed(start, cx);
-        let count = lines.len();
-        let offset = carousel_offset(count, at, crate::motion::calm_ease());
-        if carousel_sliding(count, at) {
+        let offset = marquee_offset(distance, at, crate::motion::calm_ease());
+        if marquee_sliding(distance, at) {
             window.request_animation_frame();
         } else {
             wake_view_for_carousel(
                 window.current_view(),
                 self.id.to_string(),
-                carousel_next_change(count, at),
+                marquee_next_change(distance, at),
                 cx,
             );
         }
-        let (first, second, fraction) = carousel_visible(count, offset);
-        let top = shape(window, &lines[first]);
-        let bottom = (fraction > 0.001).then(|| shape(window, &lines[second]));
-        CarouselPrepaint::Moving(Box::new(MovingLines {
-            top,
-            bottom,
-            shift: fraction * f32::from(measured.line_height),
+        CarouselPrepaint::Moving(Box::new(MovingLine {
+            line: shape(window),
+            shift: offset,
+            distance,
+            fade: self.fade,
         }))
     }
 
@@ -660,26 +598,50 @@ impl Element for Carousel {
                     let _ = line.paint(bounds.origin, measured.line_height, window, cx);
                 }
             }
-            CarouselPrepaint::Moving(lines) => {
-                // Clipped to the single-line box: the leaving and entering lines are seen
-                // together mid-slide, never above or below it.
-                let x = bounds.origin.x;
-                let y = f32::from(bounds.origin.y);
-                let height = f32::from(measured.line_height);
+            CarouselPrepaint::Moving(riding) => {
+                // Clipped to the single-line box: the text slides inside it, never above, below
+                // or past it.
+                let left = f32::from(bounds.origin.x);
+                let top = bounds.origin.y;
+                let width = f32::from(bounds.size.width);
+                let height = bounds.size.height;
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    let _ = lines.top.paint(
-                        point(x, px(y - lines.shift)),
+                    let _ = riding.line.paint(
+                        point(px(left - riding.shift), top),
                         measured.line_height,
                         window,
                         cx,
                     );
-                    if let Some(bottom) = &lines.bottom {
-                        let _ = bottom.paint(
-                            point(x, px(y + height - lines.shift)),
-                            measured.line_height,
-                            window,
-                            cx,
-                        );
+                    // Where an edge cuts the text, it melts into the background instead of a hard
+                    // cut (only there: a fitting edge stays crisp).
+                    if let Some(bg) = riding.fade {
+                        let fade = MARQUEE_FADE.min(width / 2.);
+                        if fade >= 1. {
+                            let clear = Hsla { a: 0., ..bg };
+                            if riding.shift > 0.5 {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(left), top), size(px(fade), height)),
+                                    linear_gradient(
+                                        90.,
+                                        linear_color_stop(bg, 0.),
+                                        linear_color_stop(clear, 1.),
+                                    ),
+                                ));
+                            }
+                            if riding.shift < riding.distance - 0.5 {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(left + width - fade), top),
+                                        size(px(fade), height),
+                                    ),
+                                    linear_gradient(
+                                        90.,
+                                        linear_color_stop(clear, 0.),
+                                        linear_color_stop(bg, 1.),
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 });
             }
@@ -748,135 +710,132 @@ mod tests {
     }
 
     #[test]
-    fn short_text_stays_on_a_single_line() {
-        assert_eq!(wrap_lines("Glass Tide", 500., mono), vec!["Glass Tide"]);
-        assert_eq!(wrap_lines("Glass Tide", 100., mono), vec!["Glass Tide"]);
-        assert!(wrap_lines("", 100., mono).is_empty());
-        assert!(wrap_lines("   ", 100., mono).is_empty());
-        assert!(wrap_lines("Glass Tide", 0., mono).is_empty());
+    fn a_text_that_fits_travels_nothing() {
+        assert_eq!(marquee_distance(100., 100.), 0.);
+        assert_eq!(marquee_distance(90., 100.), 0.);
+        assert_eq!(marquee_period(0.), 0.);
+        let linear = |t: f32| t;
+        assert_eq!(marquee_offset(0., 100., linear), 0.);
+        assert!(!marquee_sliding(0., 1.));
+        assert_eq!(marquee_next_change(0., 5.), f32::INFINITY);
     }
 
     #[test]
-    fn long_text_wraps_word_by_word() {
-        assert_eq!(
-            wrap_lines("Glass Tide of the morning", 100., mono),
-            vec!["Glass Tide", "of the", "morning"]
-        );
-        for line in wrap_lines("Glass Tide of the morning", 100., mono) {
-            assert!(mono(&line) <= 100., "{line}");
+    fn the_trip_reaches_the_end_plus_a_margin() {
+        assert!(approx(marquee_distance(300., 100.), 200. + MARQUEE_END_MARGIN));
+    }
+
+    #[test]
+    fn the_turn_reads_scrolls_reads_and_returns() {
+        // 84 px at 42 px/s: a two-second scroll.
+        let distance = 84.;
+        let scroll = 2.;
+        assert!(approx(
+            marquee_period(distance),
+            MARQUEE_START_SECS + scroll + MARQUEE_END_SECS + MARQUEE_RETURN_SECS
+        ));
+        let linear = |t: f32| t;
+        // The start reads still.
+        assert!(approx(marquee_offset(distance, 0., linear), 0.));
+        assert!(approx(marquee_offset(distance, MARQUEE_START_SECS, linear), 0.));
+        // Half the scroll in half the time: constant speed between the ramps.
+        assert!(approx(
+            marquee_offset(distance, MARQUEE_START_SECS + scroll / 2., linear),
+            distance / 2.
+        ));
+        // The end reads still.
+        assert!(approx(
+            marquee_offset(distance, MARQUEE_START_SECS + scroll, linear),
+            distance
+        ));
+        assert!(approx(
+            marquee_offset(distance, MARQUEE_START_SECS + scroll + MARQUEE_END_SECS, linear),
+            distance
+        ));
+        // The trip back is linear here, so half of it is half the way back.
+        assert!(approx(
+            marquee_offset(
+                distance,
+                MARQUEE_START_SECS + scroll + MARQUEE_END_SECS + MARQUEE_RETURN_SECS / 2.,
+                linear
+            ),
+            distance / 2.
+        ));
+        // The loop has no jump: the very end is the start again.
+        assert!(approx(marquee_offset(distance, marquee_period(distance), linear), 0.));
+        let almost = marquee_offset(distance, marquee_period(distance) - 0.001, linear);
+        assert!(almost > 0. && almost < 1., "{almost}");
+    }
+
+    #[test]
+    fn the_ramps_start_and_stop_smoothly() {
+        // The speed at the ends is below the average: no jump when the scroll starts or stops.
+        assert!(approx(marquee_progress(0.), 0.));
+        assert!(approx(marquee_progress(1.), 1.));
+        assert!(approx(marquee_progress(0.5), 0.5));
+        assert!(marquee_progress(0.05) < 0.05);
+        assert!(marquee_progress(0.95) > 0.95);
+        // Symmetric and monotone.
+        let mut last = 0.;
+        let mut p = 0.;
+        while p <= 1. {
+            let value = marquee_progress(p);
+            assert!(value >= last);
+            assert!(approx(value + marquee_progress(1. - p), 1.));
+            last = value;
+            p += 0.05;
         }
     }
 
     #[test]
-    fn a_word_wider_than_the_box_splits_by_characters() {
-        let lines = wrap_lines("Supercalifragilistic", 50., mono);
-        assert!(lines.len() > 1);
-        assert_eq!(lines.concat(), "Supercalifragilistic");
-        for line in &lines {
-            assert!(mono(line) <= 50., "{line}");
-        }
-    }
-
-    #[test]
-    fn wrapping_never_splits_inside_a_character() {
-        let lines = wrap_lines("año de luz", 25., mono);
-        assert_eq!(lines.concat().replace(' ', ""), "añodeluz".replace(' ', ""));
-        for line in &lines {
-            assert!(mono(line) <= 25. + 1e-4, "{line}");
-        }
-        // "añ" fits in 25, "año" does not: the first piece keeps the ñ whole.
-        assert_eq!(wrap_lines("año", 25., mono), vec!["añ", "o"]);
-    }
-
-    #[test]
-    fn the_turn_lasts_a_pause_and_a_slide_per_line() {
-        let span = READ_PAUSE_SECS + SLIDE_SECS;
-        assert_eq!(carousel_period(0), 0.);
-        assert_eq!(carousel_period(1), 0.);
-        assert!(approx(carousel_period(2), 2. * span));
-        assert!(approx(carousel_period(3), 3. * span));
-    }
-
-    #[test]
-    fn two_lines_swing_there_and_back() {
-        let linear = |t: f32| t;
-        let (r, s) = (READ_PAUSE_SECS, SLIDE_SECS);
-        assert!(approx(carousel_offset(2, 0., linear), 0.));
-        assert!(approx(carousel_offset(2, r / 2., linear), 0.));
-        assert!(approx(carousel_offset(2, r + s / 2., linear), 0.5));
-        assert!(approx(carousel_offset(2, r + s, linear), 1.));
-        assert!(approx(carousel_offset(2, r + s + r / 2., linear), 1.));
-        assert!(approx(carousel_offset(2, 2. * r + s + s / 2., linear), 0.5));
-        assert!(approx(carousel_offset(2, carousel_period(2), linear), 0.));
-    }
-
-    #[test]
-    fn three_lines_roll_through_every_line_and_wrap_around() {
-        let linear = |t: f32| t;
-        let span = READ_PAUSE_SECS + SLIDE_SECS;
-        assert!(approx(carousel_offset(3, 0., linear), 0.));
-        assert!(approx(carousel_offset(3, span, linear), 1.));
-        assert!(approx(carousel_offset(3, 2. * span, linear), 2.));
-        // Near the end of the turn the third line is almost gone and the first one is almost
-        // fully back: what the loop restart paints is the same picture.
-        let end = carousel_offset(3, carousel_period(3) - 0.001, linear);
-        assert!(end > 2.99 && end < 3., "{end}");
-        assert!(approx(carousel_offset(3, carousel_period(3), linear), 0.));
-        let (first, second, fraction) = carousel_visible(3, end);
-        assert_eq!((first, second), (2, 0));
-        assert!(fraction > 0.99);
-    }
-
-    #[test]
-    fn a_single_line_never_moves() {
-        let linear = |t: f32| t;
-        assert_eq!(carousel_offset(0, 100., linear), 0.);
-        assert_eq!(carousel_offset(1, 100., linear), 0.);
-        assert!(!carousel_sliding(0, 1.));
-        assert!(!carousel_sliding(1, 100.));
-        assert_eq!(carousel_next_change(1, 5.), f32::INFINITY);
-    }
-
-    #[test]
-    fn only_slides_ask_for_frames() {
-        assert!(!carousel_sliding(2, 0.5));
-        assert!(carousel_sliding(2, READ_PAUSE_SECS + 0.01));
-        assert!(!carousel_sliding(2, READ_PAUSE_SECS + SLIDE_SECS + 0.01));
-        assert!(carousel_sliding(2, 2. * READ_PAUSE_SECS + SLIDE_SECS + 0.01));
-        assert!(!carousel_sliding(3, 0.));
-        assert!(carousel_sliding(3, READ_PAUSE_SECS + 0.01));
+    fn only_trips_ask_for_frames() {
+        let distance = 84.;
+        let scroll = distance / MARQUEE_SPEED;
+        assert!(!marquee_sliding(distance, 0.5));
+        assert!(marquee_sliding(distance, MARQUEE_START_SECS + 0.01));
+        assert!(!marquee_sliding(
+            distance,
+            MARQUEE_START_SECS + scroll + 0.01
+        ));
+        assert!(marquee_sliding(
+            distance,
+            MARQUEE_START_SECS + scroll + MARQUEE_END_SECS + 0.01
+        ));
     }
 
     #[test]
     fn pauses_wake_exactly_when_they_end() {
-        assert!(approx(carousel_next_change(2, 0.), READ_PAUSE_SECS));
+        let distance = 84.;
+        let scroll = distance / MARQUEE_SPEED;
+        assert!(approx(marquee_next_change(distance, 0.), MARQUEE_START_SECS));
         assert!(approx(
-            carousel_next_change(2, READ_PAUSE_SECS + 0.1),
-            SLIDE_SECS - 0.1
+            marquee_next_change(distance, MARQUEE_START_SECS + 0.5),
+            scroll - 0.5
         ));
-        assert!(approx(carousel_next_change(3, 0.), READ_PAUSE_SECS));
-        assert!(approx(carousel_next_change(3, READ_PAUSE_SECS + 0.2), SLIDE_SECS - 0.2));
+        assert!(approx(
+            marquee_next_change(distance, MARQUEE_START_SECS + scroll),
+            MARQUEE_END_SECS
+        ));
     }
 
     #[test]
-    fn the_visible_lines_wrap_around_without_a_jump() {
-        assert_eq!(carousel_visible(2, 0.5), (0, 1, 0.5));
-        assert_eq!(carousel_visible(2, 1.0), (1, 0, 0.0));
-        assert_eq!(carousel_visible(1, 0.0), (0, 0, 0.0));
+    fn a_new_box_or_a_fresh_hover_starts_over() {
+        assert!(carousel_restart(false, 100, true, 100));
+        assert!(!carousel_restart(true, 100, true, 100));
+        assert!(carousel_restart(true, 100, true, 120));
+        assert!(!carousel_restart(true, 100, false, 100));
+        assert!(!carousel_restart(false, 100, false, 100));
     }
 
     #[test]
-    fn a_new_text_width_or_hover_starts_over() {
-        assert!(carousel_restart(false, "a", 100, true, "a", 100));
-        assert!(!carousel_restart(true, "a", 100, true, "a", 100));
-        assert!(carousel_restart(true, "a", 100, true, "b", 100));
-        assert!(carousel_restart(true, "a", 100, true, "a", 120));
-        assert!(!carousel_restart(true, "a", 100, false, "a", 100));
-        assert!(!carousel_restart(false, "a", 100, false, "a", 100));
+    fn a_new_text_or_font_is_measured_again() {
+        assert!(carousel_remeasure("a", 1, "b", 1));
+        assert!(carousel_remeasure("a", 1, "a", 2));
+        assert!(!carousel_remeasure("a", 1, "a", 1));
     }
 
     #[test]
-    fn the_calm_curve_starts_and_ends_where_the_slide_does() {
+    fn the_calm_curve_starts_and_ends_where_the_trip_back_does() {
         let ease = crate::motion::calm_ease();
         assert!(approx(ease(0.), 0.));
         assert!(approx(ease(1.), 1.));
