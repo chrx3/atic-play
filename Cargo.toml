@@ -39,4 +39,4 @@ codegen-units = 1
 
 # TEMPORARY while gpui-m3 changes are in progress: use the local checkout. Remove before pushing.
 [patch."https://github.com/chrx3/gpui-m3"]
-gpui-m3 = { path = "../gpui-m3-wip" }
+gpui-m3 = { path = "/Users/chrstsg/dev/gpui-m3-wip" }
