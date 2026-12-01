@@ -1,0 +1,39 @@
+{
+  "data": [
+    { "type": "tracks", "id": "333" }
+  ],
+  "included": [
+    {
+      "type": "tracks",
+      "id": "333",
+      "attributes": {
+        "title": "Clocks",
+        "duration": "PT5M7S",
+        "isrc": null,
+        "explicit": false,
+        "popularity": 0.75
+      },
+      "relationships": {
+        "artists": {
+          "data": [
+            { "type": "artists", "id": "a1" },
+            { "type": "artists", "id": "a2" }
+          ]
+        }
+      }
+    },
+    {
+      "type": "artists",
+      "id": "a1",
+      "attributes": { "name": "Coldplay", "popularity": 0.9 }
+    },
+    {
+      "type": "artists",
+      "id": "a2",
+      "attributes": { "name": "Invitado", "popularity": 0.1 }
+    }
+  ],
+  "links": {
+    "self": "/userCollectionTracks/me/relationships/items?page%5Bcursor%5D=segunda"
+  }
+}

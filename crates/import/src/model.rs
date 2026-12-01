@@ -23,6 +23,8 @@ pub const FORMAT_VERSION: u32 = 1;
 pub enum ImportSource {
     /// The Spotify Web API (with the user's own login).
     SpotifyApi,
+    /// The Tidal API (with the user's own login, through `play-tidal`).
+    TidalApi,
     /// The "Download your data" folder, already unzipped.
     Takeout,
     /// Nothing imported yet, or the source is unknown.
@@ -289,6 +291,16 @@ mod tests {
         let error = load(&dir).unwrap_err();
         assert!(matches!(error, ImportError::Corrupt(_)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tidal_source_round_trips_through_json() {
+        let mut library = sample_library();
+        library.source = ImportSource::TidalApi;
+        let json = serde_json::to_string(&library).unwrap();
+        assert!(json.contains("tidal_api"));
+        let back: ImportedLibrary = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.source, ImportSource::TidalApi);
     }
 
     #[test]
