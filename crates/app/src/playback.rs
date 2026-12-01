@@ -1,0 +1,265 @@
+//! Pure playback rules for gapless, crossfade and speed: which song to preload, when the
+//! preload stops being valid and how a handover advances the state without an `Ended`.
+//!
+//! Everything here is pure (no threads, no audio engine): the model wires the clock, the queue
+//! and the scrobbler to it, and the tests pin the rules down.
+
+use play_provider::Track;
+
+use crate::model::RepeatMode;
+
+/// The speeds the "Reproduciendo" sheet offers, from slowest to fastest.
+pub const SPEED_STEPS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// Keeps a speed inside what the engine accepts (0.5..=2.0); nonsense means normal speed.
+pub fn sanitize_speed(speed: f32) -> f32 {
+    if !speed.is_finite() {
+        1.0
+    } else {
+        speed.clamp(0.5, 2.0)
+    }
+}
+
+/// The closest offered speed to `speed` (for the `[` and `]` keys and for damaged values).
+pub fn snap_speed(speed: f32) -> f32 {
+    let speed = sanitize_speed(speed);
+    let mut best = SPEED_STEPS[0];
+    let mut best_dist = f32::MAX;
+    for step in SPEED_STEPS {
+        let dist = (step - speed).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best = step;
+        }
+    }
+    best
+}
+
+/// One step up (`up`) or down in the offered speeds, from `speed`.
+pub fn step_speed(speed: f32, up: bool) -> f32 {
+    let speed = snap_speed(speed);
+    let at = SPEED_STEPS
+        .iter()
+        .position(|step| (*step - speed).abs() < 1e-6)
+        .unwrap_or(2);
+    if up {
+        SPEED_STEPS[(at + 1).min(SPEED_STEPS.len() - 1)]
+    } else {
+        SPEED_STEPS[at.saturating_sub(1)]
+    }
+}
+
+/// "1×", "1,5×": the decimal comma of the reader, without trailing zeros.
+pub fn speed_label(speed: f32) -> String {
+    let speed = sanitize_speed(speed);
+    let mut text = format!("{speed:.2}");
+    while text.contains('.') && text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    format!("{}×", text.replace('.', ","))
+}
+
+/// "Apagado" or "3 s" for the crossfade slider.
+pub fn crossfade_label(secs: u8) -> String {
+    if secs == 0 {
+        "Apagado".to_string()
+    } else if secs == 1 {
+        "1 s".to_string()
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// Index of the song to preload from `queue` without taking it out: the first one, or a random
+/// one with shuffle on. `None` when there is nothing to preload.
+pub fn peek_queue_index(queue: &[Track], shuffle: bool, random: u64) -> Option<usize> {
+    if queue.is_empty() {
+        return None;
+    }
+    Some(if shuffle { random as usize % queue.len() } else { 0 })
+}
+
+/// Which song to decode ahead while `current` plays: the next one in the queue, the start of the
+/// repeat-all cycle when the queue ran out, or the same song with repeat-one. `None` when the
+/// list is over. It never changes the queue: the handover takes the song out.
+pub fn decide_preload(
+    current: &Track,
+    queue: &[Track],
+    seed_queue: &[Track],
+    shuffle: bool,
+    repeat: RepeatMode,
+    random: u64,
+) -> Option<Track> {
+    if repeat == RepeatMode::One {
+        return Some(current.clone());
+    }
+    if let Some(at) = peek_queue_index(queue, shuffle, random) {
+        return queue.get(at).cloned();
+    }
+    if repeat == RepeatMode::All && !seed_queue.is_empty() {
+        let rest = seed_queue.to_vec();
+        if shuffle {
+            let at = random as usize % rest.len();
+            return rest.get(at).cloned();
+        }
+        return rest.into_iter().next();
+    }
+    None
+}
+
+/// Why the pending preload stopped being the next song.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invalidate {
+    /// The user chose another song, or the song changed by hand.
+    ManualSelect,
+    /// The queue was edited (add, remove, move, clear, undo): the next song may be another one.
+    QueueEdited,
+    /// Shuffle or repeat changed: the next song is computed differently.
+    ModeChanged,
+    /// The sources or the hub changed: the streams are resolved again.
+    SourceChanged,
+    /// The speed changed: the pending head was baked at the old tempo.
+    SpeedChanged,
+    /// The sleep timer ("al terminar esta canción") forbids starting another song.
+    SleepEndOfTrack,
+}
+
+/// Whether the preload must be forgotten for `reason`. Every reason here invalidates: there is
+/// no queue edit that keeps the next song guaranteed, and re-resolving is cheap next to playing
+/// the wrong song. Seeks inside the same song do not reach this function (they keep the song).
+pub fn preload_invalidated(_reason: Invalidate) -> bool {
+    true
+}
+
+/// How a gapless handover advances the queue, for the model to apply with the scrobbler and the
+/// session. It mirrors `Model::pick_next`/`next`, but the song is already known (the preloaded
+/// one) instead of being picked now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// The preloaded song was the next one in the queue: take it out (first occurrence).
+    TakeFromQueue,
+    /// The queue was empty and repeat-all started the cycle over with this song.
+    RestartCycle,
+    /// Repeat-one preloaded the same song: the queue stays as it is.
+    RepeatOne,
+}
+
+/// Tells how `preloaded` relates to the queue and the cycle, so the model updates them like a
+/// normal `next()`. Repeat-one to itself wins over the queue (the same song may also be queued).
+pub fn classify_handover(
+    current_id: &str,
+    preloaded_id: &str,
+    queue: &[Track],
+    repeat: RepeatMode,
+) -> Handover {
+    if repeat == RepeatMode::One && preloaded_id == current_id {
+        return Handover::RepeatOne;
+    }
+    if queue.iter().any(|track| track.id == preloaded_id) {
+        Handover::TakeFromQueue
+    } else {
+        Handover::RestartCycle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn song(id: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: format!("song {id}"),
+            ..Track::default()
+        }
+    }
+
+    fn ids(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().map(|track| track.id.as_str()).collect()
+    }
+
+    #[test]
+    fn speeds_are_sanitized_snapped_and_stepped() {
+        assert_eq!(sanitize_speed(1.5), 1.5);
+        assert_eq!(sanitize_speed(99.0), 2.0);
+        assert_eq!(sanitize_speed(0.1), 0.5);
+        assert_eq!(sanitize_speed(f32::NAN), 1.0);
+        assert_eq!(snap_speed(1.3), 1.25);
+        assert_eq!(snap_speed(1.4), 1.5);
+        assert_eq!(step_speed(1.0, true), 1.25);
+        assert_eq!(step_speed(1.0, false), 0.75);
+        assert_eq!(step_speed(2.0, true), 2.0);
+        assert_eq!(step_speed(0.5, false), 0.5);
+        assert_eq!(speed_label(1.0), "1×");
+        assert_eq!(speed_label(1.5), "1,5×");
+        assert_eq!(speed_label(1.25), "1,25×");
+        assert_eq!(crossfade_label(0), "Apagado");
+        assert_eq!(crossfade_label(1), "1 s");
+        assert_eq!(crossfade_label(4), "4 s");
+    }
+
+    #[test]
+    fn the_preload_is_the_next_song_in_each_mode() {
+        let current = song("ytm:a");
+        let queue = vec![song("ytm:b"), song("ytm:c")];
+        let cycle = vec![song("ytm:a"), song("ytm:b"), song("ytm:c")];
+        // No shuffle, no repeat: the first of the queue.
+        assert_eq!(
+            decide_preload(&current, &queue, &cycle, false, RepeatMode::Off, 0).map(|track| track.id),
+            Some("ytm:b".to_string())
+        );
+        // Shuffle picks by the random number.
+        let picked = decide_preload(&current, &queue, &cycle, true, RepeatMode::Off, 1).unwrap();
+        assert_eq!(picked.id, queue[1 % queue.len()].id);
+        // Repeat-one preloads the same song, even with a queue behind.
+        assert_eq!(
+            decide_preload(&current, &queue, &cycle, false, RepeatMode::One, 0).unwrap().id,
+            "ytm:a"
+        );
+        // No queue and repeat-all starts the cycle over.
+        let empty: Vec<Track> = Vec::new();
+        assert_eq!(
+            decide_preload(&current, &empty, &cycle, false, RepeatMode::All, 0).unwrap().id,
+            "ytm:a"
+        );
+        // No queue and no repeat: nothing to preload.
+        assert!(decide_preload(&current, &empty, &cycle, false, RepeatMode::Off, 0).is_none());
+        assert!(decide_preload(&current, &empty, &[], false, RepeatMode::All, 0).is_none());
+    }
+
+    #[test]
+    fn every_invalidation_reason_forgets_the_preload() {
+        for reason in [
+            Invalidate::ManualSelect,
+            Invalidate::QueueEdited,
+            Invalidate::ModeChanged,
+            Invalidate::SourceChanged,
+            Invalidate::SpeedChanged,
+            Invalidate::SleepEndOfTrack,
+        ] {
+            assert!(preload_invalidated(reason), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn the_handover_mirrors_a_normal_next() {
+        let queue = vec![song("ytm:b"), song("ytm:c")];
+        assert_eq!(
+            classify_handover("ytm:a", "ytm:b", &queue, RepeatMode::Off),
+            Handover::TakeFromQueue
+        );
+        assert_eq!(
+            classify_handover("ytm:a", "ytm:a", &queue, RepeatMode::One),
+            Handover::RepeatOne
+        );
+        // Not in the queue: the cycle started over (or shuffle picked outside it).
+        assert_eq!(
+            classify_handover("ytm:c", "ytm:a", &[], RepeatMode::All),
+            Handover::RestartCycle
+        );
+        assert_eq!(ids(&queue), ["ytm:b", "ytm:c"]);
+    }
+}

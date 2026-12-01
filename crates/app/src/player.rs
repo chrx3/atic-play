@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Font, FontFeatures,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, Font, FontFeatures,
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Render, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement, StyledText, Styled, TextRun, Window, canvas, div,
@@ -603,6 +603,13 @@ pub struct NowPlaying {
     last_seek: Instant,
     /// Bumped on every move of the seek bar, to drop the stale trailing seeks.
     seek_generation: u64,
+    /// Whether the speed menu is open (view-local).
+    speed_open: bool,
+    /// Whether the sleep menu is open (view-local).
+    sleep_open: bool,
+    /// Last stats snapshot for the Detalles tab (~2 Hz, only while visible).
+    stats_cache: Option<play_audio::AudioStats>,
+    stats_at: Instant,
 }
 
 impl NowPlaying {
@@ -626,6 +633,10 @@ impl NowPlaying {
             seek_value: None,
             last_seek: Instant::now(),
             seek_generation: 0,
+            speed_open: false,
+            sleep_open: false,
+            stats_cache: None,
+            stats_at: Instant::now() - std::time::Duration::from_secs(10),
         }
     }
 
@@ -1227,6 +1238,110 @@ impl NowPlaying {
     }
 }
 
+impl NowPlaying {
+    /// "Detalles técnicos": what the engine is doing, in Spanish. The snapshot is taken at most
+    /// every half second and only while this tab shows: nothing of it is built when closed.
+    fn tech_panel(
+        &mut self,
+        s: &gpui_m3::Scheme,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let now = Instant::now();
+        if now.duration_since(self.stats_at).as_secs_f32() >= 0.5 {
+            let stats = self.model.read(cx).audio.stats();
+            self.stats_cache = stats;
+            self.stats_at = now;
+        }
+        let (skip_enabled, skip_text) = {
+            let m = self.model.read(cx);
+            let skip = m.skip_silence;
+            let text = format!(
+                "{} dB · {} ms",
+                skip.threshold_db as i32,
+                skip.min_ms
+            )
+            .replace('-', "−");
+            (skip.enabled, text)
+        };
+        let rows = self
+            .stats_cache
+            .clone()
+            .map(|stats| crate::tech::tech_rows(&stats, skip_enabled, &skip_text))
+            .unwrap_or_default();
+        let body: AnyElement = if rows.is_empty() {
+            div()
+                .text_size(px(13.))
+                .text_color(s.on_surface_variant)
+                .child("Sin datos todavía: reproduce una canción y vuelve aquí.")
+                .into_any_element()
+        } else {
+            let mut list = div().flex().flex_col().gap(px(4.));
+            for row in &rows {
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(s.on_surface_variant)
+                                .child(row.label.clone()),
+                        )
+                        .child(
+                            div()
+                                .font(tabular(FontWeight::NORMAL))
+                                .text_size(px(12.5))
+                                .text_color(s.on_surface)
+                                .child(row.value.clone()),
+                        ),
+                );
+            }
+            list.into_any_element()
+        };
+        let copy_text = crate::tech::tech_text(&rows);
+        let model = self.model.clone();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap(px(10.))
+            .rounded(px(24.))
+            .bg(s.surface_container)
+            .p(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().type_emphasized(TITLE_MEDIUM).child("Detalles técnicos"))
+                    .child(
+                        gpui_m3::Button::new("tech-copy", "Copiar")
+                            .text()
+                            .icon("copy")
+                            .disabled(rows.is_empty())
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                model.update(cx, |model, cx| {
+                                    model.say("Detalles copiados", cx)
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tech-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+    }
+}
+
 impl Render for NowPlaying {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         for image in self.covers.update(cx, |covers, _| covers.take_dropped()) {
@@ -1461,6 +1576,156 @@ impl Render for NowPlaying {
                     .on_change(crate::model::change_volume(&model)),
             );
 
+        // Speed, sleep timer and EQ under the transport. The menus are view-local: they
+        // only change what this sheet shows.
+        let (speed, sleep_active, sleep_text, _tech_open) = {
+            let m = self.model.read(cx);
+            (
+                m.speed,
+                m.sleep.is_active(),
+                m.sleep.remaining_text(),
+                m.tech_open,
+            )
+        };
+        let view = cx.entity();
+        let speed_button = {
+            let model = self.model.clone();
+            let view = view.clone();
+            gpui_m3::Button::new("now-speed", crate::playback::speed_label(speed))
+                .text()
+                .disabled(!has_track)
+                .tooltip("Velocidad")
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |view, cx| {
+                        view.speed_open = !view.speed_open;
+                        view.sleep_open = false;
+                        cx.notify();
+                    });
+                    let _ = &model;
+                })
+        };
+        let sleep_button = {
+            let view = view.clone();
+            let label = if sleep_active {
+                format!("En {sleep_text}")
+            } else {
+                "Apagado".to_string()
+            };
+            gpui_m3::Button::new("now-sleep", label)
+                .text()
+                .icon("moon")
+                .disabled(!has_track)
+                .tooltip(if sleep_active {
+                    format!("Temporizador: {sleep_text}")
+                } else {
+                    "Temporizador de apagado".to_string()
+                })
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |view, cx| {
+                        view.sleep_open = !view.sleep_open;
+                        view.speed_open = false;
+                        cx.notify();
+                    });
+                })
+        };
+        let eq_button = {
+            let model = self.model.clone();
+            gpui_m3::Button::new("now-eq", "EQ")
+                .text()
+                .icon("gauge")
+                .tooltip("Ecualizador")
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| {
+                        model.dialogs.eq_open = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let mut extra = div().flex().items_center().gap(px(8.)).pt(px(8.)).child(speed_button).child(sleep_button).child(eq_button);
+        if self.speed_open {
+            let mut row = div().flex().items_center().gap(px(6.)).pt(px(6.));
+            for step in crate::playback::SPEED_STEPS {
+                let model = self.model.clone();
+                let view = view.clone();
+                let selected = (step - speed).abs() < 1e-6;
+                let mut button = gpui_m3::Button::new(
+                    SharedString::from(format!("now-speed-{step}")),
+                    crate::playback::speed_label(step),
+                )
+                .text()
+                .disabled(!has_track);
+                if selected {
+                    button = button.filled();
+                }
+                button = button.on_click(move |_, _, cx| {
+                    let view = view.clone();
+                    model.update(cx, |model, cx| model.set_speed(step, cx));
+                    view.update(cx, |view, cx| {
+                        view.speed_open = false;
+                        cx.notify();
+                    });
+                });
+                row = row.child(button);
+            }
+            extra = div().flex().flex_col().child(extra).child(row);
+        }
+        if self.sleep_open {
+            let mut row = div().flex().items_center().gap(px(6.)).pt(px(6.));
+            for minutes in [15u32, 30, 45, 60, 90] {
+                let model = self.model.clone();
+                let view = view.clone();
+                row = row.child(
+                    gpui_m3::Button::new(
+                        SharedString::from(format!("now-sleep-{minutes}")),
+                        format!("{minutes} min"),
+                    )
+                    .text()
+                    .disabled(!has_track)
+                    .on_click(move |_, _, cx| {
+                        let view = view.clone();
+                        model.update(cx, |model, cx| model.set_sleep_minutes(minutes, cx));
+                        view.update(cx, |view, cx| {
+                            view.sleep_open = false;
+                            cx.notify();
+                        });
+                    }),
+                );
+            }
+            {
+                let model = self.model.clone();
+                let view = view.clone();
+                row = row.child(
+                    gpui_m3::Button::new("now-sleep-track", "Al terminar")
+                        .text()
+                        .disabled(!has_track)
+                        .on_click(move |_, _, cx| {
+                            let view = view.clone();
+                            model.update(cx, |model, cx| model.set_sleep_end_of_track(cx));
+                            view.update(cx, |view, cx| {
+                                view.sleep_open = false;
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            if sleep_active {
+                let model = self.model.clone();
+                let view = view.clone();
+                row = row.child(
+                    gpui_m3::Button::new("now-sleep-off", "Desactivar")
+                        .text()
+                        .on_click(move |_, _, cx| {
+                            let view = view.clone();
+                            model.update(cx, |model, cx| model.cancel_sleep(cx));
+                            view.update(cx, |view, cx| {
+                                view.sleep_open = false;
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            extra = div().flex().flex_col().child(extra).child(row);
+        }
         let left = div()
             .flex()
             .flex_col()
@@ -1470,6 +1735,7 @@ impl Render for NowPlaying {
             .child(title_row)
             .child(seek)
             .child(transport)
+            .child(extra)
             .child(volume_row)
             .child(
                 div()
@@ -1479,10 +1745,14 @@ impl Render for NowPlaying {
                     .child(format!("{queue_len} en la cola")),
             );
 
-        let now_tab = self.model.read(cx).now_tab;
+        let now_tab = self.model.read(cx).now_tab.min(2);
         let tabs = SegmentedButtons::new(
             "now-tabs",
-            [Segment::label("Ahora"), Segment::label("Letra")],
+            [
+                Segment::label("Ahora"),
+                Segment::label("Letra"),
+                Segment::label("Detalles"),
+            ],
             now_tab,
         )
         .on_change(cx.processor(|view, index: usize, _, cx| {
@@ -1554,6 +1824,8 @@ impl Render for NowPlaying {
                     .top(px(-6. * (1. - arrive)))
                     .child(if now_tab == 1 {
                         self.lyrics(&s, window, cx).into_any_element()
+                    } else if now_tab == 2 {
+                        self.tech_panel(&s, window, cx).into_any_element()
                     } else {
                         let mut next = div().flex().flex_col().gap(px(2.));
                         for (index, track) in queue.iter().enumerate() {

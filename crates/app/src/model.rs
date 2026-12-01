@@ -22,6 +22,7 @@ use crate::audio::Engine;
 use crate::covers::CoverCache;
 use crate::dev;
 use crate::listen::PlayWatch;
+use crate::sleep::SleepTimer;
 use crate::lyrics_view;
 #[path = "tint.rs"]
 mod tint;
@@ -341,6 +342,56 @@ fn forget_stream_of(now: Option<&NowSource>, cache: &ResolveCache) -> bool {
     now.is_some_and(|now| cache.forget_stream(&now.provider_id, &now.native_id) > 0)
 }
 
+/// Converts the persisted EQ into what the engine runs.
+pub(crate) fn playback_eq(prefs: settings::EqPrefs) -> play_audio::EqSettings {
+    play_audio::EqSettings {
+        enabled: prefs.enabled,
+        preamp_db: prefs.preamp_db,
+        bands: prefs.bands,
+        auto_headroom: prefs.auto_headroom,
+    }
+    .sanitized()
+}
+
+/// Converts the running EQ back into what the file keeps.
+pub(crate) fn eq_prefs(eq: play_audio::EqSettings) -> settings::EqPrefs {
+    settings::EqPrefs {
+        enabled: eq.enabled,
+        preamp_db: eq.preamp_db,
+        bands: eq.bands,
+        auto_headroom: eq.auto_headroom,
+    }
+    .sanitized()
+}
+
+/// Converts the persisted silence skipping into what the engine runs.
+pub(crate) fn playback_skip(prefs: settings::SkipPrefs) -> play_audio::SkipSilence {
+    play_audio::SkipSilence {
+        enabled: prefs.enabled,
+        threshold_db: prefs.threshold_db,
+        min_ms: prefs.min_ms,
+    }
+    .sanitized()
+}
+
+/// Converts the running silence skipping back into what the file keeps.
+pub(crate) fn skip_prefs(skip: play_audio::SkipSilence) -> settings::SkipPrefs {
+    settings::SkipPrefs {
+        enabled: skip.enabled,
+        threshold_db: skip.threshold_db,
+        min_ms: skip.min_ms,
+    }
+    .sanitized()
+}
+
+/// The song decoded ahead for gapless playback, with who gave its stream.
+#[derive(Clone, Debug)]
+pub struct Preloaded {
+    pub tag: u64,
+    pub track: Track,
+    pub now: NowSource,
+}
+
 /// Where a page load should go, once the borrow of the view has ended.
 enum Pending {
     Album(String),
@@ -458,6 +509,33 @@ pub struct Model {
     /// How many scrobbles wait per service (ListenBrainz, Last.fm), for the Preferencias block.
     /// Refreshed when the dialog opens and after the actions that change it.
     pub scrobble_queue: (usize, usize),
+    /// Whether the next song is decoded ahead so there is no pause (Preferencias).
+    pub gapless: bool,
+    /// Seconds melted between preloaded songs (0 = gapless only).
+    pub crossfade_secs: u8,
+    /// Playback speed (never persisted: back to 1x when the app opens).
+    pub speed: f32,
+    /// Whether speed changes keep the pitch.
+    pub preserve_pitch: bool,
+    /// The graphic equalizer as the engine runs it.
+    pub eq: play_audio::EqSettings,
+    /// Skipping long silences in the middle of a song, as the engine runs it.
+    pub skip_silence: play_audio::SkipSilence,
+    /// Whether the playback prefs changed and are waiting to be written (EQ sliders drag).
+    playback_dirty: bool,
+    playback_saved_at: Instant,
+    /// The song decoded ahead, with who gave its stream. `None` when nothing valid waits.
+    preloaded: Option<Preloaded>,
+    /// Counts preload schedules: a resolve that comes back late with an old number is dropped.
+    preload_tag: u64,
+    preload_generation: u64,
+    /// The sleep timer (minutes or end-of-track), with its fade.
+    pub sleep: SleepTimer,
+    sleep_ticked_at: Instant,
+    sleep_notify_at: Instant,
+    tech_ticked_at: Instant,
+    /// Whether the "Detalles técnicos" panel of the sheet is open (it refreshes at ~2 Hz).
+    pub tech_open: bool,
 }
 
 impl Model {
@@ -539,6 +617,22 @@ impl Model {
             scrobble_watch: PlayWatch::default(),
             scrobble_id: None,
             scrobble_queue: (0, 0),
+            gapless: true,
+            crossfade_secs: 0,
+            speed: 1.0,
+            preserve_pitch: true,
+            eq: play_audio::EqSettings::default(),
+            skip_silence: play_audio::SkipSilence::default(),
+            playback_dirty: false,
+            playback_saved_at: Instant::now(),
+            preloaded: None,
+            preload_tag: 0,
+            preload_generation: 0,
+            sleep: SleepTimer::default(),
+            sleep_ticked_at: Instant::now(),
+            sleep_notify_at: Instant::now(),
+            tech_ticked_at: Instant::now(),
+            tech_open: false,
         };
         model.persist_session = !providers::is_fake(&model.hub)
             && std::env::var_os("ATIC_PLAY_OPEN").is_none()
@@ -585,6 +679,8 @@ impl Model {
         .detach();
         model.restore_session(cx);
         model.start_output(cx);
+        model.restore_playback();
+        model.apply_playback_to_engine();
         model.refresh_home(cx);
         model.start_account(cx);
         // The made-up catalog stands alone: the user's own sources are for the real app.
@@ -1492,6 +1588,9 @@ impl Model {
     /// It also cancels whatever was being resolved for the previous song.
     fn show_track(&mut self, track: Track, cx: &mut Context<Self>) {
         self.playback_generation += 1;
+        self.preload_generation += 1;
+        self.preloaded = None;
+        self.audio.clear_preload();
         self.expired_retries = 0;
         self.restored_position = None;
         self.current = Some(track.clone());
@@ -1622,6 +1721,7 @@ impl Model {
             } else {
                 self.audio.pause();
             }
+            self.schedule_preload(cx);
         } else {
             self.playing = false;
             let reason = self
@@ -1886,6 +1986,9 @@ impl Model {
     pub fn seek(&mut self, seconds: f32, cx: &mut Context<Self>) {
         let seconds = seconds.max(0.);
         self.audio.seek(Duration::from_secs_f32(seconds));
+        // A seek cuts the pending preload in the engine: decode the next one again.
+        self.preloaded = None;
+        self.schedule_preload(cx);
         // Nothing is loaded in the engine (a restored session, a list that ended): the next play
         // starts where the bar was put.
         if !self.audio_ready && !self.resolving {
@@ -1912,7 +2015,13 @@ impl Model {
 
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.volume = volume.clamp(0., 100.);
-        self.audio.set_volume(self.volume / 100.);
+        // While the sleep timer fades, the engine glides below the user's level: keep the fade.
+        let scale = if self.sleep.fading > 0.0 {
+            SleepTimer::fade_scale(self.sleep.fading)
+        } else {
+            1.0
+        };
+        self.audio.set_volume((self.volume / 100.) * scale);
         cx.notify();
     }
 
@@ -1929,12 +2038,16 @@ impl Model {
 
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.shuffle = !self.shuffle;
+        self.drop_preload(crate::playback::Invalidate::ModeChanged);
+        self.schedule_preload(cx);
         self.session_dirty = true;
         cx.notify();
     }
 
     pub fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
         self.repeat = self.repeat.next();
+        self.drop_preload(crate::playback::Invalidate::ModeChanged);
+        self.schedule_preload(cx);
         self.session_dirty = true;
         cx.notify();
     }
@@ -2276,8 +2389,11 @@ impl Model {
         self.queue_edited(cx);
     }
 
-    /// After the queue changed by hand: the session is saved and the views redraw.
+    /// After the queue changed by hand: the session is saved, the preload is redone (the
+    /// next song may be another one) and the views redraw.
     fn queue_edited(&mut self, cx: &mut Context<Self>) {
+        self.drop_preload(crate::playback::Invalidate::QueueEdited);
+        self.schedule_preload(cx);
         self.session_dirty = true;
         cx.notify();
     }
@@ -2358,6 +2474,18 @@ impl Model {
         if state_changed {
             cx.notify();
         }
+        // A preloaded song took over in the engine: advance like `next()` would, without an
+        // `Ended` in between. The clock, the duration and the format already belong to it.
+        if !self.resolving {
+            while let Some(change) = self.audio.take_track_change() {
+                // The sleep timer ("al terminar") forbids starting another song.
+                if self.sleep.is_end_of_track() {
+                    self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
+                    continue;
+                }
+                self.handle_preloaded(change.tag, change.position, cx);
+            }
+        }
         // The song sounds (or sounds again after a pause, a seek or a reconnect): the scrobbler
         // watches the play from here, and only while the clock moves with the sound.
         let sounding = self.playing && self.audio_ready && !self.resolving && self.current.is_some();
@@ -2368,10 +2496,396 @@ impl Model {
             self.scrobble_watch.sounding(position);
         }
         if ended && !self.resolving {
-            self.finish_scrobble(position);
-            self.next(cx);
+            // The sleep timer ("al terminar esta canción") pauses here instead of starting the
+            // next song; the preload was already cleared when it was set.
+            if let Some(waited) = self.sleep.waited_track().map(str::to_string)
+                && self.current_id() == Some(waited.as_str())
+            {
+                self.sleep.cancel();
+                self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
+                self.finish_scrobble(position);
+                self.playing = false;
+                self.loading_audio = false;
+                self.audio_ready = false;
+                self.session_dirty = true;
+                self.say("Temporizador: reproducción pausada", cx);
+                cx.notify();
+            } else {
+                self.finish_scrobble(position);
+                self.next(cx);
+            }
+        }
+        self.tick_sleep(cx);
+        if self.playback_dirty && self.playback_saved_at.elapsed() >= SESSION_SAVE_DELAY {
+            self.save_playback();
         }
         self.save_session_if_due(cx);
+    }
+
+    // ------------------------------------------------------------ playback engine
+
+    /// Reads the persisted playback prefs into the model (gapless, crossfade, pitch, EQ, skip).
+    /// The speed is never persisted: it always starts at 1x.
+    fn restore_playback(&mut self) {
+        let prefs = settings::playback();
+        self.gapless = prefs.gapless;
+        self.crossfade_secs = prefs.crossfade_secs.min(12);
+        self.speed = 1.0;
+        self.preserve_pitch = prefs.preserve_pitch;
+        self.eq = playback_eq(prefs.eq);
+        self.skip_silence = playback_skip(prefs.skip);
+    }
+
+    /// Applies the model prefs to the engine: crossfade, pitch, EQ and silence skipping.
+    fn apply_playback_to_engine(&self) {
+        self.audio.set_crossfade(std::time::Duration::from_secs(self.crossfade_secs as u64));
+        // `set_preserve_pitch` restarts the current track at the same position: only call it
+        // when nothing is loaded yet (start) or from the explicit setter below.
+        if !self.audio_ready {
+            self.audio.set_preserve_pitch(self.preserve_pitch);
+        }
+        self.audio.set_eq(self.eq);
+        self.audio.set_skip_silence(self.skip_silence);
+    }
+
+    /// Writes the playback prefs (gapless, crossfade, pitch, EQ, skip) to the settings file.
+    fn save_playback(&mut self) {
+        let prefs = settings::PlaybackPrefs {
+            gapless: self.gapless,
+            crossfade_secs: self.crossfade_secs,
+            preserve_pitch: self.preserve_pitch,
+            eq: eq_prefs(self.eq),
+            skip: skip_prefs(self.skip_silence),
+        };
+        settings::save_playback(&prefs);
+        self.playback_dirty = false;
+        self.playback_saved_at = Instant::now();
+    }
+
+    /// Marks the playback prefs as changed; EQ sliders write with a short delay, the rest now.
+    fn playback_changed(&mut self, immediate: bool, cx: &mut Context<Self>) {
+        if immediate {
+            self.save_playback();
+        } else {
+            self.playback_dirty = true;
+        }
+        cx.notify();
+    }
+
+    /// Whether a gapless handover may start another song right now.
+    fn gapless_armed(&self) -> bool {
+        self.gapless
+            && self.speed == 1.0
+            && !self.sleep.is_end_of_track()
+            && self.audio.available()
+    }
+
+    /// Decodes the next song ahead while the current one plays. A resolve that comes back late
+    /// (another song, another queue) is dropped; a resolve that fails only means the song ends
+    /// normally.
+    pub(crate) fn schedule_preload(&mut self, cx: &mut Context<Self>) {
+        if !self.gapless_armed() {
+            return;
+        }
+        let Some(current) = self.current.clone() else {
+            return;
+        };
+        let random = self.next_random();
+        let next = crate::playback::decide_preload(
+            &current,
+            &self.queue,
+            &self.seed_queue,
+            self.shuffle,
+            self.repeat,
+            random,
+        );
+        let Some(next) = next else {
+            return;
+        };
+        self.preload_generation += 1;
+        let generation = self.preload_generation;
+        self.preload_tag = self.preload_tag.wrapping_add(1);
+        let tag = self.preload_tag;
+        let hub = self.hub.clone();
+        let prefs = self.prefs.clone();
+        let cache = self.resolve_cache.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let resolved = play_provider::resolve(&hub, &next, &prefs, &cache);
+                    resolved.map(|resolved| {
+                        let now = NowSource::of(&hub, &resolved);
+                        (next, resolved.stream, now)
+                    })
+                })
+                .await;
+            this.update(cx, |model, _| {
+                if model.preload_generation != generation {
+                    return;
+                }
+                match outcome {
+                    Ok((track, stream, now)) => {
+                        if model.audio.preload_stream(&stream, tag) {
+                            model.preloaded = Some(Preloaded { tag, track, now });
+                        }
+                    }
+                    Err(err) => {
+                        log::debug!("preload of the next song failed: {err}");
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Forgets the pending preload for `reason`: the current song plays on to a normal end.
+    pub(crate) fn drop_preload(&mut self, reason: crate::playback::Invalidate) {
+        debug_assert!(crate::playback::preload_invalidated(reason));
+        self.preload_generation += 1;
+        self.preloaded = None;
+        self.audio.clear_preload();
+    }
+
+    /// A preloaded song took over in the engine: moves the queue, the artwork, the lyrics, the
+    /// clock and the scrobbler to it, like `next()` would at an `Ended`, without resolving again.
+    fn handle_preloaded(&mut self, tag: u64, position: Duration, cx: &mut Context<Self>) {
+        let Some(preloaded) = self.preloaded.clone() else {
+            return;
+        };
+        if preloaded.tag != tag {
+            return;
+        }
+        let Some(current) = self.current.clone() else {
+            return;
+        };
+        // The play that ended counts with what was really heard.
+        let heard_pos = self.clock.read(cx).position;
+        self.finish_scrobble(heard_pos);
+        let current_id = current.id.clone();
+        // Repeat-one to itself does not grow the history: it is the same song again.
+        if !(self.repeat == RepeatMode::One && preloaded.track.id == current_id) {
+            self.history.push(current);
+        }
+        // The queue mirrors a normal `next()`: the preloaded song leaves it, or the repeat-all
+        // cycle starts over with it.
+        match crate::playback::classify_handover(
+            &current_id,
+            &preloaded.track.id,
+            &self.queue,
+            self.repeat,
+        ) {
+            crate::playback::Handover::TakeFromQueue => {
+                if let Some(at) = self.queue.iter().position(|track| track.id == preloaded.track.id) {
+                    self.queue.remove(at);
+                }
+            }
+            crate::playback::Handover::RestartCycle => {
+                let rest: Vec<Track> = self
+                    .seed_queue
+                    .iter()
+                    .filter(|track| track.id != preloaded.track.id)
+                    .cloned()
+                    .collect();
+                // Keep the first occurrence out (the song that now plays) and the rest queued.
+                if let Some(first) = self.seed_queue.iter().position(|track| track.id == preloaded.track.id) {
+                    let mut rest = self.seed_queue.clone();
+                    rest.remove(first);
+                    self.queue = rest;
+                } else {
+                    self.queue = rest;
+                }
+            }
+            crate::playback::Handover::RepeatOne => {}
+        }
+        self.failed_streak = 0;
+        self.expired_retries = 0;
+        self.restored_position = None;
+        self.playback_generation += 1;
+        self.current = Some(preloaded.track.clone());
+        self.now_source = Some(preloaded.now);
+        self.preloaded = None;
+        self.audio_ready = true;
+        self.playing = true;
+        self.loading_audio = false;
+        self.resolving = false;
+        let duration = self
+            .audio
+            .current_duration()
+            .map(|d| d.as_secs_f32())
+            .unwrap_or_else(|| preloaded.track.secs());
+        self.clock.update(cx, |clock, cx| {
+            clock.position = position.as_secs_f32();
+            clock.duration = duration;
+            cx.notify();
+        });
+        if let Some(seed) = self.instant_seed(&preloaded.track, cx)
+            && seed != self.seed
+        {
+            self.seed = seed;
+            self.apply_theme(cx);
+        }
+        self.reset_lyrics(&preloaded.track);
+        self.session_dirty = true;
+        // A new play to watch, announced like any other start.
+        self.scrobble_sounding();
+        self.report_server_start();
+        cx.notify();
+        self.schedule_preload(cx);
+    }
+
+    pub fn set_gapless(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.gapless == on {
+            return;
+        }
+        self.gapless = on;
+        if !on {
+            self.drop_preload(crate::playback::Invalidate::ManualSelect);
+        } else {
+            self.schedule_preload(cx);
+        }
+        self.playback_changed(true, cx);
+    }
+
+    pub fn set_crossfade(&mut self, secs: u8, cx: &mut Context<Self>) {
+        let secs = secs.min(12);
+        if self.crossfade_secs == secs {
+            return;
+        }
+        self.crossfade_secs = secs;
+        self.audio
+            .set_crossfade(std::time::Duration::from_secs(secs as u64));
+        self.playback_changed(true, cx);
+    }
+
+    pub fn set_speed(&mut self, speed: f32, cx: &mut Context<Self>) {
+        let speed = crate::playback::sanitize_speed(speed);
+        if (self.speed - speed).abs() < 1e-6 {
+            return;
+        }
+        self.speed = speed;
+        self.audio.set_speed(speed);
+        // The pending head was baked at the old tempo: decode it again at the new one, unless
+        // gapless is off or the speed forbids handovers (then there is nothing to keep).
+        if speed == 1.0 && self.gapless_armed() {
+            self.schedule_preload(cx);
+        } else {
+            self.drop_preload(crate::playback::Invalidate::SpeedChanged);
+        }
+        // The clock keeps counting song time at the new tempo; the lyrics follow it.
+        cx.notify();
+    }
+
+    pub fn step_speed(&mut self, up: bool, cx: &mut Context<Self>) {
+        self.set_speed(crate::playback::step_speed(self.speed, up), cx);
+    }
+
+    pub fn set_preserve_pitch(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.preserve_pitch == on {
+            return;
+        }
+        self.preserve_pitch = on;
+        self.audio.set_preserve_pitch(on);
+        self.playback_changed(true, cx);
+    }
+
+    pub fn set_eq(&mut self, eq: play_audio::EqSettings, cx: &mut Context<Self>) {
+        self.eq = eq.sanitized();
+        self.audio.set_eq(self.eq);
+        self.playback_changed(false, cx);
+    }
+
+    pub fn set_eq_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        let mut eq = self.eq;
+        eq.enabled = on;
+        self.set_eq(eq, cx);
+    }
+
+    pub fn reset_eq(&mut self, cx: &mut Context<Self>) {
+        self.set_eq(play_audio::EqSettings::default(), cx);
+    }
+
+    pub fn set_skip_silence(&mut self, skip: play_audio::SkipSilence, cx: &mut Context<Self>) {
+        self.skip_silence = skip.sanitized();
+        self.audio.set_skip_silence(self.skip_silence);
+        self.playback_changed(true, cx);
+    }
+
+    /// The sleep timer: wait `minutes` wall minutes, then fade and pause.
+    pub fn set_sleep_minutes(&mut self, minutes: u32, cx: &mut Context<Self>) {
+        self.sleep.set_minutes(minutes);
+        self.sleep_ticked_at = Instant::now();
+        cx.notify();
+    }
+
+    /// The sleep timer: pause when the current song ends, without starting the next one.
+    pub fn set_sleep_end_of_track(&mut self, cx: &mut Context<Self>) {
+        let Some(current) = self.current.clone() else {
+            self.say("Todavía no hay nada para reproducir", cx);
+            return;
+        };
+        self.sleep.set_end_of_track(current.id);
+        self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
+        self.sleep_ticked_at = Instant::now();
+        self.say("Se pausará al terminar esta canción", cx);
+        cx.notify();
+    }
+
+    pub fn cancel_sleep(&mut self, cx: &mut Context<Self>) {
+        if !self.sleep.is_active() {
+            return;
+        }
+        let fading = self.sleep.fading > 0.0;
+        self.sleep.cancel();
+        if fading {
+            // The volume glided down for a timer that is gone: give the user's level back.
+            self.audio.set_volume(self.volume / 100.);
+        }
+        cx.notify();
+    }
+
+    /// Advances the sleep timer with wall time; fades the engine volume without touching the
+    /// user's level, and pauses when it finishes.
+    fn tick_sleep(&mut self, cx: &mut Context<Self>) {
+        // The Detalles tab refreshes at ~2 Hz, only while the sheet shows it.
+        if self.tech_open && self.now_open {
+            let now = Instant::now();
+            if now.duration_since(self.tech_ticked_at).as_secs_f32() >= 0.5 {
+                self.tech_ticked_at = now;
+                cx.notify();
+            }
+        }
+        if !self.sleep.is_active() {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.sleep_ticked_at).as_secs_f32().min(5.0);
+        self.sleep_ticked_at = now;
+        let current_id = self.current_id().map(str::to_string);
+        // End-of-track finishes in the `Ended` branch below; here only minutes fade.
+        let tick = self.sleep.tick(dt, current_id.as_deref(), false);
+        if let Some(scale) = tick.volume_scale {
+            self.audio.set_volume((self.volume / 100.) * scale);
+        }
+        if tick.finished {
+            self.audio.set_volume(self.volume / 100.);
+            self.audio.pause();
+            let was_playing = self.playing;
+            self.playing = false;
+            self.report_server_pause(self.clock.read(cx).position);
+            self.session_dirty = true;
+            self.say("Temporizador: reproducción pausada", cx);
+            cx.notify();
+            let _ = was_playing;
+        }
+        // The countdown text moves once per second, only while the sheet is open.
+        if self.now_open {
+            let now = Instant::now();
+            if now.duration_since(self.sleep_notify_at).as_secs_f32() >= 1.0 {
+                self.sleep_notify_at = now;
+                cx.notify();
+            }
+        }
     }
 
     // ------------------------------------------------------------ session

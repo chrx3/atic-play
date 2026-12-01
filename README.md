@@ -144,9 +144,30 @@ no actúan mientras escribes en un campo de texto.
 | `⌘L` | Me gusta |
 | `⌘[` o `Alt+←` | Volver |
 | `⌘/` | Ver los atajos |
+| `[` / `]` | Bajar / subir la velocidad |
 | `⌃⌘F` | Pantalla completa |
 | `Tab` + `Enter` | Recorrer y abrir tarjetas y filas sin mouse |
 | `↑` `↓` + `Enter` | Elegir una sugerencia de búsqueda |
+
+## Reproducción
+
+- **Sin pausas**: la siguiente canción se precarga y empalma sin cortes (activado por
+  defecto, en Preferencias › Reproducción).
+- **Fundido entre canciones**: de 0 a 12 s (0 = apagado), en Preferencias. No se aplica con
+  velocidad distinta de 1× ni tras saltar manualmente.
+- **Velocidad**: botón `1×` en la hoja «Reproduciendo» (0,5×–2×) y atajos `[` `]`; con
+  «Mantener el tono» (activado) el tempo cambia sin cambiar el tono. La velocidad no se guarda:
+  vuelve a 1× al abrir la app. Letras, scrobbling y progreso siguen el tiempo de la canción.
+- **Ecualizador**: diez bandas (31 Hz–16 kHz), preamp, presets y margen automático, en
+  Preferencias › Reproducción › Ecualizador (y botón `EQ` en «Reproduciendo»). Se oye al
+  instante y se guarda.
+- **Omitir silencios**: en Preferencias › Reproducción, con umbral y duración mínima. No
+  recorta el inicio ni el final.
+- **Temporizador**: botón de luna en «Reproduciendo» (15–90 min o al terminar esta canción,
+  con fundido de ~10 s y pausa). El menú de macOS no lo ofrece (se deja anotado).
+- **Detalles técnicos**: pestaña «Detalles» en «Reproduciendo» (códec, salida, búfer,
+  normalización, limitador, underruns, reintentos; bitrate estimado), con botón «Copiar».
+  Refresca a ~2 Hz solo mientras se ve.
 
 ## Estados de revisión (desarrollo)
 

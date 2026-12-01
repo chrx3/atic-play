@@ -50,6 +50,7 @@ mod covers;
 mod dev;
 mod dialogs;
 mod ellipsis;
+mod eq;
 mod icons;
 mod library;
 mod listen;
@@ -62,14 +63,17 @@ mod model;
 mod motion;
 mod output;
 mod page;
+mod playback;
 mod player;
 mod providers;
 mod queue;
 mod scope;
 mod settings;
 mod shortcuts;
+mod sleep;
 mod sources;
 mod sources_ui;
+mod tech;
 mod tray;
 
 use std::cell::Cell;
@@ -99,8 +103,8 @@ use player::{MiniPlayer, NowPlaying};
 use queue::QueuePanel;
 use shortcuts::{
     CloseDialog, CycleRepeat, FocusSearch, GoBack, NextTrack, PreviousTrack, SEEK_STEP, SeekBack,
-    SeekForward, ShowShortcuts, ToggleLike, ToggleMute, TogglePlay, ToggleShuffle, VolumeDown,
-    VolumeUp,
+    SeekForward, ShowShortcuts, SpeedDown, SpeedUp, ToggleLike, ToggleMute, TogglePlay,
+    ToggleShuffle, VolumeDown, VolumeUp,
 };
 use play_provider::Track;
 
@@ -885,6 +889,18 @@ impl Render for Shell {
                     model.say(note, cx);
                 });
             }))
+            .on_action(cx.listener(move |shell, _: &SpeedUp, _, cx| {
+                shell.model.update(cx, |model, cx| {
+                    model.step_speed(true, cx);
+                    model.say(format!("Velocidad {}", crate::playback::speed_label(model.speed)), cx);
+                });
+            }))
+            .on_action(cx.listener(move |shell, _: &SpeedDown, _, cx| {
+                shell.model.update(cx, |model, cx| {
+                    model.step_speed(false, cx);
+                    model.say(format!("Velocidad {}", crate::playback::speed_label(model.speed)), cx);
+                });
+            }))
             .on_action(cx.listener(move |shell, _: &CycleRepeat, _, cx| {
                 shell.model.update(cx, |model, cx| {
                     model.cycle_repeat(cx);
@@ -919,6 +935,7 @@ impl Render for Shell {
                     let model = shell.model.read(cx);
                     model.dialogs.about
                         || model.dialogs.preferences
+                        || model.dialogs.eq_open
                         || model.dialogs.shortcuts
                         || model.dialogs.song.is_some()
                         || model.dialogs.add.is_some()

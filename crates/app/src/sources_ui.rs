@@ -842,6 +842,9 @@ impl Model {
         }
         // Each source keeps its own library: the ones that left are forgotten, the new ones load.
         self.library_sources_changed(cx);
+        // The streams resolve again from the new hub: the pending preload is gone.
+        self.drop_preload(crate::playback::Invalidate::SourceChanged);
+        self.schedule_preload(cx);
         cx.notify();
     }
 

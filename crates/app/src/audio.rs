@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::Duration;
 
-use play_audio::{DeviceInfo, Event, PlayedFormat, Player, Source, TrackOptions};
+use play_audio::{AudioStats, DeviceInfo, EqSettings, Event, PlayedFormat, Player, SkipSilence, Source, TrackChange, TrackOptions};
 use play_provider::{StreamInfo, StreamLocation};
 
 pub struct Engine {
@@ -118,6 +118,73 @@ impl Engine {
     }
 
     /// Runs the output at the sample rate of each song, when the device allows it.
+    pub fn preload_stream(&self, stream: &StreamInfo, tag: u64) -> bool {
+        match &stream.location {
+            StreamLocation::Http { url, headers, len } => {
+                let source = Source {
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    content_length: *len,
+                    gain_db: stream.gain_db,
+                };
+                self.with(|player| player.preload_next_with_peak(source, tag, stream.peak))
+            }
+            StreamLocation::File(path) => {
+                let options = TrackOptions { gain_db: stream.gain_db, peak: stream.peak };
+                self.with(|player| player.preload_next_file(path.clone(), options, tag))
+            }
+        }
+    }
+
+    pub fn clear_preload(&self) -> bool {
+        self.with(|player| player.clear_preload())
+    }
+
+    pub fn take_track_change(&self) -> Option<TrackChange> {
+        match &self.player {
+            Some(player) => {
+                catch_unwind(AssertUnwindSafe(|| player.take_track_change())).ok().flatten()
+            }
+            None => None,
+        }
+    }
+
+    pub fn current_duration(&self) -> Option<Duration> {
+        match &self.player {
+            Some(player) => {
+                catch_unwind(AssertUnwindSafe(|| player.current_duration())).ok().flatten()
+            }
+            None => None,
+        }
+    }
+
+    pub fn set_crossfade(&self, crossfade: Duration) -> bool {
+        self.with(|player| player.set_crossfade(crossfade))
+    }
+
+    pub fn set_speed(&self, speed: f32) -> bool {
+        self.with(|player| player.set_speed(speed))
+    }
+
+    pub fn set_preserve_pitch(&self, preserve: bool) -> bool {
+        self.with(|player| player.set_preserve_pitch(preserve))
+    }
+
+    pub fn set_eq(&self, eq: EqSettings) -> bool {
+        self.with(|player| player.set_eq(eq))
+    }
+
+    pub fn set_skip_silence(&self, skip: SkipSilence) -> bool {
+        self.with(|player| player.set_skip_silence(skip))
+    }
+
+    pub fn stats(&self) -> Option<AudioStats> {
+        match &self.player {
+            Some(player) => catch_unwind(AssertUnwindSafe(|| player.stats())).ok(),
+            None => None,
+        }
+    }
+
     pub fn set_native_sample_rate(&self, enabled: bool) -> bool {
         self.with(|player| player.set_native_sample_rate(enabled))
     }
