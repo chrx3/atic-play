@@ -129,6 +129,17 @@ fn build_stream(
                 if !skip.is_zero() {
                     data_shared.advance_clock(skip);
                 }
+                // A short take is an underrun only while audio flows (not while loading or
+                // right after a jump) and the decoder is still producing.
+                if count * channels < out.len()
+                    && data_shared.audible()
+                    && !data_shared.queue.is_drained()
+                    && data_shared.now().as_millis() as u64
+                        > data_shared.last_reset_ms().saturating_add(500)
+                {
+                    data_shared.note_underrun();
+                }
+
                 // The equalizer glides towards its settings (plain atomics, no locks); the
                 // bypass leaves the buffer untouched, bit for bit.
                 eq.process(out, &data_shared.eq_snapshot());
@@ -137,8 +148,17 @@ fn build_stream(
                 // under full scale with the soft limiter.
                 let target = data_shared.target_gain();
                 ramp.set_target(target, rate, 15.0);
+                let mut limited = false;
                 for sample in out.iter_mut() {
-                    *sample = dsp::soft_limit(*sample * ramp.next());
+                    let amplified = *sample * ramp.next();
+                    // `dsp` bends the signal above its knee (0.8): note when that happens.
+                    if amplified.abs() > 0.8 {
+                        limited = true;
+                    }
+                    *sample = dsp::soft_limit(amplified);
+                }
+                if limited {
+                    data_shared.note_limiter();
                 }
 
                 // Only the frames with audio move the position: while the track is loading (or
@@ -222,6 +242,7 @@ impl DeviceOutput {
         } else {
             let _ = stream.pause();
         }
+        self.shared.set_device_name(device.name().ok());
         self.open = Some(OpenDevice {
             stream,
             name: device.name().ok(),
@@ -364,6 +385,7 @@ impl Output for DeviceOutput {
                     return None;
                 }
                 self.reported = true;
+                self.shared.set_device_name(None);
                 Some(DeviceChange::Lost(no_device_message(&err)))
             }
         }

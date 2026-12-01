@@ -486,31 +486,31 @@ pub fn preload_head(
                 skip.threshold_db,
                 skip.min_ms,
             );
-            let mut kept: Vec<f32> = Vec::new();
-            let mut skips: Vec<(u64, Duration)> = Vec::new();
-            let mut frames_done = 0u64;
-            let mut chunk: Vec<f32> = Vec::new();
-            let drain = |skipper: &mut SilenceSkipper, kept: &mut Vec<f32>, skips: &mut Vec<(u64, Duration)>, frames_done: &mut u64, chunk: &mut Vec<f32>| {
-                loop {
-                    let (got, skipped) = skipper.take(chunk, 1024);
-                    if got == 0 {
-                        break;
-                    }
-                    if !skipped.is_zero() {
-                        skips.push((*frames_done, skipped));
-                    }
-                    kept.extend_from_slice(chunk);
-                    *frames_done += got as u64;
+        let mut kept: Vec<f32> = Vec::new();
+        let mut skips: Vec<(u64, Duration)> = Vec::new();
+        let mut frames_done = 0u64;
+        let mut chunk: Vec<f32> = Vec::new();
+        let drain = |skipper: &mut SilenceSkipper, kept: &mut Vec<f32>, skips: &mut Vec<(u64, Duration)>, frames_done: &mut u64, chunk: &mut Vec<f32>| {
+            loop {
+                let (got, skipped) = skipper.take(chunk, 1024);
+                if got == 0 {
+                    break;
                 }
-            };
-            for piece in head.chunks(2048 * device_channels.max(1)) {
-                let frames = piece.len() / device_channels.max(1);
-                skipper.feed(piece, frames);
-                drain(&mut skipper, &mut kept, &mut skips, &mut frames_done, &mut chunk);
+                if !skipped.is_zero() {
+                    skips.push((*frames_done, skipped));
+                }
+                kept.extend_from_slice(chunk);
+                *frames_done += got as u64;
             }
-            skipper.flush();
+        };
+        for piece in head.chunks(2048 * device_channels.max(1)) {
+            let frames = piece.len() / device_channels.max(1);
+            skipper.feed(piece, frames);
             drain(&mut skipper, &mut kept, &mut skips, &mut frames_done, &mut chunk);
-            let head_song = Duration::from_secs_f64(frames_done as f64 * speed as f64 / device_rate.max(1) as f64)
+        }
+        skipper.flush();
+        drain(&mut skipper, &mut kept, &mut skips, &mut frames_done, &mut chunk);
+        let head_song = Duration::from_secs_f64(frames_done as f64 * speed as f64 / device_rate.max(1) as f64)
                 + skipper.skipped_total();
             (kept, frames_done as usize, head_song, skips)
         }
@@ -741,6 +741,10 @@ impl AudioDecoder {
             self.generation,
             played_format(&params, file_rate, file_channels, self.device_rate),
         );
+        self.shared.set_container(
+            self.generation,
+            input.extension.clone().map(|extension| extension.to_ascii_uppercase()),
+        );
 
         let speed = self.shared.speed();
         let preserve_pitch = self.shared.preserve_pitch();
@@ -783,6 +787,9 @@ impl AudioDecoder {
         // Frames at the start of the next packets to drop: a jump lands on the packet that holds
         // the target, which can start a little before it.
         let mut skip_frames = 0usize;
+        // What the download reported last round (for the stats view).
+        let mut last_downloaded = (0u64, 0u64);
+
         loop {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -862,6 +869,7 @@ impl AudioDecoder {
 
             // The track is moving forward: the engine knows it is not stuck.
             self.shared.note_progress();
+            self.poll_download(&feed, &mut last_downloaded);
 
             let decoded = match decoder.decode(&packet) {
                 Ok(decoded) => decoded,
@@ -1058,6 +1066,7 @@ impl AudioDecoder {
         }
 
         feed.cancel();
+        self.poll_download(&feed, &mut last_downloaded);
         self.shared.queue.finish(epoch);
 
         if !failed && !started && !cancel.load(Ordering::Relaxed) {
@@ -1182,6 +1191,20 @@ impl AudioDecoder {
             self.shared.started_audio();
         }
         true
+    }
+
+    /// Copies the download counters into the shared stats (bytes for the bitrate estimate,
+    /// retries, and the download kept ahead of the reader).
+    fn poll_download(&self, feed: &Feed, last: &mut (u64, u64)) {
+        let Some(handle) = feed.0.as_ref() else { return };
+        let downloaded = handle.downloaded();
+        self.shared.add_downloaded(downloaded.saturating_sub(last.0));
+        last.0 = downloaded;
+        let retries = handle.retries();
+        self.shared.add_http_retries(retries.saturating_sub(last.1));
+        last.1 = retries;
+        self.shared.set_prefetch_bytes(handle.buffered());
+        self.shared.set_source_size(handle.total_len().unwrap_or(0));
     }
 }
 

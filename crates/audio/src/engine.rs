@@ -179,6 +179,7 @@ impl<O: Output> Engine<O> {
             carry_complete: false,
             takeover_wait: None,
         };
+        engine.shared.set_output_channels(format.channels);
         if let Some(message) = failure {
             engine.shared.report_error(message);
         }
@@ -260,6 +261,7 @@ impl<O: Output> Engine<O> {
                 }
                 self.output.pause();
                 self.shared.set_clock_running(false);
+                self.shared.set_audible(false);
                 self.shared.set_state(state::next(self.shared.state(), state::Change::Pause));
                 self.running = false;
             }
@@ -279,6 +281,8 @@ impl<O: Output> Engine<O> {
         self.shared.clear_format();
         self.shared.clear_track_duration();
         self.shared.set_normalization(track.gain_db(), track.peak());
+        self.shared.reset_track_meters();
+        self.shared.set_is_stream(matches!(track, Track::Http { .. }));
         self.shared.clear_resume_at();
         self.track = Some(track);
         self.rate_tried = false;
@@ -309,11 +313,12 @@ impl<O: Output> Engine<O> {
         self.track = None;
         self.parked = None;
         self.shared.clear_resume_at();
-        self.shared.queue.reset();
+        self.shared.reset_queue();
         self.shared.set_clock_running(false);
         self.shared.seek_clock(Duration::ZERO);
         self.shared.set_state(State::Idle);
         self.running = false;
+        self.shared.set_audible(false);
         self.output.pause();
     }
 
@@ -336,6 +341,9 @@ impl<O: Output> Engine<O> {
                 self.running = true;
                 // While the track is loading the decoder says when the audio arrives.
                 self.shared.set_state(state::next(self.shared.state(), state::Change::Play));
+                if self.shared.state() == State::Playing {
+                    self.shared.set_audible(true);
+                }
             }
             _ => {}
         }
@@ -363,7 +371,7 @@ impl<O: Output> Engine<O> {
             self.restart(to, loading);
             return;
         }
-        let epoch = self.shared.queue.reset();
+        let epoch = self.shared.reset_queue();
         self.shared.request_seek(epoch, to);
         self.shared.seek_clock(to);
     }
@@ -379,7 +387,7 @@ impl<O: Output> Engine<O> {
             return false;
         }
         self.shared.take_seek();
-        let epoch = self.shared.queue.reset();
+        let epoch = self.shared.reset_queue();
         self.epoch = epoch;
         self.shared.seek_clock(start);
         self.shared.set_clock_running(false);
@@ -435,6 +443,7 @@ impl<O: Output> Engine<O> {
             log::debug!("engine: the device now runs at {} Hz", format.rate);
             self.format = format;
             self.shared.set_rate(format.rate);
+            self.shared.set_output_channels(format.channels);
         }
         self.restart(at, false);
     }
@@ -449,7 +458,7 @@ impl<O: Output> Engine<O> {
                 // A melting mix belongs to the old device: drop it, the preload survives.
                 self.fading = None;
                 self.carry.clear();
-        self.carry_skips.clear();
+                self.carry_skips.clear();
                 self.carry_complete = false;
                 self.running = false;
                 self.device_ok = false;
@@ -470,6 +479,7 @@ impl<O: Output> Engine<O> {
                 let at = self.shared.position();
                 self.format = format;
                 self.shared.set_rate(format.rate);
+                self.shared.set_output_channels(format.channels);
                 let was_ok = self.device_ok;
                 self.device_ok = true;
                 // Another device may take the rate of the track.
@@ -478,7 +488,7 @@ impl<O: Output> Engine<O> {
                 // and decode the next track ahead again at the new rate.
                 self.fading = None;
                 self.carry.clear();
-        self.carry_skips.clear();
+                self.carry_skips.clear();
                 self.carry_complete = false;
                 self.respawn_preload();
                 // A preload remembered while there was no device starts now.
@@ -781,6 +791,8 @@ impl<O: Output> Engine<O> {
                     self.shared.clear_track_duration();
                     let track = self.track.clone().expect("the track is there");
                     self.shared.set_normalization(track.gain_db(), track.peak());
+                    self.shared.reset_track_meters();
+                    self.shared.set_is_stream(matches!(track, Track::Http { .. }));
                     self.restart(Duration::ZERO, true);
                     true
                 } else {
@@ -796,7 +808,7 @@ impl<O: Output> Engine<O> {
     /// clock, duration, format and gain become the new track's.
     fn splice_ready(&mut self, track: Track, tag: u64, ready: ReadyTrack, start_song: Duration) {
         self.stop_decoder();
-        let epoch = self.shared.queue.reset();
+        let epoch = self.shared.reset_queue();
         self.epoch = epoch;
         let generation = self.shared.next_decoder_generation();
         self.shared.set_format(generation, ready.format.clone());
@@ -805,6 +817,8 @@ impl<O: Output> Engine<O> {
             None => self.shared.clear_track_duration(),
         }
         self.shared.set_normalization(track.gain_db(), track.peak());
+        self.shared.reset_track_meters();
+        self.shared.set_is_stream(matches!(track, Track::Http { .. }));
         self.shared.seek_clock(start_song);
         self.shared.set_clock_running(true);
         self.shared.push_track_change(TrackChange { tag, position: start_song });
@@ -950,6 +964,8 @@ impl<O: Output> Engine<O> {
             None => self.shared.clear_track_duration(),
         }
         self.shared.set_normalization(fading.track.gain_db(), fading.track.peak());
+        self.shared.reset_track_meters();
+        self.shared.set_is_stream(matches!(fading.track, Track::Http { .. }));
         self.shared.seek_clock(fading.overlap_song);
         self.shared.set_clock_running(true);
         self.shared.push_track_change(TrackChange { tag: fading.tag, position: fading.overlap_song });

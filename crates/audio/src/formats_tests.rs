@@ -337,13 +337,14 @@ fn something_that_is_not_audio_is_an_error() {
 /// An 8 s stereo song at 44.1 kHz: 2 s of 440 Hz, 3 s of silence, 3 s of 660 Hz.
 fn silence_song() -> PathBuf {
     let rate = 44_100;
+    let mut mono = Vec::new();
     let tone = |freq: f64, seconds: f64| {
         let frames = (seconds * rate as f64) as usize;
         (0..frames)
             .map(|n| (2.0 * std::f64::consts::PI * freq * n as f64 / rate as f64).sin() as f32 * 0.5)
             .collect::<Vec<_>>()
     };
-    let mut mono = tone(440.0, 2.0);
+    mono.extend(tone(440.0, 2.0));
     mono.extend(vec![0.0; rate as usize * 3]);
     mono.extend(tone(660.0, 3.0));
     let mut stereo = Vec::with_capacity(mono.len() * 2);

@@ -40,6 +40,12 @@
 //! * **Equalizer**: with [`Player::set_eq`] a ten-band graphic equalizer (peaking biquads in
 //!   cascade, 31.5 Hz to 16 kHz) shapes the sound in the device callback, gliding towards new
 //!   settings instead of clicking. [`EqSettings::preset`] offers the usual curves.
+//! * **Silence skipping**: with [`Player::set_skip_silence`] long silences in the middle of a
+//!   track (never the first 1.5 s nor the last 3 s) are shortened in the decoder: about 150 ms
+//!   are kept with short fades and the rest is dropped. The clock jumps over the dropped audio,
+//!   so it keeps counting song time (lyrics included) while the duration stays the full length.
+//! * **Statistics**: [`Player::stats`] snapshots what is playing and how the engine is doing
+//!   (format, device, buffer, underruns, estimated bitrate), without blocking the callback.
 //!
 //! None of the public methods block: the work happens on those threads and the results come back
 //! as [`Event`]s.
@@ -63,7 +69,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cpal::traits::HostTrait;
+use cpal::traits::{DeviceTrait, HostTrait};
 
 mod decode;
 mod device;
@@ -137,7 +143,8 @@ enum Track {
 /// Applied in the device callback, so it follows device and rate changes on its own. New
 /// settings glide in over about 25 ms: no clicks when toggling or moving sliders.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EqSettings {    /// Whether the equalizer shapes the sound. Off passes the audio bit for bit.
+pub struct EqSettings {
+    /// Whether the equalizer shapes the sound. Off passes the audio bit for bit.
     pub enabled: bool,
     /// Overall gain in dB (±12), applied with the bands.
     pub preamp_db: f32,
@@ -265,6 +272,59 @@ impl SkipSilence {
             min_ms: self.min_ms.clamp(200, 2000),
         }
     }
+}
+
+/// What the engine is doing, for the "stats for nerds" view. A cheap copy: [`Player::stats`]
+/// never blocks the callback.
+///
+/// Some fields are estimates, marked below: the bitrate is bytes downloaded over song seconds
+/// played (it wobbles after seeks and ignores preloaded bytes), the buffered-ahead time assumes
+/// a constant bitrate, and the limiter flag only says the limiter bent a peak since the track
+/// started. The output latency is `None`: cpal does not expose it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioStats {
+    /// The codec as a person writes it ("FLAC", "AAC", ...). `None` before the first decode.
+    pub codec: Option<String>,
+    /// The container from the file extension ("flac", "m4a", ...). `None` when unknown.
+    pub container: Option<String>,
+    /// Sample rate of the file, in Hz.
+    pub source_rate: Option<u32>,
+    /// Bits per sample of the file. `None` for lossy codecs and silent containers.
+    pub source_bits: Option<u32>,
+    /// Channels of the file.
+    pub source_channels: Option<u16>,
+    /// Sample rate the output device runs at, in Hz.
+    pub output_rate: u32,
+    /// Channels the output device runs with.
+    pub output_channels: u32,
+    /// Whether the engine converts the sample rate (`source_rate != output_rate`).
+    pub resampled: bool,
+    /// The name of the output device in use, when known.
+    pub device_name: Option<String>,
+    /// Playback speed (1.0 is normal).
+    pub speed: f32,
+    /// Crossfade between preloaded tracks (zero = gapless only).
+    pub crossfade: Duration,
+    /// Whether the equalizer shapes the sound.
+    pub eq_enabled: bool,
+    /// The normalization gain of the track, in dB (never above 0).
+    pub normalization_db: f32,
+    /// Whether the soft limiter bent a peak since the track started.
+    pub limiter_engaged: bool,
+    /// Estimate: mean bitrate of a streamed track, in kbps. `None` for local files and before
+    /// any audio played.
+    pub bitrate_kbps: Option<f64>,
+    /// Audio waiting in the output queue, in ms.
+    pub queue_ms: u64,
+    /// Estimate: download kept ahead of the reader, in ms of audio. `None` for local files and
+    /// when the size or the length is unknown.
+    pub buffered_ahead_ms: Option<u64>,
+    /// How many times the callback could not fill the device buffer (the decoder starved).
+    pub underruns: u64,
+    /// How many times a download hiccup was retried.
+    pub http_retries: u64,
+    /// The output latency, in ms. Always `None`: cpal does not expose it.
+    pub output_latency_ms: Option<u64>,
 }
 
 /// A preloaded track taking over: what the app reads with [`Player::take_track_change`].
@@ -453,6 +513,34 @@ struct Shared {
     skip_threshold: AtomicU32,
     /// How long the quiet must last, in ms.
     skip_min_ms: AtomicU32,
+    /// The container of the current track ("flac", "m4a", ...), when known.
+    container: Mutex<Option<String>>,
+    /// The name of the output device in use, when known.
+    device_name: Mutex<Option<String>>,
+    /// Channels the output device runs with.
+    output_channels: AtomicU32,
+    /// Sample rate the output device runs at, in Hz.
+    output_rate: AtomicU32,
+    /// Whether the current track streams over HTTP (local files have no download to meter).
+    is_stream: AtomicBool,
+    /// Bytes downloaded for the current track.
+    downloaded_bytes: AtomicU64,
+    /// Bytes of the streamed file, when known.
+    source_bytes: AtomicU64,
+    /// Bytes of download kept ahead of the reader.
+    prefetch_bytes: AtomicU64,
+    /// How many times the callback could not fill the device buffer.
+    underruns: AtomicU64,
+    /// How many times a download hiccup was retried.
+    http_retries: AtomicU64,
+    /// Whether the soft limiter bent a peak since the track started.
+    limiter_engaged: AtomicBool,
+    /// Whether audio is flowing (the first block arrived and nothing paused, stopped or failed
+    /// since): the callback only counts an underrun while this holds.
+    audible: AtomicBool,
+    /// Milliseconds since the engine started when the queue was last reset (load, seek,
+    /// handover): the callback ignores short takes before half a second after it.
+    last_reset_ms: AtomicU64,
 }
 
 impl Shared {
@@ -487,6 +575,19 @@ impl Shared {
             skip_enabled: AtomicBool::new(false),
             skip_threshold: AtomicU32::new((-50.0f32).to_bits()),
             skip_min_ms: AtomicU32::new(500),
+            container: Mutex::new(None),
+            device_name: Mutex::new(None),
+            output_channels: AtomicU32::new(2),
+            output_rate: AtomicU32::new(rate as u32),
+            is_stream: AtomicBool::new(false),
+            downloaded_bytes: AtomicU64::new(0),
+            source_bytes: AtomicU64::new(0),
+            prefetch_bytes: AtomicU64::new(0),
+            underruns: AtomicU64::new(0),
+            http_retries: AtomicU64::new(0),
+            limiter_engaged: AtomicBool::new(false),
+            audible: AtomicBool::new(false),
+            last_reset_ms: AtomicU64::new(0),
         }
     }
 
@@ -502,6 +603,7 @@ impl Shared {
         if *current != State::Loading {
             return;
         }
+        self.audible.store(true, Ordering::Relaxed);
         let next = state::next(*current, state::Change::AudioStarted);
         *current = next;
         // The event goes out while the state is locked, so events and states keep their order.
@@ -553,6 +655,7 @@ impl Shared {
         self.queue.reset();
         self.seek_clock(Duration::ZERO);
         self.set_clock_running(false);
+        self.audible.store(false, Ordering::Relaxed);
         let mut current = self.state.lock().unwrap_or_else(|err| err.into_inner());
         self.push_event(Event::Error(message));
         let next = state::next(*current, state::Change::Failed);
@@ -582,9 +685,19 @@ impl Shared {
 
     /// The output device runs at `rate` now: the queue and the clock follow it.
     fn set_rate(&self, rate: u32) {
+        self.output_rate.store(rate, Ordering::Relaxed);
         self.queue.set_capacity(rate as usize * 10);
         let now = self.now();
         self.clock.lock().unwrap_or_else(|err| err.into_inner()).set_rate(rate as f64, now);
+    }
+
+    /// The output device runs with `channels` channels now.
+    fn set_output_channels(&self, channels: usize) {
+        self.output_channels.store(channels as u32, Ordering::Relaxed);
+    }
+
+    fn output_channels(&self) -> usize {
+        self.output_channels.load(Ordering::Relaxed) as usize
     }
 
     /// The gain the callback should ramp towards.
@@ -632,6 +745,7 @@ impl Shared {
         let mut slot = self.format.lock().unwrap_or_else(|err| err.into_inner());
         self.decoder_generation.fetch_add(1, Ordering::SeqCst);
         *slot = None;
+        *self.container.lock().unwrap_or_else(|err| err.into_inner()) = None;
     }
 
     fn format(&self) -> Option<PlayedFormat> {
@@ -678,6 +792,20 @@ impl Shared {
     fn position(&self) -> Duration {
         let now = self.now();
         self.clock.lock().unwrap_or_else(|err| err.into_inner()).position(now)
+    }
+
+    /// Throws away whatever is queued and starts a new epoch, stamping the moment: the
+    /// callback only counts an underrun half a second after a reset (refills are normal).
+    /// Returns the new epoch.
+    fn reset_queue(&self) -> u64 {
+        let epoch = self.queue.reset();
+        self.last_reset_ms.store(self.now().as_millis() as u64, Ordering::Relaxed);
+        epoch
+    }
+
+    /// Milliseconds since the engine started when the queue was last reset.
+    fn last_reset_ms(&self) -> u64 {
+        self.last_reset_ms.load(Ordering::Relaxed)
     }
 
     /// Asks the decoder to jump to `to`. The epoch tells it which jump this is.
@@ -798,6 +926,72 @@ impl Shared {
         }
     }
 
+    /// The container of the track the decoder numbered `generation` opened (ignored if a newer
+    /// decoder exists).
+    fn set_container(&self, generation: u64, container: Option<String>) {
+        let mut slot = self.container.lock().unwrap_or_else(|err| err.into_inner());
+        if self.decoder_generation.load(Ordering::SeqCst) == generation {
+            *slot = container;
+        }
+    }
+
+    fn container(&self) -> Option<String> {
+        self.container.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    fn set_device_name(&self, name: Option<String>) {
+        *self.device_name.lock().unwrap_or_else(|err| err.into_inner()) = name;
+    }
+
+    fn device_name(&self) -> Option<String> {
+        self.device_name.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    /// Forgets the per-track meters: a new track starts counting from zero.
+    fn reset_track_meters(&self) {
+        self.downloaded_bytes.store(0, Ordering::Relaxed);
+        self.source_bytes.store(0, Ordering::Relaxed);
+        self.prefetch_bytes.store(0, Ordering::Relaxed);
+        self.limiter_engaged.store(false, Ordering::Relaxed);
+    }
+
+    fn add_downloaded(&self, bytes: u64) {
+        self.downloaded_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn set_source_size(&self, bytes: u64) {
+        self.source_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    fn set_prefetch_bytes(&self, bytes: u64) {
+        self.prefetch_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    /// The callback starved: the queue had less than the device asked for while audio flows.
+    /// Only the callback calls this; it is one atomic add, no locks.
+    fn note_underrun(&self) {
+        self.underruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_http_retries(&self, retries: u64) {
+        if retries > 0 {
+            self.http_retries.fetch_add(retries, Ordering::Relaxed);
+        }
+    }
+
+    /// The soft limiter bent a peak. Only the callback calls this.
+    fn note_limiter(&self) {
+        self.limiter_engaged.store(true, Ordering::Relaxed);
+    }
+
+    fn set_audible(&self, audible: bool) {
+        self.audible.store(audible, Ordering::Relaxed);
+    }
+
+    fn audible(&self) -> bool {
+        self.audible.load(Ordering::Relaxed)
+    }
+
     /// Jumps the clock forward by `skip` (skipped silence starts playing): the position keeps
     /// counting song time while the duration stays the full length.
     fn advance_clock(&self, skip: Duration) {
@@ -806,6 +1000,62 @@ impl Shared {
         }
         let now = self.now();
         self.clock.lock().unwrap_or_else(|err| err.into_inner()).advance(skip, now);
+    }
+
+    fn set_is_stream(&self, is_stream: bool) {
+        self.is_stream.store(is_stream, Ordering::Relaxed);
+    }
+
+    /// What the engine is doing. A cheap copy; `stats` may lock (only the callback may not).
+    fn stats(&self) -> AudioStats {
+        let format = self.format();
+        let duration = self.track_duration();
+        let position = self.position();
+        let output_rate = self.output_rate.load(Ordering::Relaxed);
+        let queue_frames = self.queue.buffered_frames();
+        let is_stream = self.is_stream.load(Ordering::Relaxed);
+        let downloaded = self.downloaded_bytes.load(Ordering::Relaxed);
+        let source_bytes = self.source_bytes.load(Ordering::Relaxed);
+        let prefetch = self.prefetch_bytes.load(Ordering::Relaxed);
+        // Bytes over song seconds played. Seeks restart the position but not the counter, so
+        // treat it as the rough estimate it is.
+        let bitrate_kbps = if is_stream && downloaded > 0 && position > Duration::from_millis(500) {
+            Some(8.0 * downloaded as f64 / position.as_secs_f64() / 1000.0)
+        } else {
+            None
+        };
+        // Ahead bytes over the nominal bitrate (the whole file over its length).
+        let buffered_ahead_ms = if is_stream
+            && source_bytes > 0
+            && let Some(total) = duration
+            && !total.is_zero()
+        {
+            Some(prefetch * total.as_millis() as u64 / source_bytes)
+        } else {
+            None
+        };
+        AudioStats {
+            codec: format.as_ref().map(|format| format.codec.clone()),
+            container: self.container(),
+            source_rate: format.as_ref().map(|format| format.sample_rate),
+            source_bits: format.as_ref().and_then(|format| format.bits_per_sample),
+            source_channels: format.as_ref().map(|format| format.channels),
+            output_rate,
+            output_channels: self.output_channels() as u32,
+            resampled: format.as_ref().is_some_and(|format| format.resampled),
+            device_name: self.device_name(),
+            speed: self.speed(),
+            crossfade: self.crossfade(),
+            eq_enabled: self.eq_enabled.load(Ordering::Relaxed),
+            normalization_db: f32::from_bits(self.gain_db.load(Ordering::Relaxed)),
+            limiter_engaged: self.limiter_engaged.load(Ordering::Relaxed),
+            bitrate_kbps,
+            queue_ms: queue_frames * 1000 / output_rate.max(1) as u64,
+            buffered_ahead_ms,
+            underruns: self.underruns.load(Ordering::Relaxed),
+            http_retries: self.http_retries.load(Ordering::Relaxed),
+            output_latency_ms: None,
+        }
     }
 }
 
@@ -818,6 +1068,8 @@ impl Player {
         let format = engine::Format { rate: config.sample_rate().0, channels: config.channels() as usize };
 
         let shared = Arc::new(Shared::new(format.rate as f64));
+        shared.set_output_channels(format.channels);
+        shared.set_device_name(device.name().ok());
         let (commands, receiver) = mpsc::channel();
         let engine_shared = Arc::clone(&shared);
 
@@ -1036,6 +1288,12 @@ impl Player {
         self.shared.skip_silence()
     }
 
+    /// What the engine is doing (see [`AudioStats`]). A cheap copy; some fields are documented
+    /// estimates. Poll it with the frame, next to [`Player::poll_events`].
+    pub fn stats(&self) -> AudioStats {
+        self.shared.stats()
+    }
+
     /// 0.0 ..= 1.0.
     pub fn set_volume(&self, volume: f32) {
         self.shared.set_volume(volume);
@@ -1183,6 +1441,16 @@ mod tests {
     }
 
     #[test]
+    fn played_format_knows_what_is_lossless() {
+        let mut format = format_of(96_000);
+        assert!(format.is_lossless());
+        format.codec = "AAC".into();
+        assert!(!format.is_lossless());
+        format.codec = "PCM".into();
+        assert!(format.is_lossless());
+    }
+
+    #[test]
     fn eq_presets_are_enabled_sane_and_bounded() {
         for preset in [
             EqPreset::Flat,
@@ -1258,13 +1526,80 @@ mod tests {
     }
 
     #[test]
-    fn played_format_knows_what_is_lossless() {
-        let mut format = format_of(96_000);
-        assert!(format.is_lossless());
-        format.codec = "AAC".into();
-        assert!(!format.is_lossless());
-        format.codec = "PCM".into();
-        assert!(format.is_lossless());
+    fn stats_snapshot_reports_the_engine() {
+        let shared = Arc::new(Shared::new(48_000.0));
+        shared.set_output_channels(2);
+        shared.set_device_name(Some("altavoces".into()));
+        shared.set_is_stream(true);
+        shared.set_speed(1.5);
+        shared.set_crossfade(Duration::from_secs(2));
+        shared.set_eq(EqSettings { enabled: true, ..EqSettings::default() });
+        shared.set_normalization(-3.0, None);
+        let generation = shared.next_decoder_generation();
+        shared.set_container(generation, Some("FLAC".into()));
+        shared.set_format(
+            generation,
+            PlayedFormat {
+                codec: "FLAC".into(),
+                sample_rate: 96_000,
+                bits_per_sample: Some(24),
+                channels: 2,
+                output_rate: 48_000,
+                resampled: true,
+            },
+        );
+        shared.set_track_duration(Duration::from_secs(200));
+        // Two song seconds playing (at 1.5x the clock counts song time).
+        shared.set_clock_running(true);
+        shared.render(64_000);
+        // 64 kbit of download for 2 s of song: 256 kbps.
+        shared.add_downloaded(64_000);
+        shared.set_source_size(4_000_000);
+        shared.set_prefetch_bytes(400_000);
+        shared.add_http_retries(3);
+        shared.note_underrun();
+        shared.note_underrun();
+        shared.note_limiter();
+        // A block of audio waiting in the queue: 48 000 frames = 1 s at 48 kHz.
+        let epoch = shared.queue.reset();
+        assert!(shared.queue.push(
+            epoch,
+            crate::queue::Block {
+                samples: vec![0.0; 48_000 * 2],
+                frames: 48_000,
+                channels: 2,
+                skip: Duration::ZERO,
+            }
+        ));
+
+        let stats = shared.stats();
+        assert_eq!(stats.codec.as_deref(), Some("FLAC"));
+        assert_eq!(stats.container.as_deref(), Some("FLAC"));
+        assert_eq!(stats.source_rate, Some(96_000));
+        assert_eq!(stats.source_bits, Some(24));
+        assert_eq!(stats.source_channels, Some(2));
+        assert_eq!(stats.output_rate, 48_000);
+        assert_eq!(stats.output_channels, 2);
+        assert!(stats.resampled);
+        assert_eq!(stats.device_name.as_deref(), Some("altavoces"));
+        assert_eq!(stats.speed, 1.5);
+        assert_eq!(stats.crossfade, Duration::from_secs(2));
+        assert!(stats.eq_enabled);
+        assert!((stats.normalization_db - -3.0).abs() < 1e-6);
+        assert!(stats.limiter_engaged);
+        assert!(stats.bitrate_kbps.is_some_and(|kbps| (kbps - 256.0).abs() < 1.0), "{:?}", stats.bitrate_kbps);
+        assert_eq!(stats.queue_ms, 1000);
+        // A tenth of the file ahead of a 200 s track: 20 s.
+        assert_eq!(stats.buffered_ahead_ms, Some(20_000));
+        assert_eq!(stats.underruns, 2);
+        assert_eq!(stats.http_retries, 3);
+        assert_eq!(stats.output_latency_ms, None);
+
+        // A new track zeroes the per-track meters (but not the engine-wide counters).
+        shared.reset_track_meters();
+        let stats = shared.stats();
+        assert!(!stats.limiter_engaged);
+        assert_eq!(stats.bitrate_kbps, None);
     }
 
     // ---- with the real output device (muted) ----

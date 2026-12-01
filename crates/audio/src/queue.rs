@@ -205,6 +205,11 @@ impl Queue {
         epoch
     }
 
+    /// How many frames wait in the queue (for the stats view).
+    pub fn buffered_frames(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|err| err.into_inner()).frames as u64
+    }
+
     /// Takes up to `max_frames` stereo frames out of the queue (a test helper).
     #[cfg(test)]
     pub fn take(&self, max_frames: usize) -> (Vec<f32>, usize) {
@@ -331,9 +336,10 @@ mod tests {
         assert!(queue.is_drained());
     }
 
-    /// The queue reports the skips with the audio they belong to.
+    /// The queue reports how much it holds, and the skips come out with the audio.
     #[test]
     fn skipped_song_time_comes_out_with_its_block() {
+        use std::time::Duration;
         let queue = Queue::new(1000);
         let epoch = queue.reset();
         queue.push(
@@ -345,10 +351,13 @@ mod tests {
                 skip: Duration::from_millis(300),
             },
         );
+        assert_eq!(queue.buffered_frames(), 10);
         let mut out = [0.0f32; 8];
         // A split block reports its skip once, when it starts playing.
         assert_eq!(queue.take_into(&mut out, 2), (4, Duration::from_millis(300)));
+        assert_eq!(queue.buffered_frames(), 6);
         assert_eq!(queue.take_into(&mut out, 2), (4, Duration::ZERO));
+        assert_eq!(queue.buffered_frames(), 2);
     }
 
     #[test]
