@@ -124,8 +124,11 @@ fn build_stream(
                 // `take_into` drops the queue lock before waking the decoder, and `render`
                 // below only moves the clock under its own lock: the callback never wakes
                 // anyone while holding a lock.
-                let count = data_shared.queue.take_into(out, channels);
-
+                let (count, skip) = data_shared.queue.take_into(out, channels);
+                // Skipped silence starts playing now: the position keeps counting song time.
+                if !skip.is_zero() {
+                    data_shared.advance_clock(skip);
+                }
                 // The equalizer glides towards its settings (plain atomics, no locks); the
                 // bypass leaves the buffer untouched, bit for bit.
                 eq.process(out, &data_shared.eq_snapshot());

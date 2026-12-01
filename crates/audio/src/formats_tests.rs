@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::{Event, PlayedFormat, Shared, State, Track, TrackOptions, decode};
+use crate::{Event, PlayedFormat, Shared, SkipSilence, State, Track, TrackOptions, decode, testing};
 
 /// The rate of the (fake) device. Every fixture that is not 44.1 kHz gets resampled to it.
 const DEVICE_RATE: u32 = 44_100;
@@ -77,20 +77,31 @@ fn decode_fixture(name: &str, start: Duration, device_rate: u32) -> Decoded {
 
 /// Runs a decoder over a fixture at `speed` (with or without pitch preservation).
 fn decode_fixture_at(name: &str, start: Duration, device_rate: u32, speed: f32, preserve_pitch: bool) -> Decoded {
+    decode_track_at(file_track(name), start, device_rate, speed, preserve_pitch, crate::SkipSilence::default())
+}
+
+/// Runs a decoder over any track, with silence skipping as asked.
+fn decode_track_at(track: Track, start: Duration, device_rate: u32, speed: f32, preserve_pitch: bool, skip: crate::SkipSilence) -> Decoded {
     let shared = Arc::new(Shared::new(device_rate as f64));
     shared.set_speed(speed);
     shared.set_preserve_pitch(preserve_pitch);
+    shared.set_skip_silence(skip);
     let epoch = shared.queue.reset();
     shared.set_state(State::Loading);
-    let mut handle = decode::spawn(shared.clone(), file_track(name), epoch, start, device_rate, 2, false)
+    let mut handle = decode::spawn(shared.clone(), track, epoch, start, device_rate, 2, false)
         .expect("the decoder starts");
 
     let mut samples = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !shared.queue.is_drained() {
-        assert!(Instant::now() < deadline, "{name}: the decoder never finished");
-        let (taken, _) = shared.queue.take(4096);
-        samples.extend(taken);
+        assert!(Instant::now() < deadline, "the decoder never finished");
+        let mut taken = vec![0.0; 4096 * 2];
+        let (frames, skip) = shared.queue.take_into(&mut taken, 2);
+        // The clock jumps over the skipped silence, like the device callback does.
+        if !skip.is_zero() {
+            shared.advance_clock(skip);
+        }
+        samples.extend_from_slice(&taken[..frames * 2]);
         let failed = shared.events.lock().unwrap().iter().any(|event| matches!(event, Event::Error(_)));
         if failed {
             break;
@@ -321,4 +332,66 @@ fn something_that_is_not_audio_is_an_error() {
     handle.stop();
     let events = shared.events.lock().unwrap().clone();
     assert!(matches!(events.as_slice(), [Event::Error(_), ..]), "{events:?}");
+}
+
+/// An 8 s stereo song at 44.1 kHz: 2 s of 440 Hz, 3 s of silence, 3 s of 660 Hz.
+fn silence_song() -> PathBuf {
+    let rate = 44_100;
+    let tone = |freq: f64, seconds: f64| {
+        let frames = (seconds * rate as f64) as usize;
+        (0..frames)
+            .map(|n| (2.0 * std::f64::consts::PI * freq * n as f64 / rate as f64).sin() as f32 * 0.5)
+            .collect::<Vec<_>>()
+    };
+    let mut mono = tone(440.0, 2.0);
+    mono.extend(vec![0.0; rate as usize * 3]);
+    mono.extend(tone(660.0, 3.0));
+    let mut stereo = Vec::with_capacity(mono.len() * 2);
+    for &sample in &mono {
+        stereo.push(sample);
+        stereo.push(sample);
+    }
+    testing::write_wav("silence_song.wav", &stereo, 2, rate)
+}
+
+fn skip_on() -> SkipSilence {
+    SkipSilence { enabled: true, ..SkipSilence::default() }
+}
+
+#[test]
+fn skip_silence_shortens_a_long_middle_silence() {
+    let path = silence_song();
+    let track = Track::File { path: path.clone(), options: TrackOptions::default() };
+    let played = decode_track_at(track, Duration::ZERO, DEVICE_RATE, 1.0, false, skip_on());
+    let _ = std::fs::remove_file(&path);
+    assert!(played.errors().is_empty(), "{:?}", played.errors());
+    // 8 s of song with 3 s of silence shortened to ~150 ms of kept rest.
+    assert!(near(played.seconds(DEVICE_RATE), 5.15, 0.1), "{:.3} s", played.seconds(DEVICE_RATE));
+    // The container knows the length: the duration stays the full 8 s.
+    assert_eq!(played.duration(), Some(Duration::from_secs(8)));
+    let format = played.format.clone().expect("a format");
+    assert_eq!((format.codec.as_str(), format.sample_rate), ("PCM", 44_100));
+    assert!(played.samples.iter().any(|sample| sample.abs() > 0.2), "silent");
+}
+
+#[test]
+fn skip_silence_off_is_identity() {
+    let path = silence_song();
+    let track = Track::File { path: path.clone(), options: TrackOptions::default() };
+    let played = decode_track_at(track, Duration::ZERO, DEVICE_RATE, 1.0, false, SkipSilence::default());
+    let _ = std::fs::remove_file(&path);
+    assert!(played.errors().is_empty(), "{:?}", played.errors());
+    assert!(near(played.seconds(DEVICE_RATE), 8.0, 0.01), "{:.3} s", played.seconds(DEVICE_RATE));
+}
+
+#[test]
+fn skip_silence_seek_into_silence() {
+    // From 3 s in (a second into the silence): the rest of the run still qualifies, so about
+    // 150 ms of it are kept and the 3 s tone follows untouched.
+    let path = silence_song();
+    let track = Track::File { path: path.clone(), options: TrackOptions::default() };
+    let played = decode_track_at(track, Duration::from_secs(3), DEVICE_RATE, 1.0, false, skip_on());
+    let _ = std::fs::remove_file(&path);
+    assert!(played.errors().is_empty(), "{:?}", played.errors());
+    assert!(near(played.seconds(DEVICE_RATE), 3.15, 0.1), "{:.3} s", played.seconds(DEVICE_RATE));
 }

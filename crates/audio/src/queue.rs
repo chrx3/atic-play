@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// A chunk of audio, interleaved, at the device's rate and channel count.
 #[derive(Debug)]
@@ -20,6 +21,9 @@ pub struct Block {
     pub frames: usize,
     /// How many channels each frame has.
     pub channels: usize,
+    /// Song time skipped right before this block (shortened silence): the device jumps the
+    /// clock by it when the block starts playing, so the position stays on the song.
+    pub skip: Duration,
 }
 
 /// A FIFO of decoded audio between the decoder thread and the device callback.
@@ -110,10 +114,12 @@ impl Queue {
 
     /// Takes everything that waits in the queue (for mixing a crossfade) and leaves it empty.
     /// Blocks of another channel count are dropped, like in [`Queue::take_into`]. Returns the
-    /// interleaved audio and how many frames it holds.
-    pub fn drain_all(&self, channels: usize) -> (Vec<f32>, usize) {
+    /// interleaved audio, how many frames it holds, and the song time skipped inside it (the
+    /// engine jumps the clock by it, so the fade still ends on time).
+    pub fn drain_all(&self, channels: usize) -> (Vec<f32>, usize, Duration) {
         let mut out = Vec::new();
         let mut frames = 0;
+        let mut skip = Duration::ZERO;
         let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         while let Some(block) = inner.blocks.pop_front() {
             if block.channels != channels {
@@ -122,11 +128,12 @@ impl Queue {
             }
             out.extend_from_slice(&block.samples);
             frames += block.frames;
+            skip += block.skip;
         }
         inner.frames = 0;
         drop(inner);
         self.space.notify_all();
-        (out, frames)
+        (out, frames, skip)
     }
 
     /// Changes how many frames the queue holds (the device changed its rate).
@@ -143,11 +150,13 @@ impl Queue {
     ///
     /// A block that does not fit is split, so no audio is ever thrown away. A block with another
     /// channel count (left over from a device that is gone) is dropped: it cannot be played.
-    /// Returns how many frames were written.
-    pub fn take_into(&self, out: &mut [f32], channels: usize) -> usize {
+    /// Returns how many frames were written and the song time skipped right before them (the
+    /// clock jumps by it, so the position stays on the song).
+    pub fn take_into(&self, out: &mut [f32], channels: usize) -> (usize, Duration) {
         let max_frames = out.len() / channels.max(1);
         let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let mut frames = 0;
+        let mut skip = Duration::ZERO;
         while frames < max_frames {
             let room = max_frames - frames;
             let Some(block) = inner.blocks.front_mut() else { break };
@@ -156,6 +165,9 @@ impl Queue {
                 inner.frames = inner.frames.saturating_sub(dropped.frames);
                 continue;
             }
+            // The block starts playing: its skipped silence counts now.
+            skip += block.skip;
+            block.skip = Duration::ZERO;
             let at = frames * channels;
             if block.frames > room {
                 // The block does not fit: take what fits and keep the rest.
@@ -176,7 +188,7 @@ impl Queue {
         if freed {
             self.space.notify_all();
         }
-        frames
+        (frames, skip)
     }
 
     /// Starts a new epoch but keeps the queued blocks: the next track takes over audio that is
@@ -197,7 +209,7 @@ impl Queue {
     #[cfg(test)]
     pub fn take(&self, max_frames: usize) -> (Vec<f32>, usize) {
         let mut samples = vec![0.0; max_frames * 2];
-        let frames = self.take_into(&mut samples, 2);
+        let (frames, _) = self.take_into(&mut samples, 2);
         samples.truncate(frames * 2);
         (samples, frames)
     }
@@ -227,7 +239,7 @@ mod tests {
     use super::*;
 
     fn block(frames: usize) -> Block {
-        Block { samples: vec![0.5; frames * 2], frames, channels: 2 }
+        Block { samples: vec![0.5; frames * 2], frames, channels: 2, skip: Duration::ZERO }
     }
 
     #[test]
@@ -259,12 +271,12 @@ mod tests {
     fn take_into_fills_the_slice_without_allocating_and_splits_blocks() {
         let queue = Queue::new(1000);
         let epoch = queue.reset();
-        queue.push(epoch, Block { samples: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], frames: 3, channels: 2 });
+        queue.push(epoch, Block { samples: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], frames: 3, channels: 2, skip: Duration::ZERO });
         let mut out = [0.0f32; 4];
-        assert_eq!(queue.take_into(&mut out, 2), 2);
+        assert_eq!(queue.take_into(&mut out, 2), (2, Duration::ZERO));
         assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
         let mut out = [0.0f32; 8];
-        assert_eq!(queue.take_into(&mut out, 2), 1);
+        assert_eq!(queue.take_into(&mut out, 2), (1, Duration::ZERO));
         assert_eq!(&out[..2], &[5.0, 6.0]);
     }
 
@@ -272,10 +284,10 @@ mod tests {
     fn a_block_of_another_channel_count_is_dropped() {
         let queue = Queue::new(1000);
         let epoch = queue.reset();
-        queue.push(epoch, Block { samples: vec![0.5; 10], frames: 10, channels: 1 });
+        queue.push(epoch, Block { samples: vec![0.5; 10], frames: 10, channels: 1, skip: Duration::ZERO });
         queue.push(epoch, block(4));
         let mut out = [0.0f32; 16];
-        assert_eq!(queue.take_into(&mut out, 2), 4);
+        assert_eq!(queue.take_into(&mut out, 2), (4, Duration::ZERO));
     }
 
     #[test]
@@ -317,6 +329,26 @@ mod tests {
         assert!(!queue.is_drained());
         queue.finish(new);
         assert!(queue.is_drained());
+    }
+
+    /// The queue reports the skips with the audio they belong to.
+    #[test]
+    fn skipped_song_time_comes_out_with_its_block() {
+        let queue = Queue::new(1000);
+        let epoch = queue.reset();
+        queue.push(
+            epoch,
+            Block {
+                samples: vec![0.5; 20],
+                frames: 10,
+                channels: 2,
+                skip: Duration::from_millis(300),
+            },
+        );
+        let mut out = [0.0f32; 8];
+        // A split block reports its skip once, when it starts playing.
+        assert_eq!(queue.take_into(&mut out, 2), (4, Duration::from_millis(300)));
+        assert_eq!(queue.take_into(&mut out, 2), (4, Duration::ZERO));
     }
 
     #[test]

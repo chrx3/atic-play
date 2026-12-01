@@ -73,6 +73,7 @@ mod eq;
 mod http;
 mod position;
 mod queue;
+mod silence;
 mod state;
 
 /// The center of each equalizer band, in Hz (one octave apart).
@@ -136,8 +137,7 @@ enum Track {
 /// Applied in the device callback, so it follows device and rate changes on its own. New
 /// settings glide in over about 25 ms: no clicks when toggling or moving sliders.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EqSettings {
-    /// Whether the equalizer shapes the sound. Off passes the audio bit for bit.
+pub struct EqSettings {    /// Whether the equalizer shapes the sound. Off passes the audio bit for bit.
     pub enabled: bool,
     /// Overall gain in dB (±12), applied with the bands.
     pub preamp_db: f32,
@@ -222,6 +222,47 @@ impl EqSettings {
             preamp_db: clean(self.preamp_db),
             bands,
             auto_headroom: self.auto_headroom,
+        }
+    }
+}
+
+/// Skipping long silences in the middle of a track.
+///
+/// The decoder watches the audio in ~10 ms windows and shortens a quiet run (RMS below
+/// `threshold_db` for at least `min_ms`) that lies fully between the first 1.5 s and the last
+/// 3 s of the song: about 150 ms are kept with 20 ms fades and the rest is dropped. The position
+/// keeps counting song time (lyrics stay aligned) while the duration stays the full length.
+/// Needs a known duration (most containers report it); without one everything passes through.
+/// Takes effect from the next track (or seek): the running decoder keeps its setup.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkipSilence {
+    /// Whether silences are shortened. Off passes the audio untouched.
+    pub enabled: bool,
+    /// What counts as silence, in dB (-60..=-30). Quieter than this for `min_ms` is dropped.
+    pub threshold_db: f32,
+    /// How long the quiet must last to be shortened, in ms (200..=2000).
+    pub min_ms: u32,
+}
+
+impl Default for SkipSilence {
+    fn default() -> Self {
+        SkipSilence { enabled: false, threshold_db: -50.0, min_ms: 500 }
+    }
+}
+
+impl SkipSilence {
+    /// Clamps the threshold to -60..=-30 dB and the length to 200..=2000 ms (nonsense becomes
+    /// the defaults). [`Player::set_skip_silence`] stores the sanitized copy.
+    pub fn sanitized(self) -> Self {
+        let threshold_db = if !self.threshold_db.is_finite() {
+            -50.0
+        } else {
+            self.threshold_db.clamp(-60.0, -30.0)
+        };
+        SkipSilence {
+            enabled: self.enabled,
+            threshold_db,
+            min_ms: self.min_ms.clamp(200, 2000),
         }
     }
 }
@@ -406,6 +447,12 @@ struct Shared {
     eq_bands: [AtomicU32; 10],
     /// Whether the equalizer compensates its own positive peak.
     eq_auto_headroom: AtomicBool,
+    /// Whether long silences are shortened.
+    skip_enabled: AtomicBool,
+    /// What counts as silence, in dB, as f32 bits.
+    skip_threshold: AtomicU32,
+    /// How long the quiet must last, in ms.
+    skip_min_ms: AtomicU32,
 }
 
 impl Shared {
@@ -437,6 +484,9 @@ impl Shared {
             eq_preamp: AtomicU32::new(0.0f32.to_bits()),
             eq_bands: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
             eq_auto_headroom: AtomicBool::new(true),
+            skip_enabled: AtomicBool::new(false),
+            skip_threshold: AtomicU32::new((-50.0f32).to_bits()),
+            skip_min_ms: AtomicU32::new(500),
         }
     }
 
@@ -731,6 +781,32 @@ impl Shared {
             auto_headroom: self.eq_auto_headroom.load(Ordering::Relaxed),
         }
     }
+
+    /// What counts as skippable silence. Takes effect from the next decode run.
+    fn set_skip_silence(&self, skip: SkipSilence) {
+        let skip = skip.sanitized();
+        self.skip_threshold.store(skip.threshold_db.to_bits(), Ordering::Relaxed);
+        self.skip_min_ms.store(skip.min_ms, Ordering::Relaxed);
+        self.skip_enabled.store(skip.enabled, Ordering::Relaxed);
+    }
+
+    fn skip_silence(&self) -> SkipSilence {
+        SkipSilence {
+            enabled: self.skip_enabled.load(Ordering::Relaxed),
+            threshold_db: f32::from_bits(self.skip_threshold.load(Ordering::Relaxed)),
+            min_ms: self.skip_min_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Jumps the clock forward by `skip` (skipped silence starts playing): the position keeps
+    /// counting song time while the duration stays the full length.
+    fn advance_clock(&self, skip: Duration) {
+        if skip.is_zero() {
+            return;
+        }
+        let now = self.now();
+        self.clock.lock().unwrap_or_else(|err| err.into_inner()).advance(skip, now);
+    }
 }
 
 impl Player {
@@ -947,6 +1023,19 @@ impl Player {
         self.shared.eq_settings()
     }
 
+    /// Shortens long silences in the middle of a track, from the next decode run on (the next
+    /// track, a seek or a speed change): the running decoder keeps its setup. The position keeps
+    /// counting song time over the dropped audio, so the app needs no clock of its own and the
+    /// duration (and the lyrics) stay on the song.
+    pub fn set_skip_silence(&self, skip: SkipSilence) {
+        self.shared.set_skip_silence(skip);
+    }
+
+    /// The silence skipping (what [`Player::set_skip_silence`] stored, sanitized).
+    pub fn skip_silence(&self) -> SkipSilence {
+        self.shared.skip_silence()
+    }
+
     /// 0.0 ..= 1.0.
     pub fn set_volume(&self, volume: f32) {
         self.shared.set_volume(volume);
@@ -1134,6 +1223,38 @@ mod tests {
         assert_eq!(EQ_BAND_FREQUENCIES.len(), 10);
         assert!((EQ_BAND_FREQUENCIES[0] - 31.5).abs() < 0.01);
         assert!((EQ_BAND_FREQUENCIES[9] - 16_000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn skip_silence_settings_are_sanitized() {
+        assert_eq!(SkipSilence::default(), SkipSilence { enabled: false, threshold_db: -50.0, min_ms: 500 });
+        assert_eq!(
+            SkipSilence { enabled: true, threshold_db: -10.0, min_ms: 10 }.sanitized(),
+            SkipSilence { enabled: true, threshold_db: -30.0, min_ms: 200 }
+        );
+        assert_eq!(
+            SkipSilence { enabled: true, threshold_db: -90.0, min_ms: 99_999 }.sanitized(),
+            SkipSilence { enabled: true, threshold_db: -60.0, min_ms: 2000 }
+        );
+        assert_eq!(
+            SkipSilence { enabled: true, threshold_db: f32::NAN, min_ms: 500 }.sanitized().threshold_db,
+            -50.0
+        );
+        let shared = Shared::new(48_000.0);
+        shared.set_skip_silence(SkipSilence { enabled: true, threshold_db: -10.0, min_ms: 10 });
+        assert_eq!(shared.skip_silence().threshold_db, -30.0);
+        assert_eq!(shared.skip_silence().min_ms, 200);
+    }
+
+    #[test]
+    fn skipped_silence_moves_the_clock_but_not_the_duration() {
+        let shared = Shared::new(48_000.0);
+        shared.set_clock_running(true);
+        shared.render(48_000);
+        shared.advance_clock(Duration::from_secs(2));
+        // One second of audio plus two skipped: the lyrics stay on the song.
+        let position = shared.position().as_secs_f64();
+        assert!((position - 3.0).abs() < 0.05, "{position}");
     }
 
     #[test]
