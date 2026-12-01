@@ -62,9 +62,37 @@ pub struct Row {
     /// When it ends: a line, when its singing is over (a guess if the lyrics do not say); a gap,
     /// when the next line starts.
     pub end: f32,
+    /// When the singing of the line is over, in seconds: the sweep runs from `start` to here and
+    /// then stays lit until the song moves on. Always within `start..=end`.
+    pub sing_end: f32,
     /// This line comes after a pause the lyrics mark with an empty line: it gets more air.
     pub stanza_break: bool,
     pub words: Vec<Word>,
+}
+
+/// How fast a line is sung, in characters per second. Spanish pop verses land around 12 to 16;
+/// 14 puts the sweep where the voice is for the middle of them. The estimate is only a window
+/// the sweep must fit in (see [`sing_window`]), not a promise: check fast and slow songs by hand.
+pub const SING_CPS: f32 = 14.;
+/// The shortest a sung window lasts, in seconds: a one-word cry still sweeps instead of flashing.
+pub const SING_MIN: f32 = 1.2;
+/// The longest a sung window lasts, in seconds: past this the line is already lit and the dots
+/// own the longer silences.
+pub const SING_MAX: f32 = 9.;
+/// After the last word with a real time starts, this much (seconds) is left for singing it.
+pub const WORD_TAIL: f32 = 0.6;
+
+/// When the singing of a line that starts at `start` ends: the estimate from its length (or
+/// from its last timed word, whichever is longer), never past `limit` (the pause mark or the
+/// next line). With room to spare the line ends early and breathes before the next one; when
+/// the next line arrives soon the sweep ends right where it starts.
+pub fn sing_window(start: f32, text: &str, last_word: Option<f32>, limit: f32) -> f32 {
+    let mut want = (text.chars().count() as f32 / SING_CPS).clamp(SING_MIN, SING_MAX);
+    if let Some(last) = last_word {
+        want = want.max((last - start).max(0.) + WORD_TAIL);
+    }
+    let room = (limit - start).max(0.);
+    start + want.min(room)
 }
 
 /// How long a line takes to sing when the lyrics do not say: LRC only has start times.
@@ -75,32 +103,21 @@ fn sing_time(text: &str) -> f32 {
 /// Splits a line into words and gives each the share of the line's time that its length earns
 /// (the space after it counts, as the breath before the next word). The shares add up to 1.
 pub fn split_words(text: &str) -> Vec<Word> {
-    let mut words: Vec<(Range<usize>, f32)> = Vec::new();
-    let mut start = None;
-    for (index, ch) in text.char_indices() {
-        match (ch.is_whitespace(), start) {
-            (false, None) => start = Some(index),
-            (true, Some(from)) => {
-                words.push((from..index, 0.));
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(from) = start {
-        words.push((from..text.len(), 0.));
-    }
-    let count = words.len();
+    let ranges = word_ranges(text);
+    let count = ranges.len();
     let mut total = 0.;
-    for (position, (range, weight)) in words.iter_mut().enumerate() {
+    let mut weights = Vec::with_capacity(count);
+    for (position, range) in ranges.iter().enumerate() {
         let chars = text[range.clone()].chars().count().max(1) as f32;
         // The last word has no space after it.
-        *weight = chars + if position + 1 < count { 1. } else { 0. };
-        total += *weight;
+        let weight = chars + if position + 1 < count { 1. } else { 0. };
+        weights.push(weight);
+        total += weight;
     }
     let mut done = 0.;
-    words
+    ranges
         .into_iter()
+        .zip(weights)
         .map(|(bytes, weight)| {
             let from = done / total;
             done += weight;
@@ -113,11 +130,138 @@ pub fn split_words(text: &str) -> Vec<Word> {
         .collect()
 }
 
-/// How much of a word is sung when the line is `progress` of the way through: 0 to 1, with the
-/// transition of the word being sung built in.
-pub fn word_fill(word: &Word, progress: f32) -> f32 {
-    let span = (word.to - word.from).max(f32::EPSILON);
-    ((progress - word.from) / span).clamp(0., 1.)
+/// Where the whitespace-separated words of `text` are, in bytes, in order.
+fn word_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        match (ch.is_whitespace(), start) {
+            (false, None) => start = Some(index),
+            (true, Some(from)) => {
+                ranges.push(from..index);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(from) = start {
+        ranges.push(from..text.len());
+    }
+    ranges
+}
+
+/// Shares the sung window of a row (`start` to `end`, in seconds) between its words from their
+/// real start times: each word owns from its attack to the next one, the last one to the end of
+/// the window. Monotonic and continuous by construction; attacks outside the window (or out of
+/// order, from a sloppy tag) bunch at its edges instead of going backwards.
+fn timed_words(ranges: Vec<Range<usize>>, starts: &[f32], start: f32, end: f32) -> Vec<Word> {
+    let len = (end - start).max(f32::EPSILON);
+    let mut from: Vec<f32> = starts
+        .iter()
+        .map(|at| ((at - start) / len).clamp(0., 1.))
+        .collect();
+    for i in 1..from.len() {
+        from[i] = from[i].max(from[i - 1]);
+    }
+    from.iter()
+        .enumerate()
+        .map(|(i, &f)| {
+            let to = from.get(i + 1).copied().unwrap_or(1.).max(f);
+            Word {
+                bytes: ranges[i].clone(),
+                from: f,
+                to,
+            }
+        })
+        .collect()
+}
+
+/// How wide the front of the sung wave is, in characters: the edge melts over about this many
+/// letters, so the sweep reads as a wave and not as a switch flipping letter by letter.
+pub const WAVE_EDGE_CHARS: f32 = 2.;
+
+/// One character of the line being sung, with the moment it is sung (0 to 1 of the line).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SungChar {
+    /// Where the character is in the text, in bytes.
+    pub bytes: Range<usize>,
+    /// When the character is fully sung: the trailing edge of its share of its word.
+    pub at: f32,
+}
+
+/// Splits the words of a row into characters, sharing each word's time between its characters in
+/// order. The sweep follows the characters, so it crosses wrapped lines in reading order, each
+/// visual line taking the share its characters earn. Spaces ride with the word before them.
+pub fn split_chars(text: &str, words: &[Word]) -> Vec<SungChar> {
+    let mut chars = Vec::new();
+    for word in words {
+        let span = &text[word.bytes.clone()];
+        let count = span.chars().count().max(1) as f32;
+        let mut byte = word.bytes.start;
+        let mut done = 0;
+        for ch in span.chars() {
+            done += 1;
+            chars.push(SungChar {
+                bytes: byte..byte + ch.len_utf8(),
+                at: word.from + (word.to - word.from) * (done as f32 / count),
+            });
+            byte += ch.len_utf8();
+        }
+    }
+    chars
+}
+
+/// How bright one character is: 0 still to come, 1 sung. `edge` is the width of the front of
+/// the wave in the same 0-to-1 units: the character behind the front is bright, the one ahead
+/// is dim, and what the front covers melts between the two (smoothstep, so there is no hard
+/// cut and the front moves even between two letters).
+pub fn char_fill(at: f32, progress: f32, edge: f32) -> f32 {
+    let t = ((progress - at) / edge.max(f32::EPSILON) + 1.).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+/// The width of the front of the wave for a line: [`WAVE_EDGE_CHARS`] characters in 0-to-1
+/// units of the line.
+pub fn wave_edge(text: &str) -> f32 {
+    WAVE_EDGE_CHARS / text.chars().count().max(1) as f32
+}
+
+/// How far through its singing a row is at `position`, 0 to 1: the sweep of a line, which ends
+/// before the row does and then stays lit until the song moves on.
+pub fn sing_progress(row: &Row, position: f32) -> f32 {
+    if row.sing_end <= row.start {
+        return 1.;
+    }
+    ((position - row.start) / (row.sing_end - row.start)).clamp(0., 1.)
+}
+
+/// A seek backwards snaps the front instead of sliding it: past this many seconds it is the
+/// user jumping, not the clock shivering.
+const SEEK_SNAP: f32 = 0.3;
+
+/// The fill of the line being sung, kept monotonic while it sings. The song's position is read
+/// from the clock a few times a second and carried between readings, so a raw mapping could
+/// shiver backwards a frame; pausing freezes it (the position stands still); and a seek
+/// backwards snaps it to where the song is instead of dragging the wave back.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Fill {
+    row: Option<usize>,
+    value: f32,
+    seen: f32,
+}
+
+impl Fill {
+    /// The fill to paint for `row` at `position`, whose raw sweep is `target` (0 to 1).
+    pub fn update(&mut self, row: Option<usize>, position: f32, target: f32) -> f32 {
+        if self.row == row && row.is_some() && position >= self.seen - SEEK_SNAP {
+            self.value = self.value.max(target);
+        } else {
+            self.row = row;
+            self.value = target;
+        }
+        self.seen = position;
+        self.value
+    }
 }
 
 /// Turns the lyrics into rows. Empty lines are not rows: they mark where the singing stops, so
@@ -151,15 +295,38 @@ pub fn build_rows(lines: &[Line]) -> Vec<Row> {
                 next_start.map_or(guess, |next| guess.min(next.max(start)))
             }
         };
+        // The sweep ends where the singing does: the pause mark, the next line, or the end of
+        // the song. With real word times the last attack stretches the window past the guess.
+        let limit = marker.or(next_start).unwrap_or(f32::INFINITY);
+        let last_word = line.words.last().map(|word| word.start.as_secs_f32());
+        let sing_end = sing_window(start, &text, last_word, limit);
+        // With real word times the singing can outlast the guess from the length: the row (and
+        // its sweep) stretch together, but never past the pause mark or the next line.
+        let end = match marker {
+            Some(_) => end,
+            None => end.max(sing_end),
+        };
+        let ranges = word_ranges(&text);
+        let words = if !line.words.is_empty() && line.words.len() == ranges.len() {
+            let starts: Vec<f32> = line
+                .words
+                .iter()
+                .map(|word| word.start.as_secs_f32())
+                .collect();
+            timed_words(ranges, &starts, start, sing_end)
+        } else {
+            split_words(&text)
+        };
         let after_pause = n > 0 && index > 0 && lines[index - 1].text.trim().is_empty();
         let after_gap = rows.last().is_some_and(|row| row.kind == Kind::Gap);
         rows.push(Row {
             kind: Kind::Line,
             line: Some(index),
-            words: split_words(&text),
+            words,
             text,
             start,
             end,
+            sing_end,
             stanza_break: after_pause && !after_gap,
         });
         if let Some(next) = next_start
@@ -178,6 +345,7 @@ fn gap(start: f32, end: f32) -> Row {
         text: String::new(),
         start,
         end,
+        sing_end: end,
         stanza_break: false,
         words: Vec::new(),
     }
@@ -279,10 +447,10 @@ pub fn breath(position: f32, dot: usize) -> f32 {
 /// Seconds of one breath.
 const BREATH_PERIOD: f32 = 2.4;
 
-/// How many times a second what the song's position paints (the fill of the words, the breath of
-/// the dots) is allowed to change. More than this is not seen: the fill moves a few percent of
-/// the brightness between two steps.
-pub const PAINT_HZ: f32 = 30.;
+/// How many times a second what the song's position paints (the sweep of the words, the
+/// breath of the dots) is allowed to change. The wave follows the voice, so it gets the full
+/// frame rate of the panel; the shaping of the text is reused between steps.
+pub const PAINT_HZ: f32 = 60.;
 
 /// A position in seconds, brought down to the last step of `hz` steps a second.
 pub fn quantize_time(position: f32, hz: f32) -> f32 {
@@ -296,13 +464,13 @@ pub fn until_next_step(position: f32, hz: f32) -> f32 {
     (step - (position - quantize_time(position, hz))).clamp(0.004, step)
 }
 
-/// Whether what the active row paints still changes by itself while the song plays: the words of
-/// a line until it is all lit, and the dots of a break for as long as it lasts. When it does not,
-/// the screen has no reason to draw again until something else happens.
+/// Whether what the active row paints still changes by itself while the song plays: the sweep
+/// of a line until it is all lit, and the dots of a break for as long as it lasts. When it does
+/// not, the screen has no reason to draw again until something else happens.
 pub fn paints_by_itself(rows: &[Row], active: Option<usize>, position: f32) -> bool {
     match active.and_then(|active| rows.get(active)) {
         Some(row) if row.kind == Kind::Gap => true,
-        Some(row) => !row.words.is_empty() && row_progress(row, position) < 1.,
+        Some(row) => !row.words.is_empty() && sing_progress(row, position) < 1.,
         None => false,
     }
 }
@@ -904,6 +1072,7 @@ mod tests {
         Line {
             start: Duration::from_secs_f32(secs),
             text: text.to_string(),
+            words: Vec::new(),
         }
     }
 
@@ -1047,14 +1216,150 @@ mod tests {
     }
 
     #[test]
-    fn a_word_fills_while_it_is_sung() {
-        let words = split_words("aaaa bbbb");
-        assert_eq!(word_fill(&words[0], 0.), 0.);
-        assert_eq!(word_fill(&words[1], 0.2), 0.);
-        let mid = (words[0].from + words[0].to) / 2.;
-        assert!((word_fill(&words[0], mid) - 0.5).abs() < 1e-5);
-        assert_eq!(word_fill(&words[0], 1.), 1.);
-        assert_eq!(word_fill(&words[1], 1.), 1.);
+    fn the_sung_window_comes_from_the_length_of_the_line() {
+        // 28 characters at 14 a second: two seconds, ending well before the next line.
+        let end = sing_window(10., &"a".repeat(28), None, 20.);
+        assert!((end - 12.).abs() < 1e-6);
+        // A very short line still sweeps instead of flashing.
+        assert_eq!(sing_window(10., "oh", None, 20.), 10. + SING_MIN);
+        // A very long line is capped: the dots own the longer silences.
+        assert_eq!(sing_window(10., &"a".repeat(300), None, 60.), 10. + SING_MAX);
+        // When the next line arrives soon the sweep ends right where it starts.
+        assert_eq!(sing_window(10., &"a".repeat(28), None, 11.), 11.);
+        // With no room at all the line is lit at once (two lines at the same time).
+        assert_eq!(sing_window(10., "oh", None, 10.), 10.);
+        // The window never runs past its limit.
+        assert!(sing_window(10., "some longer line to sing", None, 11.) <= 11.);
+    }
+
+    #[test]
+    fn real_word_times_stretch_the_window_past_the_guess() {
+        // 14 characters guess less than a second, but the voice takes three.
+        let end = sing_window(10., &"a".repeat(14), Some(13.), 20.);
+        assert!(end > 11., "{end}");
+        assert!((end - (13. + WORD_TAIL)).abs() < 1e-6);
+        // ...unless the next line is already there.
+        assert_eq!(sing_window(10., &"a".repeat(14), Some(13.), 12.), 12.);
+    }
+
+    #[test]
+    fn words_with_real_times_own_from_their_attack_to_the_next() {
+        let lines = play_lyrics::parse_lrc("[00:10.00]<00:10.00>go <00:11.00>home <00:13.00>now");
+        let rows = build_rows(&lines);
+        // Row 0 is the intro gap; row 1 the line.
+        assert_eq!(rows.len(), 2);
+        let row = &rows[1];
+        let words = &row.words;
+        assert_eq!(words.len(), 3);
+        assert_eq!(words[0].from, 0.);
+        // "home" starts a second into the window, "now" at three seconds.
+        let len = row.sing_end - row.start;
+        assert!((words[1].from - 1. / len).abs() < 1e-4, "{words:?} in {len}");
+        assert!((words[2].from - 3. / len).abs() < 1e-4, "{words:?} in {len}");
+        assert_eq!(words[2].to, 1.);
+        // Each starts where the one before ends: continuous, no jumps.
+        assert_eq!(words[0].to, words[1].from);
+        assert_eq!(words[1].to, words[2].from);
+    }
+
+    #[test]
+    fn sloppy_word_times_still_move_forward() {
+        // Two attacks at the same time and one before the line: no word goes backwards.
+        let lines = play_lyrics::parse_lrc("[00:10.00]<00:10.00>a <00:10.00>b <00:09.00>c");
+        let rows = build_rows(&lines);
+        let words = &rows[1].words;
+        assert_eq!(words.len(), 3);
+        assert!(words[0].to <= words[1].from + 1e-6);
+        assert!(words[1].to <= words[2].from + 1e-6);
+        assert!(words.iter().all(|word| (0. ..=1.).contains(&word.from)));
+    }
+
+    #[test]
+    fn mismatched_word_times_fall_back_to_the_length_guess() {
+        // The parser only keeps timed words when they match the words of the line one to one;
+        // anything else sings by length.
+        let rows = build_rows(&[line(0., "one two three")]);
+        let plain = split_words("one two three");
+        assert_eq!(rows[0].words, plain);
+        let sung = rows[0].sing_end - rows[0].start;
+        let want = ("one two three".chars().count() as f32 / SING_CPS).max(SING_MIN);
+        assert!((sung - want).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_sweep_follows_the_characters_in_order() {
+        let words = split_words("go home");
+        let chars = split_chars("go home", &words);
+        // "go home" sings 6 letters; the space between the words has no ink and rides along dim.
+        assert_eq!(chars.len(), 6);
+        assert_eq!(&"go home"[chars[0].bytes.clone()], "g");
+        assert_eq!(&"go home"[chars[5].bytes.clone()], "e");
+        // Times move forward with the text...
+        for pair in chars.windows(2) {
+            assert!(pair[0].at <= pair[1].at + 1e-6);
+        }
+        assert!(chars.first().unwrap().at > 0.);
+        assert_eq!(chars.last().unwrap().at, 1.);
+        // ...and every sung letter is covered, in order.
+        let sung: String = chars.iter().map(|ch| &"go home"[ch.bytes.clone()]).collect();
+        assert_eq!(sung, "gohome");
+        // Multibyte characters keep their byte ranges on their boundaries.
+        let words = split_words("sí tú");
+        let chars = split_chars("sí tú", &words);
+        let joined: String = chars
+            .iter()
+            .map(|ch| &"sí tú"[ch.bytes.clone()])
+            .collect();
+        assert_eq!(joined, "sítú");
+    }
+
+    #[test]
+    fn the_front_of_the_wave_melts_instead_of_cutting() {
+        // Behind the front: bright; ahead: dim; under it: between, smooth.
+        assert_eq!(char_fill(0.5, 0.5, 0.1), 1.);
+        assert_eq!(char_fill(0.5, 0.3, 0.1), 0.);
+        let mid = char_fill(0.5, 0.47, 0.1);
+        assert!(mid > 0. && mid < 1., "{mid}");
+        // It moves between two letters: a nudge of the progress is a nudge of brightness.
+        let (a, b) = (char_fill(0.5, 0.44, 0.1), char_fill(0.5, 0.46, 0.1));
+        assert!(b > a && b - a < 0.5, "{a} {b}");
+        // A one-word line ramps as a whole instead of flipping at once.
+        assert_eq!(wave_edge("oh"), WAVE_EDGE_CHARS / 2.);
+        assert!(wave_edge(&"a".repeat(40)) < 0.06);
+    }
+
+    #[test]
+    fn the_sweep_stays_lit_once_the_singing_is_over() {
+        let rows = build_rows(&[line(10., "a short line"), line(30., "later")]);
+        // Row 0 is the intro gap; row 1 the line, whose singing ends before its row does.
+        let row = &rows[1];
+        assert!(row.sing_end < row.end);
+        assert_eq!(sing_progress(row, 9.), 0.);
+        assert!(sing_progress(row, (row.start + row.sing_end) / 2.) > 0.);
+        assert!(sing_progress(row, (row.start + row.sing_end) / 2.) < 1.);
+        assert_eq!(sing_progress(row, row.sing_end), 1.);
+        assert_eq!(sing_progress(row, row.sing_end + 5.), 1., "until the song moves on");
+        // A line with no room sings at once, never backwards.
+        let rows = build_rows(&[line(10., "a"), line(10., "b")]);
+        assert_eq!(sing_progress(&rows[0], 10.), 1.);
+    }
+
+    #[test]
+    fn the_fill_never_goes_back_while_the_line_sings() {
+        let mut fill = Fill::default();
+        // The clock shivers a frame backwards: the front holds.
+        assert_eq!(fill.update(Some(0), 10.0, 0.5), 0.5);
+        assert_eq!(fill.update(Some(0), 10.1, 0.55), 0.55);
+        assert_eq!(fill.update(Some(0), 10.08, 0.54), 0.55, "a shiver is not a step back");
+        // Pausing freezes it where it was.
+        assert_eq!(fill.update(Some(0), 10.08, 0.55), 0.55);
+        // The song moves on: a new line starts its own sweep.
+        assert_eq!(fill.update(Some(1), 12.0, 0.05), 0.05);
+        // A seek backwards snaps to where the song is.
+        assert_eq!(fill.update(Some(1), 12.5, 0.4), 0.4);
+        assert_eq!(fill.update(Some(1), 11.0, 0.1), 0.1, "the hand jumped back");
+        // And the loop of the demo (back to zero) starts over too.
+        assert_eq!(fill.update(Some(1), 0.0, 0.0), 0.0);
     }
 
     #[test]
@@ -1155,17 +1460,17 @@ mod tests {
     }
 
     #[test]
-    fn the_paint_steps_are_a_thirtieth_of_a_second() {
-        assert_eq!(quantize_time(1.0, 30.), 1.0);
-        assert!((quantize_time(1.02, 30.) - 1. - 0.).abs() < 1e-5, "inside the step it stays");
-        assert!((quantize_time(1.04, 30.) - 31. / 30.).abs() < 1e-5);
-        let wait = until_next_step(1.02, 30.);
-        assert!(wait > 0.004 && wait <= 1. / 30.);
+    fn the_paint_steps_are_a_sixtieth_of_a_second() {
+        assert_eq!(quantize_time(1.0, 60.), 1.0);
+        assert!((quantize_time(1.02, 60.) - 61. / 60.).abs() < 1e-5, "it stays inside the step");
+        assert!((quantize_time(1.04, 60.) - 62. / 60.).abs() < 1e-5);
+        let wait = until_next_step(1.02, 60.);
+        assert!(wait > 0.004 && wait <= 1. / 60.);
         // A timer set for it lands in the next step.
-        assert!(quantize_time(1.02 + wait + 0.0005, 30.) > quantize_time(1.02, 30.));
+        assert!(quantize_time(1.02 + wait + 0.0005, 60.) > quantize_time(1.02, 60.));
         // On the edge it waits a whole step (and never a zero that would spin).
-        assert!(until_next_step(1.0, 30.) > 0.03);
-        assert!(until_next_step(1. + 1. / 30. - 1e-6, 30.) >= 0.004);
+        assert!(until_next_step(1.0, 60.) > 0.015);
+        assert!(until_next_step(1. + 1. / 60. - 1e-6, 60.) >= 0.004);
     }
 
     #[test]

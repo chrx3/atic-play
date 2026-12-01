@@ -119,11 +119,13 @@ tocar el mouse:
 - `ATIC_PLAY_PLAY=1`: empieza a sonar al abrir uno de esos estados.
 - `ATIC_PLAY_THEME=light|dark` y `ATIC_PLAY_SIZE=<ancho>x<alto>`.
 - `ATIC_PLAY_SOURCE=fake` para datos de prueba; `ATIC_PLAY_ANONYMOUS=1` para no usar la sesión.
-- `ATIC_PLAY_LYRICS_DEMO=1|long|longtitle|plain`: con `ATIC_PLAY_OPEN=lyrics`, la letra sale de una prueba y no
+- `ATIC_PLAY_LYRICS_DEMO=1|long|longtitle|wave|plain`: con `ATIC_PLAY_OPEN=lyrics`, la letra sale de una prueba y no
   de LRCLIB, y un reloj simulado la reproduce en bucle (sin red y sin sonido): `1` es la fixture
   `sample.lrc` de `play-lyrics`, `long` una canción más larga (intro, estrofas, un renglón que se
   parte y un tramo instrumental), `longtitle` lo mismo con una canción de título, artista y álbum larguísimos y
-  una insignia de calidad (para ver cómo caben los textos) y `plain` texto sin tiempos. `ATIC_PLAY_LYRICS_AT=<segundos>` elige
+  una insignia de calidad (para ver cómo caben los textos), `wave` líneas largas que se parten y una con
+  tiempos por palabra (para mirar la ola del barrido; con `ATIC_PLAY_SLOW` el reloj demo también va lento)
+  y `plain` texto sin tiempos. `ATIC_PLAY_LYRICS_AT=<segundos>` elige
   dónde empieza y `ATIC_PLAY_LYRICS_PAUSED=1` la deja en pausa.
 - `ATIC_PLAY_SEED_COLOR=#rrggbb`: el color del que sale el tema, sea cual sea la portada, para ver la app con
   una portada verde, roja o azul (en claro y oscuro con `ATIC_PLAY_THEME`).

@@ -78,18 +78,24 @@ pub enum LyricsDemo {
     /// Like [`LyricsDemo::Long`], on a song whose title, artist and album are very long, with a
     /// quality badge: for looking at how long texts fit.
     LongTitle,
+    /// Long lines that wrap and one line with word-level times: for watching the sung wave in
+    /// slow motion (`ATIC_PLAY_SLOW` also slows the demo clock). Offline, like the rest.
+    Wave,
     /// Text without times.
     Plain,
 }
 
-/// `ATIC_PLAY_LYRICS_DEMO=1|long|longtitle|plain`: the lyrics of the "lyrics" state come from here and not
-/// from LRCLIB, and a simulated clock plays them (looping), so the lyrics screen can be reviewed
-/// and captured offline. It is meant for `ATIC_PLAY_OPEN=lyrics`.
+/// `ATIC_PLAY_LYRICS_DEMO=1|long|longtitle|wave|plain`: the lyrics of the "lyrics" state come
+/// from here and not from LRCLIB, and a simulated clock plays them (looping), so the lyrics
+/// screen can be reviewed and captured offline. It is meant for `ATIC_PLAY_OPEN=lyrics`.
 pub fn lyrics_demo() -> Option<LyricsDemo> {
     let value = std::env::var("ATIC_PLAY_LYRICS_DEMO").ok()?;
     let demo = parse_lyrics_demo(&value);
     if demo.is_none() && !value.trim().is_empty() && value.trim() != "0" {
-        log::warn!("ATIC_PLAY_LYRICS_DEMO «{}» is not 1, long, longtitle or plain", value.trim());
+        log::warn!(
+            "ATIC_PLAY_LYRICS_DEMO «{}» is not 1, long, longtitle, wave or plain",
+            value.trim()
+        );
     }
     demo
 }
@@ -100,6 +106,7 @@ pub fn parse_lyrics_demo(value: &str) -> Option<LyricsDemo> {
         "1" | "sample" => Some(LyricsDemo::Sample),
         "long" => Some(LyricsDemo::Long),
         "longtitle" => Some(LyricsDemo::LongTitle),
+        "wave" => Some(LyricsDemo::Wave),
         "plain" => Some(LyricsDemo::Plain),
         _ => None,
     }
@@ -139,6 +146,13 @@ pub fn lyrics_demo_start() -> f32 {
 /// `ATIC_PLAY_LYRICS_PAUSED=1`: the demo starts paused (the simulated clock stands still).
 pub fn lyrics_demo_paused() -> bool {
     std::env::var("ATIC_PLAY_LYRICS_PAUSED").is_ok_and(|value| value == "1")
+}
+
+/// How fast the demo clock of [`lyrics_demo`] runs: at full speed, or slowed down together
+/// with the animations when `ATIC_PLAY_SLOW` asks for slow motion, so the wave can be watched
+/// letter by letter.
+pub fn lyrics_demo_speed() -> f32 {
+    slow_motion().map_or(1., |factor| 1. / factor)
 }
 
 /// `ATIC_PLAY_SLOW=<factor>`: every animation of the app runs that many times slower (2 to 20),
@@ -437,6 +451,7 @@ mod tests {
         assert_eq!(parse_lyrics_demo("1"), Some(LyricsDemo::Sample));
         assert_eq!(parse_lyrics_demo(" Long "), Some(LyricsDemo::Long));
         assert_eq!(parse_lyrics_demo("plain"), Some(LyricsDemo::Plain));
+        assert_eq!(parse_lyrics_demo("wave"), Some(LyricsDemo::Wave));
         assert_eq!(parse_lyrics_demo("LongTitle"), Some(LyricsDemo::LongTitle));
         assert_eq!(parse_lyrics_demo("0"), None);
         assert_eq!(parse_lyrics_demo(""), None);

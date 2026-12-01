@@ -1491,6 +1491,9 @@ impl Model {
             dev::LyricsDemo::Long | dev::LyricsDemo::LongTitle => {
                 play_lyrics::Lyrics::Synced(play_lyrics::parse_lrc(include_str!("demo-lyrics.lrc")))
             }
+            dev::LyricsDemo::Wave => {
+                play_lyrics::Lyrics::Synced(play_lyrics::parse_lrc(include_str!("demo-wave.lrc")))
+            }
             dev::LyricsDemo::Plain => play_lyrics::Lyrics::Plain(
                 include_str!("demo-lyrics.lrc")
                     .lines()
@@ -1527,12 +1530,14 @@ impl Model {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let mut last = Instant::now();
+            // With slow motion the clock crawls too, so the wave can be watched letter by letter.
+            let speed = dev::lyrics_demo_speed();
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(80))
                     .await;
                 let now = Instant::now();
-                let elapsed = now.duration_since(last).as_secs_f32();
+                let elapsed = now.duration_since(last).as_secs_f32() * speed;
                 last = now;
                 let alive = this.update(cx, |model, cx| {
                     if !model.playing {
@@ -2335,6 +2340,7 @@ mod tests {
         Line {
             start: Duration::from_secs(secs),
             text: format!("line {secs}"),
+            words: Vec::new(),
         }
     }
 

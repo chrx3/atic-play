@@ -13,6 +13,19 @@ use std::time::Duration;
 pub struct Line {
     pub start: Duration,
     pub text: String,
+    /// When the LRC carries word-level tags (`<mm:ss.xx>`, the "enhanced" format), the words
+    /// of [`Line::text`] with the moment each one starts (absolute, with `[offset]` applied).
+    /// Empty for plain LRC: the app then guesses the timing from the length of the line.
+    pub words: Vec<WordTiming>,
+}
+
+/// One word of an enhanced-LRC line: when it starts to be sung.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordTiming {
+    /// Absolute time since the start of the song.
+    pub start: Duration,
+    /// The word as sung (no surrounding whitespace).
+    pub text: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,14 +94,17 @@ mod tests {
             Line {
                 start: Duration::from_secs(1),
                 text: "First".to_string(),
+                words: Vec::new(),
             },
             Line {
                 start: Duration::from_secs(5),
                 text: "Second".to_string(),
+                words: Vec::new(),
             },
             Line {
                 start: Duration::from_secs(9),
                 text: "Third".to_string(),
+                words: Vec::new(),
             },
         ])
     }

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use crate::Line;
+use crate::{Line, WordTiming};
 
 /// Parses LRC text into lines sorted by `start`.
 pub(crate) fn parse(text: &str) -> Vec<Line> {
@@ -33,12 +33,13 @@ pub(crate) fn parse(text: &str) -> Vec<Line> {
             continue; // metadata or a line without time: nothing to sing.
         }
 
-        let content = strip_word_tags(rest);
-        let content = content.trim();
+        let content = rest;
         for ms in stamps {
+            let at = Duration::from_millis(shift(ms, offset));
             lines.push(Line {
-                start: Duration::from_millis(shift(ms, offset)),
-                text: content.to_string(),
+                start: at,
+                text: plain_text(content),
+                words: word_timings(content, ms, offset),
             });
         }
     }
@@ -116,6 +117,84 @@ fn timestamp_ms(inner: &str) -> Option<u64> {
     };
 
     Some(((hours * 60 + minutes) * 60 + whole) * 1000 + millis)
+}
+
+/// The line as the listener reads it: the word tags of the enhanced LRC (`<00:12.00>`) are
+/// not words, so they go away and what is left is trimmed.
+fn plain_text(text: &str) -> String {
+    strip_word_tags(text).trim().to_string()
+}
+
+/// When each word of an enhanced-LRC line (`<mm:ss.xx>word`) starts, absolute since the song
+/// began (with `[offset]` applied). The word tags of a repeated line (`[t1][t2]words`) belong
+/// to its first time tag; the other copies carry the same words shifted by their own start.
+fn word_timings(text: &str, line_ms: u64, offset: i64) -> Vec<WordTiming> {
+    // The pieces of the line: the text before the first tag (usually empty, sung with the
+    // line) and one piece per word tag.
+    let mut pieces: Vec<(Option<u64>, &str)> = Vec::new();
+    let mut rest = text;
+    let mut head = Some(0);
+    while let Some(start) = rest.find('<') {
+        let Some(close) = rest[start..].find('>') else {
+            break;
+        };
+        let close = start + close;
+        if timestamp_ms(&rest[start + 1..close]).is_none() {
+            // Not a time tag (`<3` in "a <3 b"): plain text, keep looking past it.
+            rest = &rest[close + 1..];
+            continue;
+        }
+        if let Some(from) = head.take() {
+            pieces.push((None, &text[from..text.len() - rest.len() + start]));
+        }
+        let ms = timestamp_ms(&rest[start + 1..close]).unwrap_or(0);
+        let after = close + 1;
+        let tail = rest[after..]
+            .find('<')
+            .map(|next| after + next)
+            .unwrap_or(rest.len());
+        pieces.push((Some(ms), &rest[after..tail]));
+        rest = &rest[tail..];
+        head = None;
+    }
+    if pieces.is_empty() {
+        return Vec::new(); // plain LRC: no word tags.
+    }
+    // The tags belong to the first time tag of a repeated line (`[t1][t2]words`): any other
+    // copy shifts them by its own start. Times before the line starts (a tag the writer meant
+    // relative, or a stray one) sing with the line instead of going negative.
+    let min_tag = pieces
+        .iter()
+        .filter_map(|(ms, _)| *ms)
+        .min()
+        .unwrap_or(line_ms);
+    let max_tag = pieces
+        .iter()
+        .filter_map(|(ms, _)| *ms)
+        .max()
+        .unwrap_or(line_ms);
+    let shift_by = if line_ms > max_tag {
+        line_ms - min_tag
+    } else {
+        0
+    };
+    let mut words = Vec::new();
+    for (at, piece) in pieces {
+        let at = match at {
+            Some(at) if shift_by > 0 => at + shift_by,
+            Some(at) => at.max(line_ms),
+            // Text before the first tag (usually nothing) is sung with the line.
+            None => line_ms,
+        };
+        let start = Duration::from_millis(shift(at, offset));
+        for word in piece.split_whitespace() {
+            words.push(WordTiming {
+                start,
+                text: word.to_string(),
+            });
+        }
+    }
+    words
 }
 
 /// Removes the word-level tags of the enhanced LRC: `<00:12.00>`.
@@ -210,6 +289,83 @@ mod tests {
     fn drops_the_word_tags_of_enhanced_lrc() {
         let lines = parse("[00:12.00]<00:12.00>Hello <00:12.50>world");
         assert_eq!(lines[0].text, "Hello world");
+    }
+
+    #[test]
+    fn enhanced_lrc_keeps_when_each_word_starts() {
+        let lines = parse("[00:12.00]<00:12.00>Hello <00:12.50>world");
+        assert_eq!(lines.len(), 1);
+        let words = &lines[0].words;
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "Hello");
+        assert_eq!(words[0].start, secs(12_000));
+        assert_eq!(words[1].text, "world");
+        assert_eq!(words[1].start, secs(12_500));
+    }
+
+    #[test]
+    fn plain_lines_carry_no_word_times() {
+        let lines = parse("[00:12.00]Hello world\n[00:15.00]Again");
+        assert!(lines.iter().all(|line| line.words.is_empty()));
+    }
+
+    #[test]
+    fn word_tags_before_the_line_start_sing_with_it() {
+        // A stray tag the writer meant relative to the line: it must not go negative.
+        let lines = parse("[00:12.00]<00:11.00>Hello <00:12.50>world");
+        let words = &lines[0].words;
+        assert_eq!(words[0].start, secs(12_000));
+        assert_eq!(words[1].start, secs(12_500));
+    }
+
+    #[test]
+    fn a_repeated_line_shifts_the_word_times_to_each_start() {
+        let lines = parse("[00:12.00][00:20.00]<00:12.00>Hello <00:12.50>world");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].words[1].start, secs(12_500));
+        assert_eq!(lines[1].start, secs(20_000));
+        assert_eq!(lines[1].words[0].start, secs(20_000));
+        assert_eq!(lines[1].words[1].start, secs(20_500));
+    }
+
+    #[test]
+    fn the_offset_moves_the_word_times_too() {
+        let lines = parse("[offset:+500]\n[00:10.00]<00:10.00>Hi <00:10.50>there");
+        assert_eq!(lines[0].start, secs(9_500));
+        assert_eq!(lines[0].words[0].start, secs(9_500));
+        assert_eq!(lines[0].words[1].start, secs(10_000));
+    }
+
+    #[test]
+    fn angle_brackets_that_are_not_tags_stay_plain() {
+        // `<3 b <00:12.50>` is one literal chunk for the text, so no word can be timed in it.
+        let lines = parse("[00:12.00]a <3 b <00:12.50>c");
+        assert_eq!(lines[0].text, "a <3 b <00:12.50>c");
+        assert!(lines[0].words.is_empty());
+    }
+
+    #[test]
+    fn reads_the_enhanced_fixture() {
+        let lines = parse(include_str!("../tests/fixtures/enhanced.lrc"));
+        assert_eq!(lines.len(), 4);
+        // Metadata is ignored; the first line carries three word times.
+        assert_eq!(lines[0].text, "Esta noche canta");
+        assert_eq!(
+            lines[0]
+                .words
+                .iter()
+                .map(|word| word.text.as_str())
+                .collect::<Vec<_>>(),
+            ["Esta", "noche", "canta"]
+        );
+        assert_eq!(lines[0].words[0].start, secs(1_000));
+        assert_eq!(lines[0].words[2].start, secs(2_100));
+        // A plain line between enhanced ones carries no word times.
+        assert_eq!(lines[2].text, "Una línea sin marcas por palabra");
+        assert!(lines[2].words.is_empty());
+        // A single word is timed too.
+        assert_eq!(lines[3].words.len(), 1);
+        assert_eq!(lines[3].words[0].text, "Oh");
     }
 
     #[test]

@@ -30,9 +30,9 @@ use crate::covers::CoverCache;
 use crate::ellipsis;
 use crate::icons::icon;
 use crate::lyrics_view::{
-    Flow, Kind, NEXT_OPACITY, PAINT_HZ, Row, Type, active_row, anchor_for, breath, build_rows,
-    dot_fill, extrapolate, followed_position, paints_by_itself, quantize_time,
-    row_progress, stack, until_next_step, word_fill,
+    Fill, Flow, Kind, NEXT_OPACITY, PAINT_HZ, Row, Type, active_row, anchor_for, breath, build_rows,
+    char_fill, dot_fill, extrapolate, followed_position, paints_by_itself, quantize_time,
+    row_progress, sing_progress, split_chars, stack, until_next_step, wave_edge,
 };
 use crate::model::{Clock, LyricsState, Model, RepeatMode};
 use crate::motion::{CALM, CALM_SECS, CALM_SPLIT, calm_ease};
@@ -512,6 +512,8 @@ struct LyricsScreen {
     focus: HashMap<usize, FocusHandle>,
     /// The line that was just clicked, and when (in animation time), for its flash.
     flash: Option<(usize, f32)>,
+    /// The sweep of the active line, kept monotonic while it sings (see [`Fill`).
+    fill: Fill,
     /// When the lyrics were last drawn, to know when they come back after being away.
     last_frame: f32,
     /// Whether a task is waiting for the user to stop scrolling.
@@ -530,6 +532,7 @@ impl LyricsScreen {
             geometry: None,
             focus: HashMap::new(),
             flash: None,
+            fill: Fill::default(),
             last_frame: 0.,
             watching: false,
             ticking: false,
@@ -988,7 +991,7 @@ impl NowPlaying {
 
         let visible = screen.flow.visible(now, typ.line_height * 2.);
         let credit_y = screen.flow.credit_y(now);
-        // A transition or a flash needs a frame after frame. The fill of the words and the
+        // A transition or a flash needs a frame after frame. The sweep of the words and the
         // breath of the dots only need a step now and then, and nothing at all once the line is
         // all lit or the song is paused.
         let moving = screen.flow.is_animating() || screen.flash.is_some();
@@ -997,8 +1000,20 @@ impl NowPlaying {
             && !reduced
             && paints_by_itself(screen.flow.rows(), active, position))
         .then(|| until_next_step(position, PAINT_HZ));
-        // What the song's position paints changes in steps of 1/30 s, which is as fast as it is seen.
+        // What the song's position paints changes in steps of 1/60 s, which is as fast as it is seen.
         let paint_position = quantize_time(position, PAINT_HZ);
+        // The sweep of the active line, monotonic while it sings: pausing freezes it where it
+        // was, and a seek backwards snaps it to where the song is.
+        let progress = {
+            let rows = screen.flow.rows();
+            let target = active
+                .and_then(|index| rows.get(index))
+                .map_or(0., |row| match row.kind {
+                    Kind::Line => sing_progress(row, paint_position),
+                    Kind::Gap => row_progress(row, paint_position),
+                });
+            screen.fill.update(active, paint_position, target)
+        };
         let LyricsScreen {
             flow, focus, flash, ..
         } = screen;
@@ -1057,23 +1072,22 @@ impl NowPlaying {
             // the shaped lines are reused from one frame to the next.
             let size = ((typ.size * shown.scale) * 4.).ceil() / 4.;
             let k = size / typ.size;
-            let sung = is_active && !row.words.is_empty();
+            // With reduced motion the active line shows at full brightness at once, with no sweep.
+            let sung = is_active && !row.words.is_empty() && !reduced;
             // Words not sung yet stay at the level of the next line; the sung ones take the
             // row's own, which is what it grows to. When the row is still dim, both are one.
             let unsung = shown.opacity.min(NEXT_OPACITY);
             let text: AnyElement = if sung {
-                let progress = row_progress(row, paint_position);
-                let highlights = row
-                    .words
+                // The wave: every letter melts from dim to bright as the front passes it, a
+                // couple of letters wide, in reading order across wrapped lines.
+                let edge = wave_edge(&row.text);
+                let highlights = split_chars(&row.text, &row.words)
                     .iter()
-                    .map(|word| {
-                        let mut fill = word_fill(word, progress);
-                        if reduced {
-                            fill = f32::from(fill >= 0.5);
-                        }
-                        let level = unsung + (shown.opacity - unsung) * fill;
+                    .map(|letter| {
+                        let bright = char_fill(letter.at, progress, edge);
+                        let level = unsung + (shown.opacity - unsung) * bright;
                         (
-                            word.bytes.clone(),
+                            letter.bytes.clone(),
                             HighlightStyle {
                                 color: Some(alpha(s.on_surface, level)),
                                 ..Default::default()
