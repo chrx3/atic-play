@@ -180,9 +180,11 @@ impl Render for MiniPlayer {
                     .flex_1()
                     .child(
                         div()
+                            .id("mini-title-text")
                             .type_style(TITLE_MEDIUM)
                             .text_size(px(14.))
-                            .child(ellipsis::ellipsis(title)),
+                            .tooltip(Tooltip::text(title.clone()))
+                            .child(ellipsis::carousel("mini-title", title).fade(s.surface_container_high)),
                     )
                     .child(
                         div()
@@ -1313,7 +1315,7 @@ impl Render for NowPlaying {
                     .min_w_0()
                     .type_emphasized(HEADLINE_SMALL)
                     .tooltip(Tooltip::text(title.clone()))
-                    .child(ellipsis::ellipsis(title)),
+                    .child(ellipsis::carousel("now-title", title).fade(sheet_surface(&s))),
             )
             .child(
                 div()
@@ -1330,7 +1332,7 @@ impl Render for NowPlaying {
                             .type_style(BODY_MEDIUM)
                             .text_color(s.on_surface_variant)
                             .tooltip(Tooltip::text(subtitle.clone()))
-                            .child(ellipsis::ellipsis(subtitle)),
+                            .child(ellipsis::carousel("now-subtitle", subtitle).fade(sheet_surface(&s))),
                     )
                     .children(
                         badge
