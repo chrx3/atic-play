@@ -5227,6 +5227,7 @@ name = "play-scrobble"
 version = "0.1.0"
 dependencies = [
  "log",
+ "md5",
  "play-provider",
  "serde",
  "serde_json",

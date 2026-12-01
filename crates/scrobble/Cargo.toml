@@ -13,3 +13,5 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+# MD5 is mandated by the Last.fm call signature (`md5(params + secret)`).
+md5 = "0.8"
