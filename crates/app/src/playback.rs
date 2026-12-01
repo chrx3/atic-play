@@ -183,10 +183,10 @@ pub fn classify_handover(
 /// Otherwise the first occurrence, for a queue that changed without invalidating the preload
 /// (which should not happen: every edit drops it).
 pub fn handover_remove_index(stored: Option<usize>, items: &[Track], id: &str) -> Option<usize> {
-    if let Some(at) = stored {
-        if items.get(at).is_some_and(|track| track.id == id) {
-            return Some(at);
-        }
+    if let Some(at) = stored
+        && items.get(at).is_some_and(|track| track.id == id)
+    {
+        return Some(at);
     }
     items.iter().position(|track| track.id == id)
 }

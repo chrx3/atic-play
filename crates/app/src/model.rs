@@ -2097,12 +2097,11 @@ impl Model {
             this.update(cx, |model, _| {
                 model.scrobbler = Some(Scrobbler::start(config, dir));
                 model.refresh_scrobble_queue();
-                if preserve {
-                    if let Some(info) = model.scrobble_info() {
-                        if let Some(scrobbler) = &model.scrobbler {
-                            scrobbler.now_playing(info);
-                        }
-                    }
+                if preserve
+                    && let (Some(info), Some(scrobbler)) =
+                        (model.scrobble_info(), model.scrobbler.as_ref())
+                {
+                    scrobbler.now_playing(info);
                 }
             })
             .ok();
