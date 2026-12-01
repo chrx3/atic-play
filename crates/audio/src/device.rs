@@ -112,6 +112,7 @@ fn build_stream(
     let data_shared = Arc::clone(shared);
     let error_shared = Arc::clone(shared);
     let mut ramp = dsp::Ramp::fixed(0.0);
+    let mut eq = crate::eq::EqProcessor::new(config.sample_rate().0, channels);
 
     let stream = device
         .build_output_stream::<f32, _, _>(
@@ -124,6 +125,10 @@ fn build_stream(
                 // below only moves the clock under its own lock: the callback never wakes
                 // anyone while holding a lock.
                 let count = data_shared.queue.take_into(out, channels);
+
+                // The equalizer glides towards its settings (plain atomics, no locks); the
+                // bypass leaves the buffer untouched, bit for bit.
+                eq.process(out, &data_shared.eq_snapshot());
 
                 // Apply the volume with a short ramp so there are no clicks, and keep the peaks
                 // under full scale with the soft limiter.

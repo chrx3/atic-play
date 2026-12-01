@@ -37,6 +37,10 @@
 //! * **Speed**: with [`Player::set_speed`] (0.5..=2.0, varispeed by default, or pitch-preserving
 //!   with [`Player::set_preserve_pitch`]) the tempo changes and the clock counts song time.
 //!
+//! * **Equalizer**: with [`Player::set_eq`] a ten-band graphic equalizer (peaking biquads in
+//!   cascade, 31.5 Hz to 16 kHz) shapes the sound in the device callback, gliding towards new
+//!   settings instead of clicking. [`EqSettings::preset`] offers the usual curves.
+//!
 //! None of the public methods block: the work happens on those threads and the results come back
 //! as [`Event`]s.
 //!
@@ -65,10 +69,14 @@ mod decode;
 mod device;
 mod dsp;
 mod engine;
+mod eq;
 mod http;
 mod position;
 mod queue;
 mod state;
+
+/// The center of each equalizer band, in Hz (one octave apart).
+pub use eq::BAND_FREQUENCIES as EQ_BAND_FREQUENCIES;
 
 #[cfg(test)]
 mod formats_tests;
@@ -120,6 +128,102 @@ pub struct TrackOptions {
 enum Track {
     Http { source: Source, peak: Option<f32> },
     File { path: PathBuf, options: TrackOptions },
+}
+
+/// A ten-band graphic equalizer setting: peaking bands in cascade, 31.5 Hz to 16 kHz (see
+/// [`EQ_BAND_FREQUENCIES`]).
+///
+/// Applied in the device callback, so it follows device and rate changes on its own. New
+/// settings glide in over about 25 ms: no clicks when toggling or moving sliders.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EqSettings {
+    /// Whether the equalizer shapes the sound. Off passes the audio bit for bit.
+    pub enabled: bool,
+    /// Overall gain in dB (±12), applied with the bands.
+    pub preamp_db: f32,
+    /// Gain of each band in dB (±12), from 31.5 Hz to 16 kHz.
+    pub bands: [f32; 10],
+    /// When on, the peak of the equalized curve (plus preamp) is compensated, so a boost never
+    /// pushes the audio into the limiter: what you hear is the curve, not clipping.
+    pub auto_headroom: bool,
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        EqSettings { enabled: false, preamp_db: 0.0, bands: [0.0; 10], auto_headroom: true }
+    }
+}
+
+/// The usual equalizer curves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EqPreset {
+    /// Everything flat (still enabled, so the app can show it as on).
+    Flat,
+    /// Lows up.
+    Bass,
+    /// Highs up.
+    Treble,
+    /// Presence for speech and sung voice.
+    Vocal,
+    /// The smile of rock: lows and highs up, mids back.
+    Rock,
+    /// Lows and highs up with the upper mids held.
+    Electronic,
+    /// A gentle smile, restrained.
+    Classical,
+    /// A soft lift across the mids.
+    Acoustic,
+}
+
+impl EqSettings {
+    /// The settings of a preset (enabled, with headroom compensation). Gains in dB per band,
+    /// from 31.5 Hz to 16 kHz:
+    ///
+    /// * Flat: everything 0.
+    /// * Bass: `[5, 6, 5, 3, 1, 0, 0, 0, 0, 0]`.
+    /// * Treble: `[0, 0, 0, 0, 0, 0, 2, 4, 5, 6]`.
+    /// * Vocal: `[-2, -1, 0, 2, 4, 4, 3, 1, 0, -1]`.
+    /// * Rock: `[5, 4, 3, 1, 0, 0, 2, 4, 5, 5]`.
+    /// * Electronic: `[6, 5, 2, 0, 0, 0, 0, 2, 4, 6]`.
+    /// * Classical: `[3, 2, 0, 0, 0, 0, 0, 1, 3, 4]`.
+    /// * Acoustic: `[0, 1, 2, 3, 2, 2, 3, 2, 1, 0]`.
+    pub fn preset(preset: EqPreset) -> Self {
+        let bands = match preset {
+            EqPreset::Flat => [0.0; 10],
+            EqPreset::Bass => [5.0, 6.0, 5.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            EqPreset::Treble => [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 5.0, 6.0],
+            EqPreset::Vocal => [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0],
+            EqPreset::Rock => [5.0, 4.0, 3.0, 1.0, 0.0, 0.0, 2.0, 4.0, 5.0, 5.0],
+            EqPreset::Electronic => [6.0, 5.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 4.0, 6.0],
+            EqPreset::Classical => [3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 3.0, 4.0],
+            EqPreset::Acoustic => [0.0, 1.0, 2.0, 3.0, 2.0, 2.0, 3.0, 2.0, 1.0, 0.0],
+        };
+        EqSettings { enabled: true, preamp_db: 0.0, bands, auto_headroom: true }
+    }
+
+    /// Clamps the preamp and every band to ±12 dB and turns nonsense into silence-safe values.
+    /// [`Player::set_eq`] stores the sanitized copy.
+    pub fn sanitized(self) -> Self {
+        let clean = |db: f32| {
+            if db.is_nan() {
+                0.0
+            } else if db.is_infinite() {
+                eq::MAX_DB.copysign(db)
+            } else {
+                db.clamp(-eq::MAX_DB, eq::MAX_DB)
+            }
+        };
+        let mut bands = self.bands;
+        for band in bands.iter_mut() {
+            *band = clean(*band);
+        }
+        EqSettings {
+            enabled: self.enabled,
+            preamp_db: clean(self.preamp_db),
+            bands,
+            auto_headroom: self.auto_headroom,
+        }
+    }
 }
 
 /// A preloaded track taking over: what the app reads with [`Player::take_track_change`].
@@ -294,6 +398,14 @@ struct Shared {
     preserve_pitch: AtomicBool,
     /// Crossfade between preloaded tracks, in milliseconds (0 = gapless only).
     crossfade_ms: AtomicU32,
+    /// Whether the equalizer shapes the sound.
+    eq_enabled: AtomicBool,
+    /// The preamp of the equalizer, in dB, as f32 bits.
+    eq_preamp: AtomicU32,
+    /// The gain of each equalizer band, in dB, as f32 bits.
+    eq_bands: [AtomicU32; 10],
+    /// Whether the equalizer compensates its own positive peak.
+    eq_auto_headroom: AtomicBool,
 }
 
 impl Shared {
@@ -321,6 +433,10 @@ impl Shared {
             speed: AtomicU32::new(1.0f32.to_bits()),
             preserve_pitch: AtomicBool::new(false),
             crossfade_ms: AtomicU32::new(0),
+            eq_enabled: AtomicBool::new(false),
+            eq_preamp: AtomicU32::new(0.0f32.to_bits()),
+            eq_bands: std::array::from_fn(|_| AtomicU32::new(0.0f32.to_bits())),
+            eq_auto_headroom: AtomicBool::new(true),
         }
     }
 
@@ -577,6 +693,44 @@ impl Shared {
         let capped = crossfade.min(MAX_CROSSFADE);
         self.crossfade_ms.store(capped.as_millis() as u32, Ordering::Relaxed);
     }
+
+    /// The equalizer the callback should apply. Plain values, no locks: the callback owns its
+    /// processor and glides towards these.
+    fn eq_snapshot(&self) -> eq::EqSnapshot {
+        let mut bands = [0.0f32; 10];
+        for (slot, band) in bands.iter_mut().zip(&self.eq_bands) {
+            *slot = f32::from_bits(band.load(Ordering::Relaxed));
+        }
+        eq::EqSnapshot {
+            enabled: self.eq_enabled.load(Ordering::Relaxed),
+            preamp_db: f32::from_bits(self.eq_preamp.load(Ordering::Relaxed)),
+            bands,
+            auto_headroom: self.eq_auto_headroom.load(Ordering::Relaxed),
+        }
+    }
+
+    fn set_eq(&self, eq: EqSettings) {
+        let eq = eq.sanitized();
+        for (band, &gain) in self.eq_bands.iter().zip(eq.bands.iter()) {
+            band.store(gain.to_bits(), Ordering::Relaxed);
+        }
+        self.eq_preamp.store(eq.preamp_db.to_bits(), Ordering::Relaxed);
+        self.eq_auto_headroom.store(eq.auto_headroom, Ordering::Relaxed);
+        self.eq_enabled.store(eq.enabled, Ordering::Relaxed);
+    }
+
+    fn eq_settings(&self) -> EqSettings {
+        let mut bands = [0.0f32; 10];
+        for (slot, band) in bands.iter_mut().zip(&self.eq_bands) {
+            *slot = f32::from_bits(band.load(Ordering::Relaxed));
+        }
+        EqSettings {
+            enabled: self.eq_enabled.load(Ordering::Relaxed),
+            preamp_db: f32::from_bits(self.eq_preamp.load(Ordering::Relaxed)),
+            bands,
+            auto_headroom: self.eq_auto_headroom.load(Ordering::Relaxed),
+        }
+    }
 }
 
 impl Player {
@@ -778,6 +932,21 @@ impl Player {
         self.shared.preserve_pitch()
     }
 
+    /// A ten-band graphic equalizer (peaking bands, 31.5 Hz to 16 kHz). The callback applies it,
+    /// gliding towards new settings over about 25 ms, so toggling or moving sliders never
+    /// clicks. Off passes the audio bit for bit. Persist the settings in the app and restore
+    /// them with this on every start (and keep them across tracks: they belong to the output,
+    /// not to the song). The device or rate may change underneath: the engine retunes the
+    /// filters on its own.
+    pub fn set_eq(&self, eq: EqSettings) {
+        self.shared.set_eq(eq);
+    }
+
+    /// The equalizer settings (what [`Player::set_eq`] stored, sanitized).
+    pub fn eq_settings(&self) -> EqSettings {
+        self.shared.eq_settings()
+    }
+
     /// 0.0 ..= 1.0.
     pub fn set_volume(&self, volume: f32) {
         self.shared.set_volume(volume);
@@ -922,6 +1091,49 @@ mod tests {
         assert!((shared.target_gain() - 0.25).abs() < 1e-6);
         shared.set_normalization(-6.0, None);
         assert!((shared.target_gain() - 0.5 * 0.501_187).abs() < 1e-5);
+    }
+
+    #[test]
+    fn eq_presets_are_enabled_sane_and_bounded() {
+        for preset in [
+            EqPreset::Flat,
+            EqPreset::Bass,
+            EqPreset::Treble,
+            EqPreset::Vocal,
+            EqPreset::Rock,
+            EqPreset::Electronic,
+            EqPreset::Classical,
+            EqPreset::Acoustic,
+        ] {
+            let eq = EqSettings::preset(preset);
+            assert!(eq.enabled, "{preset:?}");
+            assert_eq!(eq.sanitized(), eq, "{preset:?}: a preset must already be sane");
+            assert!(eq.bands.iter().all(|gain| gain.abs() <= 12.0), "{preset:?}");
+        }
+        assert_eq!(EqSettings::preset(EqPreset::Flat).bands, [0.0; 10]);
+        assert_eq!(EqSettings::default(), EqSettings {
+            enabled: false,
+            preamp_db: 0.0,
+            bands: [0.0; 10],
+            auto_headroom: true,
+        });
+        // Nonsense is sanitized, and `set_eq` stores the sanitized copy.
+        let shared = Shared::new(48_000.0);
+        shared.set_eq(EqSettings {
+            enabled: true,
+            preamp_db: f32::INFINITY,
+            bands: [100.0, -100.0, f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            auto_headroom: true,
+        });
+        let stored = shared.eq_settings();
+        assert_eq!(stored.preamp_db, 12.0);
+        assert_eq!(stored.bands[0], 12.0);
+        assert_eq!(stored.bands[1], -12.0);
+        assert_eq!(stored.bands[2], 0.0);
+        // The band centers are the octave series from 31.5 Hz to 16 kHz.
+        assert_eq!(EQ_BAND_FREQUENCIES.len(), 10);
+        assert!((EQ_BAND_FREQUENCIES[0] - 31.5).abs() < 0.01);
+        assert!((EQ_BAND_FREQUENCIES[9] - 16_000.0).abs() < 0.01);
     }
 
     #[test]
