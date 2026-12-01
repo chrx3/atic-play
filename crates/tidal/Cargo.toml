@@ -7,9 +7,16 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+play-import = { path = "../import" }
+play-provider = { path = "../provider" }
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
-play-provider = { path = "../provider" }
 thiserror.workspace = true
 log.workspace = true
+# Already in the workspace lockfile (used by play-import too): query encoding
+# for the login url.
+percent-encoding = "2"
+
+[dev-dependencies]
+play-provider = { path = "../provider", features = ["testing"] }

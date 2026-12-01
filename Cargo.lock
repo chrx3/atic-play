@@ -5285,6 +5285,8 @@ name = "play-tidal"
 version = "0.1.0"
 dependencies = [
  "log",
+ "percent-encoding",
+ "play-import",
  "play-provider",
  "serde",
  "serde_json",

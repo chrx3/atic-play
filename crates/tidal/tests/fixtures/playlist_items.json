@@ -1,0 +1,41 @@
+{
+  "data": [
+    { "type": "tracks", "id": "111" },
+    { "type": "videos", "id": "v9" }
+  ],
+  "included": [
+    {
+      "type": "tracks",
+      "id": "111",
+      "attributes": {
+        "title": "Yellow",
+        "duration": "PT4M26S",
+        "isrc": "gbaye-0000001",
+        "explicit": false,
+        "popularity": 0.8
+      },
+      "relationships": {
+        "artists": { "data": [{ "type": "artists", "id": "a1" }] },
+        "albums": { "data": [{ "type": "albums", "id": "al1" }] }
+      }
+    },
+    {
+      "type": "artists",
+      "id": "a1",
+      "attributes": { "name": "Coldplay", "popularity": 0.9 }
+    },
+    {
+      "type": "albums",
+      "id": "al1",
+      "attributes": { "title": "Parachutes", "duration": "PT41M39S", "explicit": false, "popularity": 0.7 }
+    },
+    {
+      "type": "videos",
+      "id": "v9",
+      "attributes": { "title": "Yellow (video)", "duration": "PT4M30S", "explicit": false }
+    }
+  ],
+  "links": {
+    "self": "/playlists/pl-1/relationships/items"
+  }
+}
