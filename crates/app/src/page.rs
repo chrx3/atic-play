@@ -22,7 +22,7 @@ use gpui::{FocusHandle, KeyDownEvent,
 use gpui_m3::{
     Banner, Button, Carousel, CarouselItem, Chip, ChipSize, Elevation, Icon, IconButton, ListItem, LoadingIndicator,
     Scheme, Search, SearchBar, Segment, SegmentedButtons, SuggestionAccept, SuggestionDismiss,
-    SuggestionNext, SuggestionPrevious, TextFieldEvent, Theme, TopAppBar,
+    SuggestionNext, SuggestionPrevious, TextFieldEvent, Theme, Tooltip, TopAppBar,
     TopAppBarSize, collapse_progress, collapse_range, interaction::{
         interactive, state_layer, use_interaction,
     }, motion::{
@@ -323,6 +323,10 @@ impl Page {
             let (search, model, text) = (search.clone(), model.clone(), text.clone());
             let picked = text.clone();
             let current = index == selected;
+            // The carousel of a suggestion only runs while hovered or highlighted: the list
+            // itself never moves on its own.
+            let hover_id = ElementId::Name(SharedString::from(format!("suggest-{index}")));
+            let hovered = use_interaction(&hover_id, window, cx).read(cx).hovered;
             rows.push(
                 div()
                     .id(("suggestion", index))
@@ -348,6 +352,7 @@ impl Page {
                         })
                     })
                     .cursor_pointer()
+                    .tooltip(Tooltip::text(text.clone()))
                     .child(
                         Icon::new("search")
                             .size(px(18.))
@@ -357,7 +362,10 @@ impl Page {
                                 s.on_surface_variant
                             }),
                     )
-                    .child(div().flex_1().min_w_0().child(crate::ellipsis::ellipsis(text)))
+                    .child(div().flex_1().min_w_0().child(
+                        crate::ellipsis::carousel(format!("suggest-text-{index}"), text)
+                            .active(hovered || current),
+                    ))
                     .on_click(move |_, _, cx| {
                         // Choosing a suggestion fills the field and searches it right away.
                         search.update(cx, |search, cx| {
@@ -684,6 +692,9 @@ impl Page {
             );
         let title = card.title().to_string();
         let subtitle = card.subtitle();
+        // Long names ride a vertical carousel, but only while the card is hovered or focused:
+        // grids of moving texts would marear and cost frames for nothing.
+        let riding = hovered || focused;
         let mut tile = div()
             .id(id)
             .w(px(TILE))
@@ -693,15 +704,28 @@ impl Page {
             .child(cover_box)
             .child(
                 div()
+                    .id(SharedString::from(format!("card-{scope}-title-{}", card.key())))
                     .text_size(px(14.))
                     .font_weight(FontWeight(500.))
-                    .child(crate::ellipsis::ellipsis(title)),
+                    .tooltip(Tooltip::text(title.clone()))
+                    .child(
+                        crate::ellipsis::carousel(format!("card-{scope}-title-{}", card.key()), title)
+                            .active(riding),
+                    ),
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("card-{scope}-subtitle-{}", card.key())))
                     .text_size(px(12.))
                     .text_color(s.on_surface_variant)
-                    .child(crate::ellipsis::ellipsis(subtitle)),
+                    .tooltip(Tooltip::text(subtitle.clone()))
+                    .child(
+                        crate::ellipsis::carousel(
+                            format!("card-{scope}-subtitle-{}", card.key()),
+                            subtitle,
+                        )
+                        .active(riding),
+                    ),
             );
         if let Some(state) = &state {
             tile = interactive(tile, state, true, false);
