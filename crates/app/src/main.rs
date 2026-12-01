@@ -52,6 +52,7 @@ mod dialogs;
 mod icons;
 mod library;
 mod logging;
+mod lyrics_view;
 #[cfg(target_os = "macos")]
 mod menus;
 mod media_controls;
@@ -188,7 +189,7 @@ impl Shell {
             bounds_maximized: Rc::default(),
             bounds_saved: None,
             bounds_stable: 0,
-            saves_window: std::env::var("ATIC_PLAY_SIZE").is_err(),
+            saves_window: std::env::var("ATIC_PLAY_SIZE").is_err() && !dev::places_window(),
             volume_saved: volume,
             add_focus: false,
             cookies_focus: false,
@@ -509,6 +510,9 @@ impl Shell {
                 });
                 if lyrics_tab {
                     let _ = now.update(cx, |now, cx| now.show_lyrics(cx));
+                    if let Some(demo) = dev::lyrics_demo() {
+                        let _ = model.update(cx, |model, cx| model.start_lyrics_demo(demo, cx));
+                    }
                 }
                 if dev::auto_play() {
                     let _ = model.update(cx, |model, cx| model.toggle_play(cx));
@@ -1043,11 +1047,15 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_m3::init(cx);
             // Windows' "Animation effects" is the app's motion switch; M3_REDUCED=1 forces it on.
-            if settings::reduced_motion() {
+            let reduced = settings::reduced_motion();
+            let slow = dev::slow_motion();
+            if reduced {
                 log::info!("motion: reduced");
+            }
+            if reduced || slow.is_some() {
                 cx.set_global(MotionSettings {
-                    time_scale: 1.,
-                    reduced: true,
+                    time_scale: slow.unwrap_or(1.),
+                    reduced,
                 });
             }
             shortcuts::install(cx);
@@ -1067,16 +1075,35 @@ fn main() {
                 ),
                 None => (size(px(1280.), px(800.)), size(px(980.), px(640.))),
             };
-            let saved = settings::window();
-            let bounds = match (saved, dev::size()) {
-                (_, Some((width, height))) => {
-                    Bounds::centered(None, size(px(width), px(height)), cx)
+            // A review (or ATIC_PLAY_DISPLAY) puts the window in the middle of the monitor it
+            // picks, apart from what the user saved; a normal launch is as it always was.
+            let review_display = dev::places_window().then(|| {
+                let displays = cx.displays();
+                let index = dev::pick_display(displays.len(), dev::display_choice(), dev::review_mode());
+                displays.get(index).map(|display| (display.id(), display.bounds()))
+            });
+            let saved = if review_display.is_some() {
+                None
+            } else {
+                settings::window()
+            };
+            let (display_id, bounds) = match (review_display.flatten(), saved, dev::size()) {
+                (Some((id, area)), _, Some((width, height))) => {
+                    (Some(id), dev::centered_in(area, size(px(width), px(height))))
                 }
-                (Some(saved), None) => Bounds::new(
-                    point(px(saved.x), px(saved.y)),
-                    size(px(saved.width), px(saved.height)),
+                (Some((id, area)), _, None) => (Some(id), dev::centered_in(area, window_size)),
+                (None, _, Some((width, height))) => (
+                    None,
+                    Bounds::centered(None, size(px(width), px(height)), cx),
                 ),
-                (None, None) => Bounds::centered(None, window_size, cx),
+                (None, Some(saved), None) => (
+                    None,
+                    Bounds::new(
+                        point(px(saved.x), px(saved.y)),
+                        size(px(saved.width), px(saved.height)),
+                    ),
+                ),
+                (None, None, None) => (None, Bounds::centered(None, window_size, cx)),
             };
             let window_bounds = match saved {
                 Some(saved) if saved.maximized && dev::size().is_none() => {
@@ -1089,6 +1116,7 @@ fn main() {
                 .open_window(
                     WindowOptions {
                         window_bounds: Some(window_bounds),
+                        display_id,
                         titlebar: Some(TitlebarOptions {
                             title: Some("Atic Play".into()),
                             ..Default::default()

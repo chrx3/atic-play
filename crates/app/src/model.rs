@@ -1427,6 +1427,71 @@ impl Model {
         self.refresh_queue(cx);
     }
 
+    /// Development hook (`ATIC_PLAY_LYRICS_DEMO`): puts demo lyrics on the current song and moves
+    /// the clock by itself, as if it played, looping; the engine is never touched, so there is no
+    /// sound. Pausing (the play button, Espacio) stops the simulated clock.
+    pub fn start_lyrics_demo(&mut self, demo: dev::LyricsDemo, cx: &mut Context<Self>) {
+        let lyrics = match demo {
+            dev::LyricsDemo::Sample => play_lyrics::Lyrics::Synced(play_lyrics::parse_lrc(
+                include_str!("../../lyrics/tests/fixtures/sample.lrc"),
+            )),
+            dev::LyricsDemo::Long => {
+                play_lyrics::Lyrics::Synced(play_lyrics::parse_lrc(include_str!("demo-lyrics.lrc")))
+            }
+            dev::LyricsDemo::Plain => play_lyrics::Lyrics::Plain(
+                include_str!("demo-lyrics.lrc")
+                    .lines()
+                    .filter_map(|line| line.rsplit_once(']').map(|(_, text)| text.trim()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        };
+        // The song ends a few seconds after its last line, and then starts over.
+        let end = match &lyrics {
+            play_lyrics::Lyrics::Synced(lines) => lines
+                .last()
+                .map_or(10., |line| line.start.as_secs_f32() + 6.),
+            _ => 30.,
+        };
+        self.lyrics_generation += 1;
+        self.lyrics = LyricsState::Ready(Arc::new(lyrics));
+        self.playing = !dev::lyrics_demo_paused();
+        let start = dev::lyrics_demo_start();
+        self.clock.update(cx, |clock, cx| {
+            clock.position = start;
+            clock.duration = end;
+            cx.notify();
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let mut last = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let now = Instant::now();
+                let elapsed = now.duration_since(last).as_secs_f32();
+                last = now;
+                let alive = this.update(cx, |model, cx| {
+                    if !model.playing {
+                        return;
+                    }
+                    model.clock.update(cx, |clock, cx| {
+                        clock.position += elapsed;
+                        if clock.position >= end {
+                            clock.position = 0.;
+                        }
+                        cx.notify();
+                    });
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn load_stream(&mut self, info: StreamInfo, resume: Option<Duration>, cx: &mut Context<Self>) {
         // What the engine said since the song before was silenced is not about this one.
         let _ = self.audio.poll_events();
@@ -2148,18 +2213,6 @@ pub fn change_volume(model: &Entity<Model>) -> impl Fn(f32, &mut gpui::Window, &
     move |value, _, cx| model.update(cx, |model, cx| model.set_volume(value, cx))
 }
 
-/// The line being sung at `position`: the last one that already started.
-pub fn line_at(lines: &[play_lyrics::Line], position: Duration) -> Option<usize> {
-    if lines.is_empty() {
-        return None;
-    }
-    match lines.binary_search_by(|line| line.start.cmp(&position)) {
-        Ok(index) => Some(index),
-        Err(0) => None,
-        Err(index) => Some(index - 1),
-    }
-}
-
 /// Total length of a list of tracks.
 pub fn total_duration(tracks: &[Track]) -> Duration {
     tracks
@@ -2178,17 +2231,6 @@ mod tests {
             start: Duration::from_secs(secs),
             text: format!("line {secs}"),
         }
-    }
-
-    #[test]
-    fn line_at_finds_the_line_that_started_last() {
-        let lines = vec![line(0), line(5), line(10)];
-        assert_eq!(line_at(&lines, Duration::ZERO), Some(0));
-        assert_eq!(line_at(&lines, Duration::from_secs(5)), Some(1));
-        assert_eq!(line_at(&lines, Duration::from_secs(7)), Some(1));
-        assert_eq!(line_at(&lines, Duration::from_secs(99)), Some(2));
-        let later = vec![line(5)];
-        assert_eq!(line_at(&later, Duration::from_secs(1)), None);
     }
 
     #[test]

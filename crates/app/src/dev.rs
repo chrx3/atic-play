@@ -7,6 +7,11 @@
 //! - `ATIC_PLAY_THEME=light|dark`: starting colour scheme.
 //! - `ATIC_PLAY_SIZE=<width>x<height>`: starting window size, in logical pixels.
 //! - `ATIC_PLAY_OPEN=<state>`: see [`Open`].
+//! - `ATIC_PLAY_LYRICS_DEMO`, `ATIC_PLAY_LYRICS_AT`, `ATIC_PLAY_LYRICS_PAUSED`: see
+//!   [`lyrics_demo`].
+//! - `ATIC_PLAY_SLOW=<factor>`: see [`slow_motion`].
+//! - `ATIC_PLAY_DISPLAY=<n>|primary`: see [`pick_display`]. In a review the window opens on the
+//!   second monitor by default.
 
 /// The smallest window [`size`] will ask for: below that the rail and the page stop making sense.
 const MIN_SIDE: f32 = 360.;
@@ -61,6 +66,136 @@ pub fn seed() -> Option<String> {
 /// the lyrics following the song without a mouse.
 pub fn auto_play() -> bool {
     std::env::var("ATIC_PLAY_PLAY").is_ok_and(|value| value == "1")
+}
+
+/// What `ATIC_PLAY_LYRICS_DEMO` loads into the lyrics tab, with no network and no sound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LyricsDemo {
+    /// The fixture of the lyrics crate (`sample.lrc`): nine seconds, seven lines, one pause.
+    Sample,
+    /// A longer song of our own: a long intro, stanzas, a wrapped line and an instrumental break.
+    Long,
+    /// Text without times.
+    Plain,
+}
+
+/// `ATIC_PLAY_LYRICS_DEMO=1|long|plain`: the lyrics of the "lyrics" state come from here and not
+/// from LRCLIB, and a simulated clock plays them (looping), so the lyrics screen can be reviewed
+/// and captured offline. It is meant for `ATIC_PLAY_OPEN=lyrics`.
+pub fn lyrics_demo() -> Option<LyricsDemo> {
+    let value = std::env::var("ATIC_PLAY_LYRICS_DEMO").ok()?;
+    let demo = parse_lyrics_demo(&value);
+    if demo.is_none() && !value.trim().is_empty() && value.trim() != "0" {
+        log::warn!("ATIC_PLAY_LYRICS_DEMO «{}» is not 1, long or plain", value.trim());
+    }
+    demo
+}
+
+/// One `ATIC_PLAY_LYRICS_DEMO` value.
+pub fn parse_lyrics_demo(value: &str) -> Option<LyricsDemo> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "sample" => Some(LyricsDemo::Sample),
+        "long" => Some(LyricsDemo::Long),
+        "plain" => Some(LyricsDemo::Plain),
+        _ => None,
+    }
+}
+
+/// `ATIC_PLAY_LYRICS_AT=<seconds>`: where the demo starts. Zero when it is missing.
+pub fn lyrics_demo_start() -> f32 {
+    std::env::var("ATIC_PLAY_LYRICS_AT")
+        .ok()
+        .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.)
+        .unwrap_or(0.)
+}
+
+/// `ATIC_PLAY_LYRICS_PAUSED=1`: the demo starts paused (the simulated clock stands still).
+pub fn lyrics_demo_paused() -> bool {
+    std::env::var("ATIC_PLAY_LYRICS_PAUSED").is_ok_and(|value| value == "1")
+}
+
+/// `ATIC_PLAY_SLOW=<factor>`: every animation of the app runs that many times slower (2 to 20),
+/// to look at the frames in between. `None` when it is missing or not a number above 1.
+pub fn slow_motion() -> Option<f32> {
+    let value = std::env::var("ATIC_PLAY_SLOW").ok()?;
+    let factor = value.trim().parse::<f32>().ok()?;
+    (factor.is_finite() && factor > 1.).then(|| factor.min(20.))
+}
+
+/// Which monitor `ATIC_PLAY_DISPLAY` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayChoice {
+    /// The main monitor (the first one the system lists).
+    Primary,
+    /// The monitor at this position (from 0) of the system's list.
+    Index(usize),
+}
+
+/// One `ATIC_PLAY_DISPLAY` value: `primary` or a number from 0.
+pub fn parse_display(value: &str) -> Option<DisplayChoice> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("primary") {
+        return Some(DisplayChoice::Primary);
+    }
+    value.parse::<usize>().ok().map(DisplayChoice::Index)
+}
+
+/// `ATIC_PLAY_DISPLAY=<n>|primary`: forces the monitor the window opens on.
+pub fn display_choice() -> Option<DisplayChoice> {
+    let value = std::env::var("ATIC_PLAY_DISPLAY").ok()?;
+    let choice = parse_display(&value);
+    if choice.is_none() {
+        log::warn!("ATIC_PLAY_DISPLAY «{}» is not primary or a number", value.trim());
+    }
+    choice
+}
+
+/// Whether the app was launched to be reviewed and not to be used: any of the review hooks is on
+/// (`ATIC_PLAY_OPEN`, `ATIC_PLAY_SEED`, `ATIC_PLAY_LYRICS_DEMO`, `ATIC_PLAY_SOURCE=fake`).
+/// `var` reads an environment variable.
+pub fn is_review(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["ATIC_PLAY_OPEN", "ATIC_PLAY_SEED", "ATIC_PLAY_LYRICS_DEMO"]
+        .iter()
+        .any(|name| var(name).is_some())
+        || var("ATIC_PLAY_SOURCE").is_some_and(|value| value.trim() == "fake")
+}
+
+/// [`is_review`] on the real environment.
+pub fn review_mode() -> bool {
+    is_review(|name| std::env::var(name).ok())
+}
+
+/// Whether this launch puts the window somewhere of its own choosing, so what the user saved
+/// about their window is neither used nor overwritten.
+pub fn places_window() -> bool {
+    review_mode() || std::env::var_os("ATIC_PLAY_DISPLAY").is_some()
+}
+
+/// Which of `count` monitors the window opens on: the one asked for (the main one if there is no
+/// such monitor), else the second one in a review (so the user's own work stays where it is),
+/// else the main one. An index from 0 in the system's order.
+pub fn pick_display(count: usize, wanted: Option<DisplayChoice>, review: bool) -> usize {
+    match wanted {
+        Some(DisplayChoice::Primary) => 0,
+        Some(DisplayChoice::Index(index)) if index < count => index,
+        Some(DisplayChoice::Index(_)) => 0,
+        None if review && count >= 2 => 1,
+        None => 0,
+    }
+}
+
+/// A window of `size` in the middle of `display` (made smaller if the monitor is).
+pub fn centered_in(
+    display: gpui::Bounds<gpui::Pixels>,
+    size: gpui::Size<gpui::Pixels>,
+) -> gpui::Bounds<gpui::Pixels> {
+    let size = size.min(&display.size);
+    let center = display.center();
+    gpui::Bounds::new(
+        gpui::point(center.x - size.width / 2., center.y - size.height / 2.),
+        size,
+    )
 }
 
 /// `ATIC_PLAY_OPEN`, parsed and logged. `home` when it is missing or not understood.
@@ -269,6 +404,76 @@ mod tests {
             parse_open("empty-search:"),
             Some(Open::EmptySearch("zzzz".into()))
         );
+    }
+
+    #[test]
+    fn the_lyrics_demo_parses() {
+        assert_eq!(parse_lyrics_demo("1"), Some(LyricsDemo::Sample));
+        assert_eq!(parse_lyrics_demo(" Long "), Some(LyricsDemo::Long));
+        assert_eq!(parse_lyrics_demo("plain"), Some(LyricsDemo::Plain));
+        assert_eq!(parse_lyrics_demo("0"), None);
+        assert_eq!(parse_lyrics_demo(""), None);
+        assert_eq!(parse_lyrics_demo("karaoke"), None);
+    }
+
+    #[test]
+    fn the_display_is_chosen_by_count_review_and_variable() {
+        // One monitor: that one, whatever is asked.
+        assert_eq!(pick_display(1, None, true), 0);
+        assert_eq!(pick_display(1, None, false), 0);
+        assert_eq!(pick_display(1, Some(DisplayChoice::Index(1)), true), 0);
+        // Two: the second one in a review, the main one otherwise.
+        assert_eq!(pick_display(2, None, true), 1);
+        assert_eq!(pick_display(2, None, false), 0);
+        assert_eq!(pick_display(3, None, true), 1);
+        // The variable wins over the mode.
+        assert_eq!(pick_display(2, Some(DisplayChoice::Primary), true), 0);
+        assert_eq!(pick_display(3, Some(DisplayChoice::Index(2)), true), 2);
+        assert_eq!(pick_display(2, Some(DisplayChoice::Index(1)), false), 1);
+        // An index that does not exist goes back to the main one.
+        assert_eq!(pick_display(2, Some(DisplayChoice::Index(5)), true), 0);
+        assert_eq!(pick_display(0, None, true), 0);
+    }
+
+    #[test]
+    fn the_display_variable_parses() {
+        assert_eq!(parse_display("primary"), Some(DisplayChoice::Primary));
+        assert_eq!(parse_display(" PRIMARY "), Some(DisplayChoice::Primary));
+        assert_eq!(parse_display("0"), Some(DisplayChoice::Index(0)));
+        assert_eq!(parse_display(" 2 "), Some(DisplayChoice::Index(2)));
+        assert_eq!(parse_display("second"), None);
+        assert_eq!(parse_display("-1"), None);
+    }
+
+    #[test]
+    fn a_launch_is_a_review_when_any_hook_is_on() {
+        let with = |name: &'static str, value: &'static str| {
+            move |asked: &str| (asked == name).then(|| value.to_string())
+        };
+        assert!(!is_review(|_| None));
+        assert!(is_review(with("ATIC_PLAY_OPEN", "lyrics")));
+        assert!(is_review(with("ATIC_PLAY_SEED", "amber")));
+        assert!(is_review(with("ATIC_PLAY_LYRICS_DEMO", "1")));
+        assert!(is_review(with("ATIC_PLAY_SOURCE", "fake")));
+        // The real source is not a review, and neither are the settings of the window.
+        assert!(!is_review(with("ATIC_PLAY_SOURCE", "yt")));
+        assert!(!is_review(with("ATIC_PLAY_SIZE", "800x600")));
+        assert!(!is_review(with("ATIC_PLAY_THEME", "dark")));
+    }
+
+    #[test]
+    fn the_window_is_centered_in_the_display_it_goes_to() {
+        use gpui::{Bounds, point, px, size};
+        // A second monitor to the left of the main one, with its own origin.
+        let display = Bounds::new(point(px(-1344.), px(120.)), size(px(1344.), px(840.)));
+        let window = centered_in(display, size(px(1100.), px(780.)));
+        assert_eq!(window.size, size(px(1100.), px(780.)));
+        assert_eq!(window.origin, point(px(-1344. + 122.), px(120. + 30.)));
+        assert!(display.contains(&window.origin));
+        assert_eq!(window.center(), display.center());
+        // A window bigger than the monitor shrinks to it instead of hanging out.
+        let big = centered_in(display, size(px(2000.), px(1000.)));
+        assert_eq!(big, display);
     }
 
     #[test]

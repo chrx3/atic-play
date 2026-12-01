@@ -4,20 +4,22 @@
 //! tick, leaving the rest of the app alone.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, Font, FontFeatures, FontStyle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder as _, px, relative,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, FocusHandle, Font, FontFeatures,
+    FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Pixels, Render, ScrollWheelEvent, SharedString,
+    StatefulInteractiveElement, StyledText, Styled, TextRun, Window, canvas, div,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
     Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
     Shape, ShapeName, Slider, SliderSize, Theme, WavyProgress,
-    motion::{animate_color, animate_f32, replay},
+    motion::{MotionSettings, animate_f32, clock, replay},
     theme::{
         alpha,
         type_scale::{BODY_MEDIUM, HEADLINE_SMALL, TITLE_MEDIUM, TypeScaleExt},
@@ -26,7 +28,11 @@ use gpui_m3::{
 
 use crate::covers::CoverCache;
 use crate::icons::icon;
-use crate::model::{Clock, LyricsState, Model, RepeatMode, line_at};
+use crate::lyrics_view::{
+    Flow, Kind, NEXT_OPACITY, Row, Type, active_row, anchor_for, breath, build_rows, dot_fill,
+    extrapolate, row_progress, stack, word_fill,
+};
+use crate::model::{Clock, LyricsState, Model, RepeatMode};
 use crate::motion::{CALM, CALM_SECS, CALM_SPLIT, calm_ease};
 use crate::page::art;
 use crate::model::clock_text;
@@ -480,6 +486,92 @@ impl MiniLayout {
     }
 }
 
+/// Space at the sides of the lyrics, inside the rows, so the highlight of a row has room.
+const LYRIC_PAD: f32 = 14.;
+/// How bright the lines of lyrics without times are.
+const PLAIN_OPACITY: f32 = 0.88;
+/// The flash of a line that was clicked: how long it takes to fade and how bright it starts.
+const FLASH_SECS: f32 = 0.55;
+const FLASH_OPACITY: f32 = 0.16;
+
+/// What the lyrics tab keeps about one set of synced lyrics.
+struct LyricsScreen {
+    /// Which lyrics these are: the address of the `Arc` the model shares.
+    source: usize,
+    flow: Flow,
+    /// How many lines each row takes once wrapped, and the width and size they were measured at.
+    counts: Vec<usize>,
+    counts_for: Option<(i32, i32)>,
+    /// The width, text size and height the layout was last worked out for.
+    geometry: Option<(i32, i32, i32)>,
+    /// A focus handle per row, so Tab goes from line to line and keeps its place.
+    focus: HashMap<usize, FocusHandle>,
+    /// The line that was just clicked, and when (in animation time), for its flash.
+    flash: Option<(usize, f32)>,
+    /// When the lyrics were last drawn, to know when they come back after being away.
+    last_frame: f32,
+    /// Whether a task is waiting for the user to stop scrolling.
+    watching: bool,
+}
+
+impl LyricsScreen {
+    fn new(source: usize, rows: Vec<Row>) -> Self {
+        Self {
+            source,
+            flow: Flow::new(rows),
+            counts: Vec::new(),
+            counts_for: None,
+            geometry: None,
+            focus: HashMap::new(),
+            flash: None,
+            last_frame: 0.,
+            watching: false,
+        }
+    }
+}
+
+/// How many lines `text` takes in the lyrics type at `width`: the same shaping the text element
+/// does, so the rows are as tall as what is drawn in them.
+fn wrapped_lines(window: &Window, text: &str, typ: &Type, width: f32) -> usize {
+    let font = Font {
+        family: gpui_m3::theme::FONT_FAMILY.into(),
+        features: FontFeatures::default(),
+        fallbacks: None,
+        weight: FontWeight::BOLD,
+        style: FontStyle::Normal,
+    };
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(text.to_string()),
+            px(typ.size),
+            &[run],
+            Some(px(width)),
+            None,
+        )
+        .map_or(1, |lines| {
+            lines
+                .iter()
+                .map(|line| line.wrap_boundaries.len() + 1)
+                .sum::<usize>()
+                .max(1)
+        })
+}
+
+/// The color of the sheet the lyrics sit on, which the fades at their edges melt into. It is
+/// what the bottom sheet of gpui-m3 paints.
+fn sheet_surface(s: &Scheme) -> Hsla {
+    s.surface_container_low
+}
+
 pub struct NowPlaying {
     model: Entity<Model>,
     clock: Entity<Clock>,
@@ -487,15 +579,12 @@ pub struct NowPlaying {
     /// Bumped when the tab changes, to play the transition. Which tab is up (Ahora or Letra)
     /// lives in the model, because the lyrics are only fetched while Letra shows.
     tab_generation: u64,
-    lyrics_scroll: ScrollHandle,
-    /// Where the lyrics should be scrolled to, in pixels.
-    lyrics_target: f32,
-    /// The line being sung, to know when to scroll.
-    last_line: Option<usize>,
-    /// Bumped when the user scrolls the lyrics by hand, to start the follow over.
-    scroll_generation: u64,
-    /// Whether the user scrolled the lyrics by hand.
-    manual_scroll: bool,
+    /// The synced lyrics on screen: their rows, layout and motion. Built when the lyrics arrive.
+    screen: Option<LyricsScreen>,
+    /// The size of the lyrics panel, measured while painting.
+    panel: Rc<Cell<(f32, f32)>>,
+    /// The last position the clock gave and when, to carry it between its ticks.
+    reading: Option<(f32, Instant)>,
     /// Where the user is dragging the seek bar to.
     seek_value: Option<f32>,
     /// When the engine was last told about a new position.
@@ -519,11 +608,9 @@ impl NowPlaying {
             clock,
             covers,
             tab_generation: 0,
-            lyrics_scroll: ScrollHandle::new(),
-            lyrics_target: 0.,
-            last_line: None,
-            scroll_generation: 0,
-            manual_scroll: false,
+            screen: None,
+            panel: Rc::new(Cell::new((0., 0.))),
+            reading: None,
             seek_value: None,
             last_seek: Instant::now(),
             seek_generation: 0,
@@ -549,31 +636,7 @@ impl NowPlaying {
     pub fn show_lyrics(&mut self, cx: &mut Context<Self>) {
         self.model.update(cx, |model, _| model.now_tab = 1);
         self.tab_generation += 1;
-        self.last_line = None;
         cx.notify();
-    }
-
-    /// Where the lyrics should be to sing the line `index`: it sits in the middle.
-    fn scroll_to_line(&mut self, index: usize) -> bool {
-        let Some(bounds) = self.lyrics_scroll.bounds_for_item(index) else {
-            return false;
-        };
-        let viewport = self.lyrics_scroll.bounds();
-        if f32::from(viewport.size.height) <= 0. {
-            return false;
-        }
-        // The line is drawn at `bounds.top() + offset`, so this is where the offset has to be
-        // for it to land in the middle of the panel.
-        let delta = f32::from(
-            (viewport.top() - bounds.top()) + (viewport.size.height - bounds.size.height) * 0.5,
-        );
-        let max = f32::from(self.lyrics_scroll.max_offset().height).max(0.);
-        let target = delta.clamp(-max, 0.);
-        if (target - f32::from(self.lyrics_scroll.offset().y)).abs() < 1. {
-            return true;
-        }
-        self.lyrics_target = target;
-        true
     }
 
     /// A move of the seek bar: the position follows the mouse, but the engine only hears about
@@ -617,14 +680,120 @@ impl NowPlaying {
         model.update(cx, |model, cx| model.seek(value, cx));
     }
 
+    /// The song's position, carried between the ticks of the clock (a bit more than ten a second)
+    /// so what depends on it moves at the pace of the frames.
+    fn song_position(&mut self, clock_secs: f32, playing: bool) -> f32 {
+        let now = Instant::now();
+        let reading = match self.reading {
+            Some((value, at)) if (value - clock_secs).abs() < 1e-4 => (value, at),
+            _ => (clock_secs, now),
+        };
+        self.reading = Some(reading);
+        extrapolate(reading.0, now.duration_since(reading.1).as_secs_f32(), playing)
+    }
+
+    /// The size of the lyrics panel: what was measured while painting, or a guess from the
+    /// window for the first frame.
+    fn panel_size(&self, window: &Window) -> (f32, f32) {
+        match self.panel.get() {
+            (width, height) if width > 0. && height > 0. => (width, height),
+            _ => {
+                let sheet = f32::from(window.viewport_size().width).min(1000.);
+                ((sheet - 48. - 364.).max(340.), 440.)
+            }
+        }
+    }
+
+    /// The user clicked (or pressed Enter on) a line: the song goes there, with a flash.
+    fn seek_to_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        let reduced = MotionSettings::get(cx).reduced;
+        let now = clock(cx);
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        let Some(row) = screen.flow.rows().get(index) else {
+            return;
+        };
+        let start = row.start;
+        screen.last_frame = now;
+        screen.flow.resume_follow(now, !reduced);
+        if !reduced {
+            screen.flash = Some((index, now));
+        }
+        self.model.update(cx, |model, cx| model.seek(start, cx));
+        cx.notify();
+    }
+
+    /// The wheel or the trackpad moved over the lyrics: they leave the song and go where the
+    /// user takes them, until he stops for a few seconds.
+    fn scroll_lyrics(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+        let reduced = MotionSettings::get(cx).reduced;
+        let now = clock(cx);
+        let dy = f32::from(event.delta.pixel_delta(px(24.)).y);
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        screen.flow.scroll_by(-dy, now, !reduced);
+        screen.last_frame = now;
+        if !screen.watching {
+            screen.watching = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let wait = this
+                        .update(cx, |view, cx| view.quiet_wait(cx))
+                        .ok()
+                        .flatten();
+                    let Some(wait) = wait else {
+                        break;
+                    };
+                    if wait <= 0. {
+                        this.update(cx, |view, cx| view.follow_again(cx)).ok();
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_secs_f32(wait.max(0.05)))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Seconds before the lyrics go back to the song; `None` when they are not scrolled by hand.
+    fn quiet_wait(&mut self, cx: &mut Context<Self>) -> Option<f32> {
+        let now = clock(cx);
+        let screen = self.screen.as_mut()?;
+        let wait = screen.flow.browse_wait(now);
+        if wait.is_none() {
+            screen.watching = false;
+        }
+        wait
+    }
+
+    /// Three quiet seconds went by: back to the line that is being sung.
+    fn follow_again(&mut self, cx: &mut Context<Self>) {
+        let reduced = MotionSettings::get(cx).reduced;
+        let now = clock(cx);
+        if let Some(screen) = self.screen.as_mut() {
+            screen.watching = false;
+            screen.last_frame = now;
+            screen.flow.resume_follow(now, !reduced);
+        }
+        cx.notify();
+    }
+
     fn lyrics(
         &mut self,
         s: &Scheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let state = self.model.read(cx).lyrics.clone();
-        let position = Duration::from_secs_f32(self.clock.read(cx).position.max(0.));
+        let (state, playing) = {
+            let model = self.model.read(cx);
+            (model.lyrics.clone(), model.playing)
+        };
         let content: AnyElement = match state {
             LyricsState::Idle | LyricsState::Loading => div()
                 .flex()
@@ -648,151 +817,346 @@ impl NowPlaying {
                 play_lyrics::Lyrics::Instrumental => {
                     note(s, "Es instrumental: no hay letra que cantar.").into_any_element()
                 }
-                play_lyrics::Lyrics::Plain(text) => {
-                    // The blank lines of the text are the breaks between stanzas: keeping them
-                    // as gaps is what turns a wall of lines into something readable.
-                    let mut body = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(18.))
-                        .max_w(px(560.))
-                        .py(px(10.));
-                    let mut stanza: Vec<&str> = Vec::new();
-                    for line in text.lines().chain(std::iter::once("")) {
-                        if line.trim().is_empty() {
-                            if !stanza.is_empty() {
-                                body = body.child(
-                                    div()
-                                        .text_size(px(16.))
-                                        .line_height(px(26.))
-                                        .text_color(s.on_surface)
-                                        .child(stanza.join("\n")),
-                                );
-                                stanza.clear();
-                            }
-                        } else {
-                            stanza.push(line.trim());
-                        }
-                    }
-                    body = body.child(lyrics_credit(s));
-                    div()
-                        .id("lyrics-plain")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.lyrics_scroll)
-                        .child(body)
-                        .into_any_element()
-                }
+                play_lyrics::Lyrics::Plain(text) => self.plain_lyrics(text, s, window),
                 play_lyrics::Lyrics::Synced(lines) => {
-                    let active = line_at(lines, position);
-                    // A scroll by hand wins: the follow waits for the next line.
-                    if self.manual_scroll {
-                        self.manual_scroll = false;
-                        self.scroll_generation += 1;
-                        self.last_line = active;
-                        self.lyrics_target = f32::from(self.lyrics_scroll.offset().y);
-                    }
-                    if let Some(index) = active {
-                        // The line is only followed when the panel knows where it is.
-                        if self.last_line != Some(index) && self.scroll_to_line(index) {
-                            self.last_line = Some(index);
-                        }
-                    }
-                    // The follow is aligned to the frame, not to a timer.
-                    let y = animate_f32(
-                        ("lyrics-y", self.scroll_generation),
-                        CALM,
-                        self.lyrics_target,
-                        window,
-                        cx,
-                    );
-                    let x = f32::from(self.lyrics_scroll.offset().x);
-                    self.lyrics_scroll.set_offset(point(px(x), px(y)));
-
-                    // Before the first line is sung (or while the song has not started), the
-                    // first line is the anchor: it is about to come and the panel should not look
-                    // like an empty column of text.
-                    let upcoming = active.is_none().then_some(0);
-                    let pad = if active.is_some() { 120. } else { 24. };
-                    let mut body = div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.))
-                        .max_w(px(560.))
-                        .py(px(pad));
-                    for (index, line) in lines.iter().enumerate() {
-                        let is_active = active == Some(index);
-                        let is_upcoming = upcoming == Some(index);
-                        let color = animate_color(
-                            ("lyric", index),
-                            CALM,
-                            match (is_active, is_upcoming) {
-                                (true, _) => s.on_surface,
-                                (_, true) => alpha(s.on_surface, 0.9),
-                                _ => alpha(s.on_surface_variant, 0.8),
-                            },
-                            window,
-                            cx,
-                        );
-                        // The line being sung is the one the eye should find: bigger, heavier and
-                        // in the surface colour; the rest are a step back.
-                        let size = animate_f32(
-                            ("lyric-size", index),
-                            CALM,
-                            match (is_active, is_upcoming) {
-                                (true, _) => 20.,
-                                (_, true) => 18.,
-                                _ => 16.,
-                            },
-                            window,
-                            cx,
-                        );
-                        let weight = match (is_active, is_upcoming) {
-                            (true, _) => FontWeight(600.),
-                            (_, true) => FontWeight(550.),
-                            _ => FontWeight(450.),
-                        };
-                        body = body.child(
-                            div()
-                                .text_size(px(size))
-                                .line_height(px(size * 1.4))
-                                .font_weight(weight)
-                                .text_color(color)
-                                .child(line.text.clone()),
-                        );
-                    }
-                    body = body.child(lyrics_credit(s));
-                    div()
-                        .id("lyrics-synced")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.lyrics_scroll)
-                        .on_scroll_wheel(cx.listener(|view, _: &gpui::ScrollWheelEvent, _, cx| {
-                            // A manual scroll wins over the follow-the-song animation.
-                            view.manual_scroll = true;
-                            view.last_line = None;
-                            cx.notify();
-                        }))
-                        .child(body)
-                        .into_any_element()
+                    self.synced_lyrics(&lyrics, lines, playing, s, window, cx)
                 }
             },
         };
-        // The panel: the lyrics fade into it at the top and at the bottom.
+        // The panel has no surface of its own: the lyrics float over the sheet and fade into it
+        // at the top and at the bottom.
+        let sheet = sheet_surface(s);
+        let panel = self.panel.clone();
+        // It fills the box its parent got from the sheet, whatever the lyrics are.
         div()
+            .absolute()
+            .inset_0()
             .flex()
             .flex_col()
+            .overflow_hidden()
+            .child(
+                canvas(
+                    move |bounds, window, _| {
+                        let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        let before = panel.get();
+                        if (size.0 - before.0).abs() >= 1. || (size.1 - before.1).abs() >= 1. {
+                            panel.set(size);
+                            // The rows are laid out for this size: draw them again.
+                            window.request_animation_frame();
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(content)
+            .child(fade(sheet, true))
+            .child(fade(sheet, false))
+    }
+
+    /// Lyrics without times: all the lines bright and at one size, in the same type as the
+    /// synced ones, and an ordinary scroll.
+    fn plain_lyrics(&self, text: &str, s: &Scheme, window: &Window) -> AnyElement {
+        let (width, _) = self.panel_size(window);
+        let typ = Type::for_width(width - 2. * LYRIC_PAD);
+        // The blank lines of the text are the breaks between stanzas: keeping them as gaps is
+        // what turns a wall of lines into something readable.
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(typ.stanza_gap))
+            .px(px(LYRIC_PAD))
+            .pt(px(8.))
+            .pb(px(typ.stanza_gap))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(s.on_surface_variant)
+                    .child("Letra sin sincronizar"),
+            );
+        let mut stanza: Vec<&str> = Vec::new();
+        for line in text.lines().chain(std::iter::once("")) {
+            if line.trim().is_empty() {
+                if !stanza.is_empty() {
+                    body = body.child(
+                        div()
+                            .text_size(px(typ.size))
+                            .line_height(px(typ.line_height))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(alpha(s.on_surface, PLAIN_OPACITY))
+                            .child(stanza.join("\n")),
+                    );
+                    stanza.clear();
+                }
+            } else {
+                stanza.push(line.trim());
+            }
+        }
+        body = body.child(lyrics_credit(s));
+        div()
+            .id("lyrics-plain")
             .flex_1()
             .min_h_0()
-            .rounded(px(24.))
-            .bg(s.surface_container)
-            .p(px(16.))
+            .overflow_y_scroll()
+            .child(body)
+            .into_any_element()
+    }
+
+    /// Synced lyrics: big lines that give way to the next one, the one being sung anchored near
+    /// the top, the rest dimmer and a little smaller the farther they are. `lyrics_view::Flow`
+    /// says where every row goes; this measures the text, paints the rows that are in view and
+    /// asks for frames only while something moves.
+    fn synced_lyrics(
+        &mut self,
+        lyrics: &Arc<play_lyrics::Lyrics>,
+        lines: &[play_lyrics::Line],
+        playing: bool,
+        s: &Scheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let reduced = MotionSettings::get(cx).reduced;
+        let now = clock(cx);
+        let (panel_w, panel_h) = self.panel_size(window);
+        let text_w = (panel_w - 2. * LYRIC_PAD).round().max(120.);
+        let typ = Type::for_width(text_w);
+        let clock_secs = self.clock.read(cx).position.max(0.);
+        let position = self.song_position(clock_secs, playing);
+
+        // The rows belong to one set of lyrics (told apart by the address of the shared `Arc`).
+        let source = Arc::as_ptr(lyrics) as usize;
+        if self.screen.as_ref().is_none_or(|screen| screen.source != source) {
+            let rows = build_rows(lines);
+            self.screen = (!rows.is_empty()).then(|| LyricsScreen::new(source, rows));
+        }
+        let Some(screen) = self.screen.as_mut() else {
+            return note(s, "Sin letra para esta canción.").into_any_element();
+        };
+
+        // Back after being away (another tab, the sheet closed): the song may have moved on a
+        // lot, and the rows should just be where it is, not travel there.
+        if now - screen.last_frame > 0.4 && !screen.flow.is_browsing() {
+            screen.flow.restart();
+            screen.flash = None;
+        }
+        screen.last_frame = now;
+
+        // The text is measured when the panel changes size, not on every frame.
+        let key = (text_w as i32, typ.size as i32, panel_h.round() as i32);
+        if screen.geometry != Some(key) {
+            if screen.counts_for != Some((key.0, key.1)) {
+                screen.counts = screen
+                    .flow
+                    .rows()
+                    .iter()
+                    .map(|row| match row.kind {
+                        Kind::Line => wrapped_lines(window, &row.text, &typ, text_w),
+                        Kind::Gap => 1,
+                    })
+                    .collect();
+                screen.counts_for = Some((key.0, key.1));
+            }
+            let metrics = stack(screen.flow.rows(), &screen.counts, &typ);
+            screen.flow.set_geometry(metrics, anchor_for(panel_h), panel_h);
+            screen.geometry = Some(key);
+        }
+
+        let active = active_row(screen.flow.rows(), position);
+        screen.flow.set_active(active, now, !reduced);
+        if screen.flow.browse_due(now) {
+            screen.flow.resume_follow(now, !reduced);
+        }
+        screen.flow.settle(now);
+        if screen.flash.is_some_and(|(_, at)| now - at >= FLASH_SECS) {
+            screen.flash = None;
+        }
+
+        let visible = screen.flow.visible(now, typ.line_height * 2.);
+        let credit_y = screen.flow.credit_y(now);
+        let animating = screen.flow.is_animating() || screen.flash.is_some() || (playing && !reduced);
+        let LyricsScreen {
+            flow, focus, flash, ..
+        } = screen;
+        let rows = flow.rows();
+        let heights = &flow.metrics().heights;
+        let active = flow.active();
+
+        let mut children: Vec<AnyElement> = Vec::with_capacity(visible.len() + 1);
+        for (index, y, shown) in visible {
+            let row = &rows[index];
+            let height = heights[index];
+            if row.kind == Kind::Gap {
+                let is_active = active == Some(index);
+                let fill = row_progress(row, position);
+                let slot = typ.size * 0.7;
+                let mut dots = div()
+                    .absolute()
+                    .left(px(LYRIC_PAD + 2.))
+                    .top(px(y))
+                    .h(px(height))
+                    .flex()
+                    .items_center()
+                    .gap(px(typ.size * 0.2));
+                for dot in 0..3 {
+                    // They breathe while the song plays (the breath comes from the position, so
+                    // it stops with it) and fill up as the silence goes by.
+                    let breathing = if is_active && !reduced {
+                        breath(position, dot)
+                    } else {
+                        0.
+                    };
+                    let diameter = typ.size * 0.42 * shown.scale * (1. + 0.2 * breathing);
+                    let level = (0.3 + 0.7 * dot_fill(fill, dot)) * (0.85 + 0.15 * breathing);
+                    dots = dots.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(slot))
+                            .child(
+                                div()
+                                    .size(px(diameter))
+                                    .rounded_full()
+                                    .bg(alpha(s.on_surface, level * shown.opacity)),
+                            ),
+                    );
+                }
+                children.push(dots.into_any_element());
+                continue;
+            }
+
+            let is_active = active == Some(index);
+            // The text is the size of the row at full scale, shrunk by changing the size of the
+            // letters (GPUI has no transform for text) and the width they wrap at with it, so a
+            // line breaks at the same words at any scale. The size moves in quarter pixels, so
+            // the shaped lines are reused from one frame to the next.
+            let size = ((typ.size * shown.scale) * 4.).ceil() / 4.;
+            let k = size / typ.size;
+            let sung = is_active && !row.words.is_empty();
+            // Words not sung yet stay at the level of the next line; the sung ones take the
+            // row's own, which is what it grows to. When the row is still dim, both are one.
+            let unsung = shown.opacity.min(NEXT_OPACITY);
+            let text: AnyElement = if sung {
+                let progress = row_progress(row, position);
+                let highlights = row
+                    .words
+                    .iter()
+                    .map(|word| {
+                        let mut fill = word_fill(word, progress);
+                        if reduced {
+                            fill = f32::from(fill >= 0.5);
+                        }
+                        let level = unsung + (shown.opacity - unsung) * fill;
+                        (
+                            word.bytes.clone(),
+                            HighlightStyle {
+                                color: Some(alpha(s.on_surface, level)),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                StyledText::new(SharedString::from(row.text.clone()))
+                    .with_highlights(highlights)
+                    .into_any_element()
+            } else {
+                SharedString::from(row.text.clone()).into_any_element()
+            };
+            let text = div()
+                .w(px(text_w * k * 1.005))
+                .text_size(px(size))
+                .line_height(px(typ.line_height * k))
+                .font_weight(FontWeight::BOLD)
+                .text_color(alpha(s.on_surface, if sung { unsung } else { shown.opacity }))
+                .child(text);
+
+            let handle = focus
+                .entry(index)
+                .or_insert_with(|| cx.focus_handle())
+                .clone();
+            let focused = handle.is_focused(window);
+            let flash_level = flash.and_then(|(at_row, at)| {
+                (at_row == index).then(|| {
+                    let left = 1. - ((now - at) / FLASH_SECS).clamp(0., 1.);
+                    FLASH_OPACITY * left * left
+                })
+            });
+            let row_el = div()
+                .id(("lyric-row", index))
+                .absolute()
+                .top(px(y))
+                .left_0()
+                .w(px(panel_w))
+                .h(px(height))
+                .px(px(LYRIC_PAD))
+                .rounded(px(16.))
+                .cursor_pointer()
+                .hover({
+                    let hover = alpha(s.on_surface, 0.07);
+                    move |style| style.bg(hover)
+                })
+                .when_some(flash_level, |d, level| d.bg(alpha(s.on_surface, level)))
+                .track_focus(&handle)
+                .tab_index(0)
+                .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| {
+                    // A click is not a way to move through the lines with the keyboard: the
+                    // ring is for Tab, so the mouse leaves no focus behind.
+                    window.blur();
+                    view.seek_to_row(index, cx);
+                }))
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.as_str();
+                    if key != "enter" && key != "space" {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    view.seek_to_row(index, cx);
+                }))
+                .child(text)
+                .when(focused, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .rounded(px(16.))
+                            .border_2()
+                            .border_color(s.primary),
+                    )
+                });
+            children.push(row_el.into_any_element());
+        }
+        if let Some(y) = credit_y {
+            children.push(
+                div()
+                    .absolute()
+                    .left(px(LYRIC_PAD))
+                    .top(px(y))
+                    .text_size(px(11.))
+                    .text_color(alpha(s.on_surface_variant, 0.7))
+                    .child("Letra de LRCLIB")
+                    .into_any_element(),
+            );
+        }
+
+        // Something is still moving, or the song plays and the words fill in: the next frame.
+        if animating {
+            window.request_animation_frame();
+        }
+
+        div()
+            .id("lyrics-synced")
             .relative()
-            .child(content)
-            .child(fade(s.surface_container, true))
-            .child(fade(s.surface_container, false))
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .on_scroll_wheel(cx.listener(|view, event: &ScrollWheelEvent, _, cx| {
+                view.scroll_lyrics(event, cx);
+            }))
+            .children(children)
+            .into_any_element()
     }
 }
 
@@ -1032,7 +1396,6 @@ impl Render for NowPlaying {
         .on_change(cx.processor(|view, index: usize, _, cx| {
             view.model.update(cx, |model, _| model.now_tab = index);
             view.tab_generation += 1;
-            view.last_line = None;
             cx.notify();
         }));
 
@@ -1250,10 +1613,11 @@ fn split_transition(t: Option<f32>) -> (f32, f32) {
     )
 }
 
-/// A band that fades the lyrics into the panel, at the top or at the bottom.
+/// A band that fades the lyrics into the sheet, at the top or at the bottom (the bottom one is
+/// taller: the lines that are still to come melt away slowly).
 fn fade(color: Hsla, top: bool) -> impl IntoElement {
-    // The gradient always points down: at the top it goes from the panel color to nothing, at
-    // the bottom from nothing to the panel color.
+    // The gradient always points down: at the top it goes from the sheet color to nothing, at
+    // the bottom from nothing to the sheet color.
     let (from, to) = if top {
         (color, alpha(color, 0.))
     } else {
@@ -1263,7 +1627,7 @@ fn fade(color: Hsla, top: bool) -> impl IntoElement {
         .absolute()
         .left_0()
         .right_0()
-        .h(px(40.))
+        .h(px(if top { 56. } else { 96. }))
         .when(top, |d| d.top_0())
         .when(!top, |d| d.bottom_0())
         .bg(linear_gradient(

@@ -123,6 +123,18 @@ tocar el mouse:
 - `ATIC_PLAY_PLAY=1`: empieza a sonar al abrir uno de esos estados.
 - `ATIC_PLAY_THEME=light|dark` y `ATIC_PLAY_SIZE=<ancho>x<alto>`.
 - `ATIC_PLAY_SOURCE=fake` para datos de prueba; `ATIC_PLAY_ANONYMOUS=1` para no usar la sesión.
+- `ATIC_PLAY_LYRICS_DEMO=1|long|plain`: con `ATIC_PLAY_OPEN=lyrics`, la letra sale de una prueba y no
+  de LRCLIB, y un reloj simulado la reproduce en bucle (sin red y sin sonido): `1` es la fixture
+  `sample.lrc` de `play-lyrics`, `long` una canción más larga (intro, estrofas, un renglón que se
+  parte y un tramo instrumental) y `plain` texto sin tiempos. `ATIC_PLAY_LYRICS_AT=<segundos>` elige
+  dónde empieza y `ATIC_PLAY_LYRICS_PAUSED=1` la deja en pausa.
+- `ATIC_PLAY_SLOW=<factor>` (2 a 20): todas las animaciones van esas veces más lentas, para mirar los
+  cuadros intermedios. `M3_REDUCED=1` fuerza «Reducir movimiento».
+- `ATIC_PLAY_DISPLAY=<n>|primary`: en qué monitor se abre la ventana (`n` desde 0, en el orden del
+  sistema; si no existe, el principal). En una revisión (cualquiera de `ATIC_PLAY_OPEN`,
+  `ATIC_PLAY_SEED`, `ATIC_PLAY_LYRICS_DEMO` o `ATIC_PLAY_SOURCE=fake`) la ventana se abre centrada en
+  el **segundo** monitor si lo hay, y no usa ni guarda la posición de tu ventana. Sin esas variables
+  el arranque no cambia.
 
 ## Datos y privacidad
 
