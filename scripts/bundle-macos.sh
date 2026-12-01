@@ -22,6 +22,13 @@ APP="Atic Play.app"
 CONTENTS="$APP/Contents"
 ICON_SOURCE="crates/app/assets/brand/atic-play.png"
 
+# The oldest macOS the bundle supports. It is passed to the compiler through
+# `MACOSX_DEPLOYMENT_TARGET` (rustc forwards it to the linker, which stamps it as the
+# `minos` of the `LC_BUILD_VERSION`/`LC_VERSION_MIN_MACOSX` load command) and written
+# into the bundle as `LSMinimumSystemVersion`, so both always agree.
+MACOS_MIN="13.0"
+export MACOSX_DEPLOYMENT_TARGET="$MACOS_MIN"
+
 # The login window is a program of its own (`play-account`); the app looks for it next to itself.
 if [[ "$PROFILE" == "release" ]]; then
     cargo build -j 4 --release -p atic-play -p play-account
@@ -71,7 +78,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>$MACOS_MIN</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSMultipleInstancesProhibited</key>
