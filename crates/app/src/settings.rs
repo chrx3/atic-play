@@ -101,9 +101,41 @@ impl From<&Track> for SavedTrack {
             album: track.album.clone(),
             album_id: track.album_id.clone(),
             duration_ms: track.duration.map(|d| d.as_millis() as u64),
-            thumbnail: track.thumbnail.clone(),
+            thumbnail: sanitize_thumbnail(track.thumbnail.as_deref()),
             isrc: track.isrc.clone(),
         }
+    }
+}
+
+/// What of a cover URL may be written to `settings.json`. A Subsonic cover is a signed
+/// `getCoverArt` URL (`/rest/…` with `t=`/`s=`/`apiKey=`): a bearer token in plain text on
+/// disk. A local cover (`file://…` or an absolute path) is personal data the file does not
+/// need. Both are dropped here; the app fetches covers again when the song plays.
+fn sanitize_thumbnail(thumbnail: Option<&str>) -> Option<String> {
+    let url = thumbnail?;
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("/rest/") && (lower.contains("t=") || lower.contains("apikey=")) {
+        return None;
+    }
+    if lower.starts_with("file://") {
+        return None;
+    }
+    if looks_like_absolute_path(url) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+/// An absolute file path, which a saved cover must never be: `/Music/a.jpg`, `C:\Music\a.jpg`,
+/// `C:/Music/a.jpg` or a UNC path (`\\server\…`).
+fn looks_like_absolute_path(url: &str) -> bool {
+    if url.starts_with('/') || url.starts_with("\\\\") {
+        return true;
+    }
+    let mut chars = url.chars();
+    match (chars.next(), chars.next()) {
+        (Some(drive), Some(':')) if drive.is_ascii_alphabetic() => true,
+        _ => false,
     }
 }
 
@@ -145,6 +177,14 @@ impl Listening {
     fn sanitized(mut self) -> Self {
         self.current = self.current.take().map(SavedTrack::migrated);
         self.queue = self.queue.into_iter().map(SavedTrack::migrated).collect();
+        // Sessions saved before the covers were sanitized may hold signed URLs or file paths:
+        // clean them on the way in.
+        if let Some(current) = self.current.as_mut() {
+            current.thumbnail = sanitize_thumbnail(current.thumbnail.as_deref());
+        }
+        for track in &mut self.queue {
+            track.thumbnail = sanitize_thumbnail(track.thumbnail.as_deref());
+        }
         if self.current.as_ref().is_some_and(|track| track.id.trim().is_empty()) {
             self.current = None;
         }
@@ -857,6 +897,57 @@ mod tests {
         }
         .sanitized();
         assert_eq!(empty.session, None);
+    }
+
+    #[test]
+    fn signed_and_local_covers_are_not_saved_but_plain_ones_are() {
+        // A signed Subsonic cover: a bearer token that must never reach the disk.
+        for signed in [
+            "https://musica.example.org/rest/getCoverArt.view?id=1&t=abc123&s=def456",
+            "http://casa:4533/rest/getCoverArt?id=9&apiKey=secreto",
+            "https://m.example/rest/getCoverArt.view?u=ana&t=1&s=2",
+        ] {
+            assert_eq!(sanitize_thumbnail(Some(signed)), None, "{signed}");
+        }
+        // A local cover: personal data the file does not need.
+        for local in [
+            "file:///Users/ana/M%C3%BAsica/portada.jpg",
+            "/Music/portada.jpg",
+            "C:\\Music\\portada.jpg",
+            "C:/Music/portada.jpg",
+            "\\\\servidor\\musica\\portada.jpg",
+        ] {
+            assert_eq!(sanitize_thumbnail(Some(local)), None, "{local}");
+        }
+        // Plain remote covers (YouTube) are kept, and no cover stays no cover.
+        assert_eq!(
+            sanitize_thumbnail(Some("https://lh3.googleusercontent.com/a=w544")),
+            Some("https://lh3.googleusercontent.com/a=w544".to_string())
+        );
+        assert_eq!(sanitize_thumbnail(None), None);
+        // A relative path is not absolute: kept as it was.
+        assert_eq!(
+            sanitize_thumbnail(Some("covers/a.jpg")),
+            Some("covers/a.jpg".to_string())
+        );
+    }
+
+    #[test]
+    fn sessions_saved_before_the_covers_were_cleaned_are_cleaned_on_load() {
+        let raw = r#"{"session": {
+            "current": {"id": "ytm:a", "thumbnail": "https://casa/rest/getCoverArt?id=1&t=1&s=2"},
+            "queue": [
+                {"id": "ytm:b", "thumbnail": "file:///Music/b.jpg"},
+                {"id": "ytm:c", "thumbnail": "https://lh3.googleusercontent.com/c=w544"}
+            ]
+        }}"#;
+        let session = Settings::parse(raw).unwrap().sanitized().session.unwrap();
+        assert_eq!(session.current.as_ref().unwrap().thumbnail, None);
+        assert_eq!(session.queue[0].thumbnail, None);
+        assert_eq!(
+            session.queue[1].thumbnail.as_deref(),
+            Some("https://lh3.googleusercontent.com/c=w544")
+        );
     }
 
     #[test]

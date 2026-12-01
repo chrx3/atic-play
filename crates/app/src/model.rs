@@ -364,8 +364,13 @@ pub struct Model {
     pub now_source: Option<NowSource>,
     pub queue: Vec<Track>,
     pub history: Vec<Track>,
-    /// The whole list of the session in play order, current song included: what repeat-all starts
-    /// over from.
+    /// The repeat-all cycle in play order: the whole list the session plays from, songs already
+    /// heard included. `queue` is always a subsequence of it (what is still left to play).
+    /// Removing or skipping a song takes it out of both, so repeat-all never revives a song the
+    /// user took out; moving a song moves it in both, so the cycle keeps the order the user
+    /// chose; songs queued later join the cycle too. After `next`/`previous` the first entry is
+    /// simply where the cycle starts over, not a cursor: the queue shrinks on its own while the
+    /// cycle stays whole.
     seed_queue: Vec<Track>,
     /// The queue before "Vaciar", while bringing it back still makes sense.
     cleared_queue: Option<queue::ClearedQueue>,
@@ -1139,6 +1144,19 @@ impl Model {
             return;
         }
         self.search_pending = self.search_pending.saturating_sub(1);
+        // A source removed or turned off while its request flew: its answer is dropped, and it
+        // leaves the merge so nothing it sent shows.
+        let active = self.search_target_ids();
+        self.search_targets = scope::prune_targets(&self.search_targets, &active);
+        if !active.contains(&source) {
+            self.search = match scope::merge(&self.search_targets, &self.search_parts, self.search_pending) {
+                Merged::Loading => Load::Loading,
+                Merged::Ready(results) => Load::Ready(Arc::new(results)),
+                Merged::Failed(err) => Load::Failed(err.into()),
+            };
+            cx.notify();
+            return;
+        }
         let is_account = self
             .hub
             .by_id(&source)
@@ -1840,56 +1858,82 @@ impl Model {
 
     // ------------------------------------------------------------ the queue
 
+    /// Plays the song at `index` of the queue. The songs jumped over leave the repeat-all cycle
+    /// too: they were skipped on purpose, so they must not come back when the list starts over.
+    /// The song itself stays in the cycle, like any song that played.
     pub fn play_queue_item(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.queue.len() {
             return;
         }
-        let track = self.queue.remove(index);
+        for skipped in self.queue.drain(..index) {
+            queue::remove_from_cycle(&mut self.seed_queue, &skipped.id);
+        }
+        let track = self.queue.remove(0);
         if let Some(current) = self.current.clone() {
             self.history.push(current);
         }
         self.start_track(track, cx);
     }
 
-    /// Takes one song out of the queue, and out of the list repeat-all starts over from.
+    /// Takes one song out of the queue, and the matching occurrence out of the repeat-all cycle
+    /// (see [`queue::cycle_position`]: with duplicates the right `A` goes, not the first one).
     pub fn remove_queue_item(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.queue.len() {
             return;
         }
-        let removed = self.queue.remove(index);
-        if let Some(at) = self.seed_queue.iter().position(|track| track.id == removed.id) {
+        let at = queue::cycle_position(&self.seed_queue, &self.queue, index);
+        self.queue.remove(index);
+        if let Some(at) = at {
             self.seed_queue.remove(at);
         }
         self.queue_edited(cx);
     }
 
-    /// Moves one song of the queue up or down one place.
+    /// Moves one song of the queue up or down one place, and mirrors the move in the repeat-all
+    /// cycle so it keeps the order the user chose.
     pub fn move_queue_item(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        let other = if up { index.checked_sub(1) } else { Some(index + 1) };
+        let Some(other) = other.filter(|other| *other < self.queue.len()) else {
+            return;
+        };
+        let positions =
+            [index, other].map(|at| queue::cycle_position(&self.seed_queue, &self.queue, at));
         if queue::move_item(&mut self.queue, index, up) {
+            if let [Some(a), Some(b)] = positions {
+                self.seed_queue.swap(a, b);
+            }
             self.queue_edited(cx);
         }
     }
 
-    /// "Reproducir a continuación": the song goes first in the queue. With nothing playing it
-    /// just plays.
+    /// "Reproducir a continuación": the song goes first in the queue, and right after the current
+    /// one in the repeat-all cycle. With nothing playing it just plays.
     pub fn play_next(&mut self, track: Track, cx: &mut Context<Self>) {
         if self.current.is_none() {
             self.play_now(track, cx);
             return;
         }
         let title = track.title.clone();
+        if self.seed_queue.is_empty() {
+            self.seed_queue.push(track.clone());
+        } else {
+            // Right after the current song: the next thing to play, and in the cycle too.
+            self.seed_queue.insert(1.min(self.seed_queue.len()), track.clone());
+        }
         self.queue.insert(0, track);
         self.queue_edited(cx);
         self.say(format!("«{title}» suena a continuación"), cx);
     }
 
-    /// "Agregar a la cola": the song goes last. With nothing playing it just plays.
+    /// "Agregar a la cola": the song goes last, in the queue and in the repeat-all cycle. With
+    /// nothing playing it just plays.
     pub fn add_to_queue(&mut self, track: Track, cx: &mut Context<Self>) {
         if self.current.is_none() {
             self.play_now(track, cx);
             return;
         }
         let title = track.title.clone();
+        self.seed_queue.push(track.clone());
         self.queue.push(track);
         self.queue_edited(cx);
         self.say(format!("«{title}» quedó en la cola"), cx);

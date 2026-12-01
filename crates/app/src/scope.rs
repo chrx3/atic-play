@@ -124,19 +124,32 @@ pub fn failed_sources<'a>(order: &'a [String], parts: &[Part]) -> Vec<&'a str> {
     failed
 }
 
-/// The suggestions of the first source that has any: a source that cannot suggest answers
-/// `Unsupported` and the next one is asked; anything else (a list, or a real failure) is the answer.
+/// The snapshot of a search (`search_targets`) kept to the sources that are still searched: a
+/// source removed or turned off mid-flight leaves the merge, so its late answer never shows.
+/// Pure so the pruning can be tested; the answers themselves (`search_parts`) need no pruning:
+/// [`merge`] only looks at what is in the order.
+pub fn prune_targets(targets: &[String], active: &[String]) -> Vec<String> {
+    targets.iter().filter(|id| active.contains(id)).cloned().collect()
+}
+/// (`Unsupported`) or is down (`Network`, `Unavailable`) is skipped and the next one is asked.
+/// The first failure is kept, so when every source fails the answer is a real error and not a
+/// silent "this source cannot suggest".
 pub fn first_suggestions(
     order: &[String],
     mut ask: impl FnMut(&str) -> Result<Vec<String>, ProviderError>,
 ) -> Result<Vec<String>, ProviderError> {
+    let mut first_error: Option<ProviderError> = None;
     for source in order {
         match ask(source) {
             Err(ProviderError::Unsupported) => continue,
+            Err(error @ (ProviderError::Network(_) | ProviderError::Unavailable(_))) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
             answer => return answer,
         }
     }
-    Err(ProviderError::Unsupported)
+    Err(first_error.unwrap_or(ProviderError::Unsupported))
 }
 
 #[cfg(test)]
@@ -259,22 +272,43 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_come_from_the_first_source_that_can_give_them() {
+    fn a_search_snapshot_forgets_the_sources_that_left_mid_flight() {
+        let pruned = prune_targets(&ids(&["ytm", "casa"]), &ids(&["ytm"]));
+        assert_eq!(pruned, ["ytm"]);
+        assert!(prune_targets(&[], &ids(&["ytm"])).is_empty());
+        // A source that is still there stays, even with nothing answered yet.
+        assert_eq!(prune_targets(&ids(&["ytm"]), &ids(&["ytm", "casa"])), ["ytm"]);
+    }
+
+    #[test]
+    fn suggestions_skip_sources_that_are_down() {
         let order = ids(&["casa", "ytm", "disco"]);
+        // A source that is down does not bury the ones after it: the first one that answers wins.
         let mut asked = Vec::new();
         let answer = first_suggestions(&order, |source| {
             asked.push(source.to_string());
             match source {
-                "casa" => Err(ProviderError::Unsupported),
+                "casa" => Err(ProviderError::Network("sin red".into())),
+                "ytm" => Err(ProviderError::Unsupported),
                 _ => Ok(vec!["amber".to_string()]),
             }
         });
         assert_eq!(answer, Ok(vec!["amber".to_string()]));
-        assert_eq!(asked, ["casa", "ytm"]);
-        // A real failure is the answer: it does not fall through to a source the user did not rank first.
-        let broken = first_suggestions(&order, |_| Err(ProviderError::Network("x".into())));
-        assert_eq!(broken, Err(ProviderError::Network("x".into())));
+        assert_eq!(asked, ["casa", "ytm", "disco"]);
+        // Every source down: the answer is the first failure, in the order of the sources.
+        let order = ids(&["casa", "ytm"]);
+        let broken = first_suggestions(&order, |source| {
+            Err(match source {
+                "casa" => ProviderError::Network("b".into()),
+                _ => ProviderError::Unavailable("a".into()),
+            })
+        });
+        assert_eq!(broken, Err(ProviderError::Network("b".into())));
+        // `Unsupported` everywhere is still "nobody suggests".
         assert_eq!(first_suggestions(&order, |_| Err(ProviderError::Unsupported)), Err(ProviderError::Unsupported));
         assert_eq!(first_suggestions(&[], |_| Ok(Vec::new())), Err(ProviderError::Unsupported));
+        // A real failure of another kind (credentials, …) is still the answer right away.
+        let refused = first_suggestions(&order, |_| Err(ProviderError::SignedOut));
+        assert_eq!(refused, Err(ProviderError::SignedOut));
     }
 }

@@ -56,6 +56,38 @@ pub fn move_item(queue: &mut [Track], index: usize, up: bool) -> bool {
     true
 }
 
+/// Where the song at `queue_index` of the `queue` lives in the repeat-all `cycle`: the occurrence
+/// of its id with the same rank among the duplicates, looking past the current song (the first
+/// entry of the cycle). With `[A, B, A]` as the cycle and `[B, A]` as the queue, the `A` at queue
+/// index 1 is the cycle index 2, not the current `A` at 0. Falls back to the first occurrence
+/// (usually the current song itself, after "anterior" put it back at the front of the queue).
+/// `None` when the cycle does not hold the song.
+pub fn cycle_position(cycle: &[Track], queue: &[Track], queue_index: usize) -> Option<usize> {
+    let id = queue.get(queue_index).map(|track| track.id.clone())?;
+    let rank = queue[..=queue_index].iter().filter(|track| track.id == id).count();
+    let mut seen = 0;
+    let after_current = cycle.iter().enumerate().skip(1).find_map(|(at, track)| {
+        if track.id == id {
+            seen += 1;
+            (seen == rank).then_some(at)
+        } else {
+            None
+        }
+    });
+    after_current.or_else(|| cycle.iter().position(|track| track.id == id))
+}
+
+/// Takes one `id` out of the repeat-all `cycle`, sparing the current song (the first entry) while
+/// any other occurrence is left. Taking the second `A` of `[A, B, A]` out of the queue must take
+/// the last `A` out of the cycle, not the current one.
+pub fn remove_from_cycle(cycle: &mut Vec<Track>, id: &str) {
+    let after_current = cycle.iter().skip(1).position(|track| track.id == id).map(|at| at + 1);
+    let at = after_current.or_else(|| cycle.iter().position(|track| track.id == id));
+    if let Some(at) = at {
+        cycle.remove(at);
+    }
+}
+
 /// The queue as it was before "Vaciar", with what is needed to know whether bringing it back
 /// still makes sense.
 #[derive(Clone, Debug)]
@@ -292,6 +324,56 @@ mod tests {
         let (only, rest) = restart_cycle(&songs(&["z"]), true, 5).unwrap();
         assert_eq!(only.id, "z");
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn removing_from_the_cycle_spares_the_current_song() {
+        // `[A, B, A]` with `[B, A]` left to play: taking the queued `A` out takes the last one
+        // out of the cycle, not the current one at 0.
+        let mut cycle = songs(&["a", "b", "a"]);
+        remove_from_cycle(&mut cycle, "a");
+        assert_eq!(ids(&cycle), ["a", "b"]);
+        // Taking `B` out leaves `[A, A]`.
+        let mut cycle = songs(&["a", "b", "a"]);
+        remove_from_cycle(&mut cycle, "b");
+        assert_eq!(ids(&cycle), ["a", "a"]);
+        // A song that is only the current one still goes: nothing else matches.
+        let mut cycle = songs(&["a", "b"]);
+        remove_from_cycle(&mut cycle, "a");
+        assert_eq!(ids(&cycle), ["b"]);
+        // Unknown ids change nothing.
+        let mut cycle = songs(&["a"]);
+        remove_from_cycle(&mut cycle, "z");
+        assert_eq!(ids(&cycle), ["a"]);
+    }
+
+    #[test]
+    fn the_queue_index_maps_to_the_matching_occurrence_in_the_cycle() {
+        let cycle = songs(&["a", "b", "a"]);
+        let queue = songs(&["b", "a"]);
+        assert_eq!(cycle_position(&cycle, &queue, 0), Some(1));
+        // Not the first `A` (the current one): the second one.
+        assert_eq!(cycle_position(&cycle, &queue, 1), Some(2));
+        // The rank counts within the queue: the second `A` of the queue is the second `A` past
+        // the current one.
+        let queue = songs(&["a", "a"]);
+        assert_eq!(cycle_position(&cycle, &queue, 0), Some(2));
+        // Only one `A` past the current one: the second falls back to the current song itself.
+        assert_eq!(cycle_position(&cycle, &queue, 1), Some(0));
+        assert_eq!(cycle_position(&cycle, &queue, 9), None);
+        assert_eq!(cycle_position(&[], &queue, 0), None);
+    }
+
+    #[test]
+    fn moving_in_the_queue_mirrors_in_the_cycle() {
+        // Moving `B` up in `[B, A]` swaps the same two entries in `[A, B, A]`.
+        let cycle = songs(&["a", "b", "a"]);
+        let queue = songs(&["b", "a"]);
+        let from = cycle_position(&cycle, &queue, 0).unwrap();
+        let to = cycle_position(&cycle, &queue, 1).unwrap();
+        let mut mirrored = cycle.clone();
+        mirrored.swap(from, to);
+        assert_eq!(ids(&mirrored), ["a", "a", "b"]);
     }
 
     #[test]

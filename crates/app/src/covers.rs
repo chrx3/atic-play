@@ -35,8 +35,13 @@ const CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Hard cap on entries, for pages that ask for hundreds of covers.
 const CACHE_ENTRIES: usize = 1200;
 /// Art drawn this recently is on screen (or just was): evicting it would make it download and
-/// fade in again on the next frame, over and over. The cache runs over budget instead.
+/// fade in again on the next frame, over and over. The cache runs over budget instead — but only
+/// up to [`HARD_BYTES`]: a grid of hundreds of distinct covers must not grow it without limit.
 const ON_SCREEN: Duration = Duration::from_secs(10);
+/// Second, unconditional cap (1.5x the budget): past it even what is on screen goes, oldest
+/// first. Scrolling fast through hundreds of distinct covers keeps every one "seen", so the
+/// budget alone would never evict anything.
+const HARD_BYTES: usize = CACHE_BYTES * 3 / 2;
 /// Downloads at once. A home page asks for dozens of covers in one frame and those downloads
 /// share the background executor with the search, the lyrics and the album page.
 const MAX_IN_FLIGHT: usize = 5;
@@ -425,36 +430,55 @@ impl CoverCache {
         while self.bytes > CACHE_BYTES
             || self.large.len() + self.medium.len() + self.thumbs.len() > CACHE_ENTRIES
         {
-            let victim = [ArtSize::Large, ArtSize::Medium, ArtSize::Thumb]
-                .into_iter()
-                .filter_map(|size| self.oldest(size).map(|(url, used)| (url, size, used)))
-                .min_by_key(|(_, _, used)| *used);
-            let Some((url, size, _)) = victim else {
+            if !self.evict_one(true) {
                 break;
-            };
-            if let Some(entry) = self.map_mut(size).remove(&url) {
-                self.bytes = self.bytes.saturating_sub(entry.bytes);
-                if let Some(image) = entry.image {
-                    self.dropped.push(image);
-                }
             }
-            if !self.large.contains_key(&url)
-                && !self.medium.contains_key(&url)
-                && !self.thumbs.contains_key(&url)
-            {
-                // The seed is tiny, but a page that saw these covers is gone too.
-                self.seeds.remove(&url);
+        }
+        // Past the hard cap even what is on screen goes, oldest first: a fast scroll through
+        // hundreds of distinct covers keeps everything "seen", so the budget above evicts nothing.
+        while self.bytes > HARD_BYTES {
+            if !self.evict_one(false) {
+                break;
             }
         }
     }
 
-    /// The entry drawn least recently in `size`.
-    fn oldest(&self, size: ArtSize) -> Option<(String, u64)> {
-        self.map(size)
-            .iter()
-            .filter(|(_, entry)| entry.image.is_some() && entry.seen.get().elapsed() > ON_SCREEN)
-            .min_by_key(|(_, entry)| entry.used.get())
-            .map(|(url, entry)| (url.clone(), entry.used.get()))
+    /// Evicts the least recently drawn entry. With `spare_screen` only what has not been drawn
+    /// for [`ON_SCREEN`] may go; without it anything may. `false` when there is nothing to evict.
+    fn evict_one(&mut self, spare_screen: bool) -> bool {
+        let mut oldest: Option<(String, ArtSize, u64)> = None;
+        for size in [ArtSize::Large, ArtSize::Medium, ArtSize::Thumb] {
+            let candidate = self
+                .map(size)
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.image.is_some() && (!spare_screen || entry.seen.get().elapsed() > ON_SCREEN)
+                })
+                .min_by_key(|(_, entry)| entry.used.get())
+                .map(|(url, entry)| (url.clone(), size, entry.used.get()));
+            if candidate.as_ref().is_some_and(|(_, _, used)| {
+                oldest.as_ref().is_none_or(|(_, _, kept)| *used < *kept)
+            }) {
+                oldest = candidate;
+            }
+        }
+        let Some((url, size, _)) = oldest else {
+            return false;
+        };
+        if let Some(entry) = self.map_mut(size).remove(&url) {
+            self.bytes = self.bytes.saturating_sub(entry.bytes);
+            if let Some(image) = entry.image {
+                self.dropped.push(image);
+            }
+        }
+        if !self.large.contains_key(&url)
+            && !self.medium.contains_key(&url)
+            && !self.thumbs.contains_key(&url)
+        {
+            // The seed is tiny, but a page that saw these covers is gone too.
+            self.seeds.remove(&url);
+        }
+        true
     }
 
     /// Notifies the observers at most once per [`NOTIFY_BATCH`], however many covers land.
@@ -838,6 +862,23 @@ mod tests {
         assert!(cache.large.contains_key("a"));
         assert!(cache.dropped.is_empty());
         assert!(cache.bytes > CACHE_BYTES);
+    }
+
+    #[test]
+    fn past_the_hard_cap_even_what_is_on_screen_goes() {
+        let mut cache = CoverCache::new();
+        // Every cover drawn this instant (a fast scroll through a grid of distinct covers), and
+        // past 1.5x the budget: the soft cap alone would evict nothing.
+        for i in 0..150u64 {
+            insert(&mut cache, &format!("big{i:03}"), ArtSize::Large, i, Instant::now());
+        }
+        assert!(cache.bytes > HARD_BYTES);
+        cache.trim();
+        assert!(cache.bytes <= HARD_BYTES, "the cache fits again: {}", cache.bytes);
+        // Oldest drawn first: the first covers went, the latest stayed.
+        assert!(!cache.large.contains_key("big000"));
+        assert!(cache.large.contains_key("big149"));
+        assert!(!cache.dropped.is_empty());
     }
 
     #[test]
