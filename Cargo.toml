@@ -13,6 +13,9 @@ members = [
     "crates/scrobble",
     "crates/import",
     "crates/external",
+    "crates/tidal",
+    "crates/adapter-radio",
+    "crates/adapter-archive",
 ]
 
 [workspace.package]

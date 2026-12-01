@@ -5147,6 +5147,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "play-adapter-archive"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
+name = "play-adapter-radio"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ureq",
+]
+
+[[package]]
 name = "play-audio"
 version = "0.1.0"
 dependencies = [
@@ -5255,6 +5273,18 @@ version = "0.1.0"
 dependencies = [
  "log",
  "md5",
+ "play-provider",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
+name = "play-tidal"
+version = "0.1.0"
+dependencies = [
+ "log",
  "play-provider",
  "serde",
  "serde_json",
