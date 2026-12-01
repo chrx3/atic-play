@@ -27,9 +27,34 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the reader waits for data before the download is declared stuck.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// When this many consumed bytes are at the front of the buffer, they are dropped: the decoder
+/// reads through the file, and keeping what it already played would end up holding the whole song.
+const COMPACT_AT: usize = 1024 * 1024;
+
 /// The `Range` header we send for `[start, end]`.
 pub fn range_header(start: u64, end: u64) -> String {
     format!("bytes={start}-{end}")
+}
+
+/// `true` for the status codes a retry can fix: rate limits and server-side hiccups.
+fn is_transient_status(code: u16) -> bool {
+    matches!(code, 408 | 425 | 429) || (500..=599).contains(&code)
+}
+
+/// The agent every track downloads with: a new one per song would pay a new TLS handshake each
+/// time and throw away its connections. `ureq::Agent` is cheap to clone (it shares the pool).
+fn shared_agent() -> ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT
+        .get_or_init(|| {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .timeout_global(Some(REQUEST_TIMEOUT))
+                .user_agent("atic-play/0.1")
+                .build()
+                .new_agent()
+        })
+        .clone()
 }
 
 /// The last byte of the range we ask for, clamped to the size of the file when we know it.
@@ -83,6 +108,10 @@ struct State {
     pos: usize,
     /// The offset of the next range request.
     next: u64,
+    /// Last byte of the contiguous data already here or being downloaded: everything between
+    /// `start` and here will be in `buf` when the ranges finish, so a seek into it can wait
+    /// instead of throwing the download away.
+    fill_end: u64,
     /// Set when the server refused or the network died.
     error: Option<String>,
     /// Set when there is nothing left to download.
@@ -139,12 +168,7 @@ impl HttpSource {
         content_length: Option<u64>,
         on_data: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, FetchError> {
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(REQUEST_TIMEOUT))
-            .user_agent("atic-play/0.1")
-            .build()
-            .new_agent();
+        let agent = shared_agent();
 
         let inner = Arc::new(Inner {
             url: url.to_string(),
@@ -155,6 +179,7 @@ impl HttpSource {
                 buf: Vec::new(),
                 pos: 0,
                 next: 0,
+                fill_end: 0,
                 error: None,
                 eof: false,
                 epoch: 0,
@@ -168,11 +193,12 @@ impl HttpSource {
         if content_length.is_none() {
             // Learn how big the file is before anybody asks.
             let end = range_end(0, None);
-            let bytes = fetch_with_retry(&inner, 0, end)?;
+            let received = fetch_into(&inner, 0, end, 0)?;
             let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
-            state.buf = bytes;
-            state.next = state.buf.len() as u64;
-            if state.next == 0 {
+            state.next = received;
+            state.fill_end = received.saturating_sub(1);
+            // A range that came short means the file ended: asking for more would only fail.
+            if received < end.saturating_add(1) {
                 state.eof = true;
             }
             drop(state);
@@ -198,7 +224,9 @@ impl HttpSource {
 
     /// A handle that can stop the download from anywhere.
     pub fn cancel_handle(&self) -> CancelHandle {
-        CancelHandle { inner: Arc::clone(&self.inner) }
+        CancelHandle {
+            inner: Arc::clone(&self.inner),
+        }
     }
 }
 
@@ -216,12 +244,22 @@ impl CancelHandle {
     }
 }
 
-/// Downloads `start..=end`, retrying a couple of times when the network stumbles.
-fn fetch_with_retry(inner: &Inner, start: u64, end: u64) -> Result<Vec<u8>, FetchError> {
+/// Downloads `start..=end`, appending every piece to the buffer as it arrives so the reader (the
+/// decoder) can start before the whole range is here, and retrying only what is left when the
+/// network stumbles.
+fn fetch_into(inner: &Inner, start: u64, end: u64, epoch: u64) -> Result<u64, FetchError> {
+    if start > end {
+        return Ok(0);
+    }
+    let mut appended = 0;
     let mut last = None;
     for attempt in 0..RETRIES {
-        match fetch(inner, start, end) {
-            Ok(bytes) => return Ok(bytes),
+        let from = start + appended;
+        if from > end {
+            break;
+        }
+        match fetch_piece(inner, from, end, epoch, &mut appended) {
+            Ok(()) => return Ok(appended),
             Err(FetchError::Fatal(msg)) => return Err(FetchError::Fatal(msg)),
             Err(FetchError::Transient(msg)) => {
                 last = Some(msg);
@@ -231,12 +269,28 @@ fn fetch_with_retry(inner: &Inner, start: u64, end: u64) -> Result<Vec<u8>, Fetc
             }
         }
     }
-    Err(FetchError::Transient(last.unwrap_or_else(|| "la descarga falló".into())))
+    if appended > 0 && start + appended > end {
+        return Ok(appended);
+    }
+    Err(FetchError::Transient(
+        last.unwrap_or_else(|| "la descarga falló".into()),
+    ))
 }
 
-/// One range request.
-fn fetch(inner: &Inner, start: u64, end: u64) -> Result<Vec<u8>, FetchError> {
-    let mut request = inner.agent.get(&inner.url).header("Range", range_header(start, end));
+/// One range request, streamed into the buffer. `appended` counts what this range has added so far
+/// (including earlier attempts), so a retry asks for the rest.
+fn fetch_piece(
+    inner: &Inner,
+    start: u64,
+    end: u64,
+    epoch: u64,
+    appended: &mut u64,
+) -> Result<(), FetchError> {
+    let requested = Instant::now();
+    let mut request = inner
+        .agent
+        .get(&inner.url)
+        .header("Range", range_header(start, end));
     for (name, value) in &inner.headers {
         request = request.header(name.as_str(), value.as_str());
     }
@@ -265,12 +319,17 @@ fn fetch(inner: &Inner, start: u64, end: u64) -> Result<Vec<u8>, FetchError> {
                 "el servidor no autorizó la descarga (403) del rango {start}-{end}"
             )));
         }
-        416 => return Ok(Vec::new()),
+        416 => return Ok(()),
+        code if is_transient_status(code) => {
+            return Err(FetchError::Transient(format!("HTTP {code}")));
+        }
         code => return Err(FetchError::Fatal(format!("HTTP {code}"))),
     }
 
     if status == 200 && start != 0 {
-        return Err(FetchError::Fatal("el servidor no respeta los rangos pedidos".into()));
+        return Err(FetchError::Fatal(
+            "el servidor no respeta los rangos pedidos".into(),
+        ));
     }
 
     // Learn the size of the file if we can.
@@ -278,21 +337,56 @@ fn fetch(inner: &Inner, start: u64, end: u64) -> Result<Vec<u8>, FetchError> {
         .as_deref()
         .and_then(total_from_content_range)
         .or_else(|| {
-            if status == 200 { content_length.as_deref().and_then(total_from_content_length) } else { None }
+            if status == 200 {
+                content_length
+                    .as_deref()
+                    .and_then(total_from_content_length)
+            } else {
+                None
+            }
         });
     if let Some(total) = total {
         inner.total.store(total, Ordering::Relaxed);
     }
 
-    let wanted = end.saturating_sub(start).saturating_add(1);
-    let mut buf = Vec::with_capacity(wanted.min(1024 * 1024) as usize);
-    let reader = response.body_mut().as_reader();
-    reader
-        .take(wanted)
-        .read_to_end(&mut buf)
-        .map_err(|err| FetchError::Transient(err.to_string()))?;
-
-    Ok(buf)
+    let mut piece = vec![0u8; 32 * 1024];
+    let mut left = end.saturating_sub(start).saturating_add(1);
+    let mut reader = response.body_mut().as_reader();
+    let mut first = true;
+    while left > 0 {
+        let want = piece.len().min(left as usize);
+        let read = reader
+            .read(&mut piece[..want])
+            .map_err(|err| FetchError::Transient(err.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        {
+            let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
+            // The reader jumped while this range was on its way: throw it away.
+            if state.epoch != epoch {
+                return Ok(());
+            }
+            state.buf.extend_from_slice(&piece[..read]);
+            state.next = start + *appended + read as u64;
+        }
+        *appended += read as u64;
+        left -= read as u64;
+        if first {
+            log::debug!(
+                "range {start}-{end}: first {read} bytes after {:?}",
+                requested.elapsed()
+            );
+            first = false;
+        }
+        inner.on_data.call();
+        inner.signal.notify_all();
+    }
+    log::debug!(
+        "range {start}-{end}: complete after {:?}",
+        requested.elapsed()
+    );
+    Ok(())
 }
 
 /// Keeps the download ahead of the reader.
@@ -307,7 +401,7 @@ fn prefetch_loop(weak: Weak<Inner>) {
             return;
         }
 
-        let (start, end, epoch) = {
+        let (start, end, epoch, total) = {
             let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
             loop {
                 if inner.cancelled.load(Ordering::Relaxed) {
@@ -331,11 +425,21 @@ fn prefetch_loop(weak: Weak<Inner>) {
                 0 => None,
                 total => Some(total),
             };
-            (state.next, range_end(state.next, total), state.epoch)
+            let end = range_end(state.next, total);
+            state.fill_end = state.fill_end.max(end);
+            (state.next, end, state.epoch, total)
         };
 
-        let bytes = match fetch_with_retry(&inner, start, end) {
-            Ok(bytes) => bytes,
+        if matches!(total, Some(total) if start >= total) {
+            let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
+            state.eof = true;
+            drop(state);
+            inner.signal.notify_all();
+            continue;
+        }
+
+        let received = match fetch_into(&inner, start, end, epoch) {
+            Ok(received) => received,
             Err(err) => {
                 if let Some(inner) = weak.upgrade() {
                     let mut state = inner.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -354,8 +458,6 @@ fn prefetch_loop(weak: Weak<Inner>) {
             // The reader jumped somewhere else while we were downloading: throw this away.
             continue;
         }
-        let received = bytes.len() as u64;
-        state.buf.extend_from_slice(&bytes);
         state.next = start + received;
         let total = inner.total.load(Ordering::Relaxed);
         if received == 0 || (total > 0 && state.next >= total) || received < end - start + 1 {
@@ -372,9 +474,20 @@ impl Read for HttpSource {
         if buf.is_empty() {
             return Ok(0);
         }
-        let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let waiting_since = Instant::now();
         loop {
+            if state.pos >= COMPACT_AT && state.pos <= state.buf.len() {
+                // Everything before `pos` has been read: drop it and move the window.
+                let used = state.pos;
+                state.buf.drain(..used);
+                state.start += used as u64;
+                state.pos = 0;
+            }
             if state.pos < state.buf.len() {
                 let count = (state.buf.len() - state.pos).min(buf.len());
                 buf[..count].copy_from_slice(&state.buf[state.pos..state.pos + count]);
@@ -389,7 +502,10 @@ impl Read for HttpSource {
                 return Ok(0);
             }
             if self.inner.cancelled.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "descarga cancelada"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "descarga cancelada",
+                ));
             }
             if waiting_since.elapsed() > STALL_TIMEOUT {
                 return Err(io::Error::new(
@@ -409,7 +525,11 @@ impl Read for HttpSource {
 
 impl Seek for HttpSource {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let mut state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
         let target = match pos {
             SeekFrom::Start(offset) => offset,
             SeekFrom::Current(delta) => {
@@ -423,12 +543,31 @@ impl Seek for HttpSource {
             SeekFrom::End(delta) => {
                 let total = self.inner.total.load(Ordering::Relaxed);
                 if total == 0 {
-                    return Err(io::Error::new(io::ErrorKind::Unsupported, "tamaño desconocido"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "tamaño desconocido",
+                    ));
                 }
                 let total = total as i64;
                 (total + delta).max(0) as u64
             }
         };
+
+        log::debug!("source: seek to {target}");
+        let total = self.inner.total.load(Ordering::Relaxed);
+        if total > 0 && target >= total {
+            // The demuxer (and the app's timeline) can ask for the end: that is EOF, not a range
+            // request that fails. A new epoch drops whatever range was on its way.
+            state.epoch = state.epoch.wrapping_add(1);
+            state.buf.clear();
+            state.start = total;
+            state.pos = 0;
+            state.next = total;
+            state.fill_end = total;
+            state.eof = true;
+            self.inner.signal.notify_all();
+            return Ok(target);
+        }
 
         // The bytes may already be here: moving the cursor is much cheaper than asking the
         // server for them again.
@@ -439,11 +578,21 @@ impl Seek for HttpSource {
             return Ok(target);
         }
 
+        // The byte is in the span the downloader already asked for: the data will arrive right
+        // here. Waiting for it is what keeps the fragmented MP4 demuxer (which moves forward
+        // fragment by fragment) from cancelling and re-requesting the whole range each time.
+        if target >= state.start && target <= state.fill_end {
+            state.pos = (target - state.start) as usize;
+            self.inner.signal.notify_all();
+            return Ok(target);
+        }
+
         state.epoch = state.epoch.wrapping_add(1);
         state.buf.clear();
         state.pos = 0;
         state.start = target;
         state.next = target;
+        state.fill_end = target;
         state.eof = false;
         self.inner.signal.notify_all();
         Ok(target)
@@ -485,10 +634,23 @@ mod tests {
 
     #[test]
     fn the_size_comes_from_the_content_range() {
-        assert_eq!(total_from_content_range("bytes 0-524287/1234567"), Some(1_234_567));
+        assert_eq!(
+            total_from_content_range("bytes 0-524287/1234567"),
+            Some(1_234_567)
+        );
         assert_eq!(total_from_content_range("bytes 100-199/200"), Some(200));
         assert_eq!(total_from_content_range("bytes 0-1/*"), None);
         assert_eq!(total_from_content_range("nonsense"), None);
+    }
+
+    #[test]
+    fn only_rate_limits_and_server_errors_are_worth_retrying() {
+        assert!(is_transient_status(429));
+        assert!(is_transient_status(503));
+        assert!(is_transient_status(500));
+        assert!(!is_transient_status(403));
+        assert!(!is_transient_status(404));
+        assert!(!is_transient_status(410));
     }
 
     #[test]
@@ -554,8 +716,81 @@ mod network_tests {
         // Jump back to the beginning: the bytes have to arrive again.
         source.seek(SeekFrom::Start(0)).expect("the seek works");
         let mut again = Vec::new();
-        source.read_to_end(&mut again).expect("the file arrives again");
+        source
+            .read_to_end(&mut again)
+            .expect("the file arrives again");
         assert_eq!(again, body);
+    }
+
+    /// A seek to the end of the file is EOF, not a failed download.
+    #[test]
+    #[ignore]
+    fn a_seek_to_the_end_is_the_end() {
+        let body: Vec<u8> = (0..1000u32).map(|value| (value % 251) as u8).collect();
+        let server = testing::serve(body.clone());
+        let mut source =
+            HttpSource::new(&server.url, &[], Some(1000), || {}).expect("the download starts");
+        source.seek(SeekFrom::Start(1000)).expect("the seek works");
+        let mut rest = Vec::new();
+        source.read_to_end(&mut rest).expect("EOF is fine");
+        assert!(rest.is_empty());
+    }
+
+    /// The buffer drops what was already read: a long song is not kept in memory.
+    #[test]
+    #[ignore]
+    fn the_buffer_does_not_keep_the_whole_file() {
+        let body: Vec<u8> = (0..3_000_000u32).map(|value| (value % 251) as u8).collect();
+        let server = testing::serve(body.clone());
+        let mut source = HttpSource::new(
+            &server.url,
+            &[],
+            Some(body.len() as u64),
+            || {},
+        )
+        .expect("the download starts");
+        let mut all = Vec::new();
+        source.read_to_end(&mut all).expect("the file arrives");
+        assert_eq!(all, body);
+        let buffered = source
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .buf
+            .len();
+        assert!(
+            buffered < 2 * COMPACT_AT + CHUNK as usize,
+            "the buffer kept {buffered} bytes"
+        );
+    }
+
+    /// A jump into the range that is on its way waits for it instead of cancelling it and asking
+    /// for the same bytes again: the MP4 demuxer moves forward fragment by fragment at the start.
+    #[test]
+    #[ignore]
+    fn a_forward_seek_into_the_arriving_range_does_not_start_over() {
+        let body: Vec<u8> = (0..2_000_000u32).map(|value| (value % 251) as u8).collect();
+        let server = testing::serve(body.clone());
+
+        let mut source = HttpSource::new(&server.url, &[], Some(body.len() as u64), || {})
+            .expect("the download starts");
+
+        // Time for the prefetcher to claim the first range (512 KiB).
+        std::thread::sleep(Duration::from_millis(30));
+        source
+            .seek(SeekFrom::Start(100_000))
+            .expect("the seek works");
+
+        let mut chunk = vec![0u8; 1_000];
+        source.read_exact(&mut chunk).expect("the bytes arrive");
+        assert_eq!(chunk, body[100_000..101_000]);
+        // One range, or two if the first was already complete: never one per jump.
+        let requests = server.requests();
+        assert!(
+            requests <= 2,
+            "the download started over: {requests} requests"
+        );
     }
 
     /// The bytes that are already downloaded are not asked for again.
@@ -580,7 +815,11 @@ mod network_tests {
         let mut middle = vec![0u8; 100];
         source.read_exact(&mut middle).expect("the bytes arrive");
         assert_eq!(middle, body[10..110]);
-        assert_eq!(server.requests(), before, "no hace falta descargar otra vez");
+        assert_eq!(
+            server.requests(),
+            before,
+            "no hace falta descargar otra vez"
+        );
     }
 
     /// A reader that waits too long gives up with an error instead of hanging.
@@ -608,7 +847,8 @@ mod network_tests {
         });
 
         let url = format!("http://{address}/audio.m4a");
-        let mut source = HttpSource::new(&url, &[], Some(1024), || {}).expect("the download starts");
+        let mut source =
+            HttpSource::new(&url, &[], Some(1024), || {}).expect("the download starts");
 
         let mut buf = [0u8; 16];
         let started = Instant::now();
@@ -623,7 +863,9 @@ mod network_tests {
 
         let err = result.expect_err("la descarga should've fallen");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(elapsed >= STALL_TIMEOUT, "falló demasiado pronto: {elapsed:?}");
+        assert!(
+            elapsed >= STALL_TIMEOUT,
+            "falló demasiado pronto: {elapsed:?}"
+        );
     }
 }
-

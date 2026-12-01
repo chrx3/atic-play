@@ -12,8 +12,7 @@ use gpui::{
     AnyElement, App, Bounds, Context, Entity, Font, FontFeatures, FontStyle, FontWeight, Hsla,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Render, ScrollHandle,
     SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, linear_color_stop,
-    linear_gradient, point, px, relative,
-    prelude::FluentBuilder as _,
+    linear_gradient, point, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
     Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
@@ -68,7 +67,11 @@ impl MiniPlayer {
         }
     }
 
-    fn cover(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
+    fn cover(
+        &mut self,
+        url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<gpui::RenderImage>> {
         let peeked = { self.covers.read(cx).peek(url) };
         if peeked.is_some() {
             return peeked;
@@ -131,7 +134,7 @@ impl Render for MiniPlayer {
         };
         let title = track
             .as_ref()
-            .map_or_else(|| "Nada sonando".to_string(), |t| t.title.clone());
+            .map_or_else(|| "Sin canción".to_string(), |t| t.title.clone());
         let subtitle = track
             .as_ref()
             .map_or_else(|| "Elige algo en Inicio".to_string(), Track::subtitle);
@@ -184,7 +187,11 @@ impl Render for MiniPlayer {
                     .when(shuffle, |button| button.tonal())
                     .size(px(40.))
                     .disabled(!has_track)
-                    .tooltip(if shuffle { "Aleatorio activo" } else { "Aleatorio" })
+                    .tooltip(if shuffle {
+                        "Aleatorio activo"
+                    } else {
+                        "Aleatorio"
+                    })
                     .on_click(crate::model::click(&model, |model, cx| {
                         model.toggle_shuffle(cx)
                     })),
@@ -231,18 +238,16 @@ impl Render for MiniPlayer {
         }
 
         // The progress: the groove is always visible, the wave only while it plays.
-        let wave = animate_f32(
-            "mini-wave",
-            CALM,
-            if playing { 1. } else { 0. },
-            window,
-            cx,
-        );
+        let wave = animate_f32("mini-wave", CALM, if playing { 1. } else { 0. }, window, cx);
         // The wave flattens as it goes, the way it does in M3 Expressive.
         let amplitude = animate_f32(
             "mini-wave-amp",
             CALM,
-            if playing { WavyProgress::DEFAULT_AMPLITUDE } else { 0. },
+            if playing {
+                WavyProgress::DEFAULT_AMPLITUDE
+            } else {
+                0.
+            },
             window,
             cx,
         );
@@ -265,16 +270,9 @@ impl Render for MiniPlayer {
                             .opacity(1. - wave)
                             .child(progress_track(fraction, &s)),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset(px(0.))
-                            .opacity(wave)
-                            .child(
-                                WavyProgress::new("mini-wave-bar", Some(fraction))
-                                    .amplitude(amplitude),
-                            ),
-                    ),
+                    .child(div().absolute().inset(px(0.)).opacity(wave).child(
+                        WavyProgress::new("mini-wave-bar", Some(fraction)).amplitude(amplitude),
+                    )),
             )
             .when(layout.total, |d| d.child(duration_label(duration, true)));
 
@@ -293,23 +291,20 @@ impl Render for MiniPlayer {
                 ),
             Volume::Button => {
                 let panel = cx.entity();
-                div()
-                    .id("mini-volume")
-                    .relative()
-                    .child(
-                        IconButton::new("mini-volume-button", icon(volume_icon_name(volume)))
-                            .size(px(40.))
-                            .tooltip("Volumen")
-                            .on_click({
-                                let panel = panel.clone();
-                                move |_, _, cx| {
-                                    panel.update(cx, |panel, cx| {
-                                        panel.volume_open = !panel.volume_open;
-                                        cx.notify();
-                                    })
-                                }
-                            }),
-                    )
+                div().id("mini-volume").relative().child(
+                    IconButton::new("mini-volume-button", icon(volume_icon_name(volume)))
+                        .size(px(40.))
+                        .tooltip("Volumen")
+                        .on_click({
+                            let panel = panel.clone();
+                            move |_, _, cx| {
+                                panel.update(cx, |panel, cx| {
+                                    panel.volume_open = !panel.volume_open;
+                                    cx.notify();
+                                })
+                            }
+                        }),
+                )
             }
         };
 
@@ -519,7 +514,11 @@ impl NowPlaying {
         }
     }
 
-    fn cover(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
+    fn cover(
+        &mut self,
+        url: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<gpui::RenderImage>> {
         let peeked = { self.covers.read(cx).peek(url) };
         if peeked.is_some() {
             return peeked;
@@ -602,7 +601,12 @@ impl NowPlaying {
         model.update(cx, |model, cx| model.seek(value, cx));
     }
 
-    fn lyrics(&mut self, s: &Scheme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn lyrics(
+        &mut self,
+        s: &Scheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let state = self.model.read(cx).lyrics.clone();
         let position = Duration::from_secs_f32(self.clock.read(cx).position.max(0.));
         let content: AnyElement = match state {
@@ -622,21 +626,41 @@ impl NowPlaying {
                 )
                 .into_any_element(),
             LyricsState::None => note(s, "Sin letra para esta canción.").into_any_element(),
-            LyricsState::Failed(err) => note(s, err.as_ref()).into_any_element(),
+            LyricsState::Failed(err) => {
+                let message = crate::page::human_error(err.as_ref());
+                note(s, &message).into_any_element()
+            }
             LyricsState::Ready(lyrics) => match &*lyrics {
                 play_lyrics::Lyrics::Instrumental => {
                     note(s, "Es instrumental: no hay letra que cantar.").into_any_element()
                 }
                 play_lyrics::Lyrics::Plain(text) => {
-                    let mut body = div().flex().flex_col().gap(px(10.));
-                    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                        body = body.child(
-                            div()
-                                .text_size(px(15.))
-                                .text_color(s.on_surface)
-                                .child(line.trim().to_string()),
-                        );
+                    // The blank lines of the text are the breaks between stanzas: keeping them
+                    // as gaps is what turns a wall of lines into something readable.
+                    let mut body = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(18.))
+                        .max_w(px(560.))
+                        .py(px(10.));
+                    let mut stanza: Vec<&str> = Vec::new();
+                    for line in text.lines().chain(std::iter::once("")) {
+                        if line.trim().is_empty() {
+                            if !stanza.is_empty() {
+                                body = body.child(
+                                    div()
+                                        .text_size(px(16.))
+                                        .line_height(px(26.))
+                                        .text_color(s.on_surface)
+                                        .child(stanza.join("\n")),
+                                );
+                                stanza.clear();
+                            }
+                        } else {
+                            stanza.push(line.trim());
+                        }
                     }
+                    body = body.child(lyrics_credit(&s));
                     div()
                         .id("lyrics-plain")
                         .flex_1()
@@ -672,28 +696,59 @@ impl NowPlaying {
                     let x = f32::from(self.lyrics_scroll.offset().x);
                     self.lyrics_scroll.set_offset(point(px(x), px(y)));
 
-                    let mut body = div().flex().flex_col().gap(px(12.)).py(px(120.));
+                    // Before the first line is sung (or while the song has not started), the
+                    // first line is the anchor: it is about to come and the panel should not look
+                    // like an empty column of text.
+                    let upcoming = active.is_none().then_some(0);
+                    let pad = if active.is_some() { 120. } else { 24. };
+                    let mut body = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .max_w(px(560.))
+                        .py(px(pad));
                     for (index, line) in lines.iter().enumerate() {
                         let is_active = active == Some(index);
+                        let is_upcoming = upcoming == Some(index);
                         let color = animate_color(
                             ("lyric", index),
                             CALM,
-                            if is_active {
-                                s.on_surface
-                            } else {
-                                s.on_surface_variant
+                            match (is_active, is_upcoming) {
+                                (true, _) => s.on_surface,
+                                (_, true) => alpha(s.on_surface, 0.9),
+                                _ => alpha(s.on_surface_variant, 0.8),
                             },
                             window,
                             cx,
                         );
+                        // The line being sung is the one the eye should find: bigger, heavier and
+                        // in the surface colour; the rest are a step back.
+                        let size = animate_f32(
+                            ("lyric-size", index),
+                            CALM,
+                            match (is_active, is_upcoming) {
+                                (true, _) => 20.,
+                                (_, true) => 18.,
+                                _ => 16.,
+                            },
+                            window,
+                            cx,
+                        );
+                        let weight = match (is_active, is_upcoming) {
+                            (true, _) => FontWeight(600.),
+                            (_, true) => FontWeight(550.),
+                            _ => FontWeight(450.),
+                        };
                         body = body.child(
                             div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight(500.))
+                                .text_size(px(size))
+                                .line_height(px(size * 1.4))
+                                .font_weight(weight)
                                 .text_color(color)
                                 .child(line.text.clone()),
                         );
                     }
+                    body = body.child(lyrics_credit(&s));
                     div()
                         .id("lyrics-synced")
                         .flex_1()
@@ -770,15 +825,20 @@ impl Render for NowPlaying {
         };
         let title = track
             .as_ref()
-            .map_or_else(|| "Nada sonando".to_string(), |t| t.title.clone());
-        let subtitle = track
-            .as_ref()
-            .map_or_else(|| "Elige una canción para empezar".to_string(), Track::subtitle);
+            .map_or_else(|| "Sin canción".to_string(), |t| t.title.clone());
+        let subtitle = track.as_ref().map_or_else(
+            || "Elige una canción para empezar".to_string(),
+            Track::subtitle,
+        );
 
         let backdrop = Shape::new(ShapeName::Cookie12)
             .size(px(206.))
             .color(alpha(s.tertiary_container, 0.7));
-        let backdrop = if playing { backdrop.spin(70.) } else { backdrop };
+        let backdrop = if playing {
+            backdrop.spin(70.)
+        } else {
+            backdrop
+        };
         let stage = div()
             .relative()
             .flex()
@@ -858,7 +918,11 @@ impl Render for NowPlaying {
                     .when(shuffle, |button| button.tonal())
                     .size(px(44.))
                     .disabled(!has_track)
-                    .tooltip(if shuffle { "Aleatorio activo" } else { "Aleatorio" })
+                    .tooltip(if shuffle {
+                        "Aleatorio activo"
+                    } else {
+                        "Aleatorio"
+                    })
                     .on_click(crate::model::click(&model, |model, cx| {
                         model.toggle_shuffle(cx)
                     })),
@@ -996,22 +1060,13 @@ impl Render for NowPlaying {
                             .rounded(px(24.))
                             .bg(s.surface_container)
                             .p(px(16.))
-                            .child(
-                                div()
-                                    .type_emphasized(TITLE_MEDIUM)
-                                    .child("A continuación"),
-                            )
+                            .child(div().type_emphasized(TITLE_MEDIUM).child("A continuación"))
                             .child(body)
                             .into_any_element()
                     }),
             );
 
-        div()
-            .flex()
-            .gap(px(24.))
-            .w_full()
-            .child(left)
-            .child(right)
+        div().flex().gap(px(24.)).w_full().child(left).child(right)
     }
 }
 
@@ -1029,20 +1084,8 @@ fn play_button(
     let load_id: SharedString = format!("{prefix}-load").into();
     let play_id: SharedString = format!("{prefix}-play").into();
     let pause_id: SharedString = format!("{prefix}-pause").into();
-    let icon_p = animate_f32(
-        icon_id,
-        CALM,
-        if playing { 1. } else { 0. },
-        window,
-        cx,
-    );
-    let load_p = animate_f32(
-        load_id,
-        CALM,
-        if loading { 1. } else { 0. },
-        window,
-        cx,
-    );
+    let icon_p = animate_f32(icon_id, CALM, if playing { 1. } else { 0. }, window, cx);
+    let load_p = animate_f32(load_id, CALM, if loading { 1. } else { 0. }, window, cx);
     let label = if playing { "Pausar" } else { "Reproducir" };
     let button = |id: SharedString, name: &'static str| {
         IconButton::new(id, icon(name))
@@ -1069,7 +1112,9 @@ fn play_button(
         .relative()
         .size(px(56.))
         .cursor_pointer()
-        .on_click(crate::model::click(model, |model, cx| model.toggle_play(cx)))
+        .on_click(crate::model::click(model, |model, cx| {
+            model.toggle_play(cx)
+        }))
         .child(under)
         .child(over)
         .child(
@@ -1127,7 +1172,11 @@ fn duration_label(secs: f32, right: bool) -> impl IntoElement {
         .font(tabular(FontWeight::NORMAL))
         .text_size(px(12.))
         .when(right, |d| d.text_right())
-        .child(if secs > 0. { clock_text(secs) } else { "—:—".to_string() })
+        .child(if secs > 0. {
+            clock_text(secs)
+        } else {
+            "—:—".to_string()
+        })
 }
 
 /// The font of the clocks: the same width for every digit.
@@ -1193,6 +1242,15 @@ fn fade(color: Hsla, top: bool) -> impl IntoElement {
             linear_color_stop(from, 0.),
             linear_color_stop(to, 1.),
         ))
+}
+
+/// Where the lyrics come from, under them and out of the way.
+fn lyrics_credit(s: &Scheme) -> impl IntoElement {
+    div()
+        .pt(px(20.))
+        .text_size(px(11.))
+        .text_color(alpha(s.on_surface_variant, 0.7))
+        .child("Letra de LRCLIB")
 }
 
 fn note(s: &Scheme, text: &str) -> impl IntoElement {

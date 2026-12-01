@@ -1,8 +1,10 @@
 //! The Google account of Atic Play.
 //!
 //! The session of the account lives in the keyring of the system (Windows Credential Manager,
-//! macOS Keychain, Secret Service on Linux) and never in a file of ours. The library reads and
-//! writes it, and can open the login window that signs in with Google.
+//! Secret Service on Linux) and never in a file of ours. On macOS, where the Keychain asks for
+//! its password again with every rebuild of an unsigned app, it goes to a private file instead
+//! (`0600`, under the user's data directory). The library reads and writes it, and can open the
+//! login window that signs in with Google.
 //!
 //! It does not touch a GUI: [`run_login`] launches `atic-play-login`, a program that lives next to
 //! the app, and waits for its answer.
@@ -13,6 +15,7 @@
 //! window lands next to it.
 
 mod login;
+#[cfg(not(target_os = "macos"))]
 mod secret;
 mod store;
 
@@ -25,12 +28,24 @@ pub use cookies::Cookie;
 pub use store::{SERVICE, Store, USER};
 
 /// The session of an account: the cookies that say who the user is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// `Debug` is written by hand: the cookies are a secret and must never end up in a log by
+/// accident (`{:?}` of a `Session` shows them redacted).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Session {
     /// The value of the `Cookie` header: `name=value; name=value`.
     pub cookies: String,
     /// When the session was saved.
     pub saved_at: SystemTime,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("cookies", &"<redacted>")
+            .field("saved_at", &self.saved_at)
+            .finish()
+    }
 }
 
 /// The session saved in the keyring, if there is one.
@@ -78,16 +93,67 @@ pub fn webview_data_dir() -> PathBuf {
 
 /// Forgets the session and deletes the data of the login window.
 ///
-/// On Windows the web view keeps its cookies in the folder of [`webview_data_dir`], so they go
-/// away with it. On macOS the web view uses the store of the system, so its cookies stay there.
+/// The secret goes first: if deleting the browser leftovers fails, the account is still signed
+/// out (and the caller is told about the leftovers).
 pub fn logout() -> anyhow::Result<()> {
-    let dir = webview_data_dir();
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)
-            .map_err(|err| anyhow::anyhow!("could not delete {}: {err}", dir.display()))?;
+    let mut failures = Vec::new();
+
+    if let Err(err) = clear() {
+        failures.push(format!("could not forget the session: {err:#}"));
     }
 
-    clear()
+    let dir = webview_data_dir();
+    if dir.exists()
+        && let Err(err) = std::fs::remove_dir_all(&dir)
+    {
+        failures.push(format!("could not delete {}: {err}", dir.display()));
+    }
+
+    // macOS keeps the web view store outside our data directory (see the note in `bin`).
+    #[cfg(target_os = "macos")]
+    if let Err(err) = clear_macos_browser_leftovers() {
+        failures.push(format!("could not delete the browser leftovers: {err:#}"));
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(failures.join("; ")))
+    }
+}
+
+/// Deletes what WKWebView writes outside our data directory: its cookie storage, its web data
+/// and its cache. The login window now runs incognito, so these are only the leftovers of older
+/// versions; they hold a signed-in Google session and must not stay on disk.
+#[cfg(target_os = "macos")]
+pub fn clear_macos_browser_leftovers() -> anyhow::Result<()> {
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        return Ok(());
+    };
+    let home = PathBuf::from(home);
+    let files = [
+        home.join("Library/HTTPStorages/atic-play-login.binarycookies"),
+        home.join("Library/WebKit/atic-play-login"),
+        home.join("Library/Caches/atic-play-login"),
+    ];
+    for path in files {
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match result {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(anyhow::anyhow!(
+                    "could not delete {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The path of the login window: it lives next to the app.

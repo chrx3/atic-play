@@ -133,6 +133,8 @@ impl Model {
                         log::info!("account: login finished with a session");
                         model.use_signed_source(cx);
                         model.say("Listo: ya estás dentro", cx);
+                        // The login window is a helper with no Dock icon: give the focus back.
+                        cx.activate(true);
                     }
                     Ok(None) => {
                         log::info!("account: the login window was closed");
@@ -160,11 +162,19 @@ impl Model {
                 .await;
             this.update(cx, |model, cx| {
                 match answer {
-                    Ok(()) => log::info!("account: signed out"),
-                    Err(err) => log::warn!("account: could not sign out: {err}"),
+                    Ok(()) => {
+                        log::info!("account: signed out");
+                        model.say("Cerraste sesión", cx);
+                    }
+                    Err(err) => {
+                        log::warn!("account: could not sign out: {err:#}");
+                        model.say(
+                            format!("No se pudo cerrar sesión del todo: {err:#}"),
+                            cx,
+                        );
+                    }
                 }
                 model.use_anonymous_source(cx);
-                model.say("Cerraste sesión", cx);
                 cx.notify();
             })
             .ok();
@@ -564,7 +574,11 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
                 .text_size(px(12.))
                 .text_color(s.on_surface_variant)
                 .child(if signed_in {
-                    "Tu sesión vive en el llavero de Windows, no en un archivo de Atic Play."
+                    if cfg!(target_os = "macos") {
+                        "Tu sesión queda en un archivo privado de Atic Play en tu Mac."
+                    } else {
+                        "Tu sesión vive en el llavero del sistema, no en un archivo de Atic Play."
+                    }
                 } else {
                     "Con una cuenta tienes Me gusta, tus listas y tu historial."
                 }),

@@ -127,6 +127,19 @@ impl Shared {
         self.clock_zero.elapsed()
     }
 
+    /// The first audio of the track is here. Only moves the engine out of `Loading`: if the app
+    /// paused it before the network caught up, the track stays paused.
+    fn started_audio(&self) {
+        let mut current = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if *current != State::Loading {
+            return;
+        }
+        let next = state::next(*current, state::Change::AudioStarted);
+        *current = next;
+        drop(current);
+        self.push_event(Event::State(next));
+    }
+
     /// Notes that the track is coming along: the download or the decoding moved forward.
     fn note_progress(&self) {
         let millis = self.now().as_millis() as u32;
@@ -162,6 +175,12 @@ impl Shared {
     /// Reports a failure and stops playing.
     fn report_error(&self, message: String) {
         log::warn!("motor de audio: {message}");
+        // Whatever was decoded belongs to a track that will not play: drop it, and stop the
+        // clock where it is. Otherwise the queue would keep sounding and then report `Ended`,
+        // which the app would read as "the song is over" and start the next one.
+        self.queue.reset();
+        self.seek_clock(Duration::ZERO);
+        self.set_clock_running(false);
         self.push_event(Event::Error(message));
         self.set_state(state::next(self.state(), state::Change::Failed));
     }
@@ -303,7 +322,11 @@ fn pick_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig> {
         }
         fallback.get_or_insert(config);
     }
-    Ok(fallback.unwrap_or(default))
+    fallback.ok_or_else(|| {
+        anyhow::anyhow!(
+            "el dispositivo de audio no ofrece una salida de 32 bits en coma flotante (y el motor la necesita)"
+        )
+    })
 }
 
 /// Builds the output stream and the callback that feeds it.
@@ -340,8 +363,10 @@ fn build_stream(
                     *sample *= ramp.next();
                 }
 
-                // The device took these frames, the position moves on.
-                data_shared.render(frames as u64);
+                // Only the frames with audio move the position: while the track is loading (or
+                // stalled) the callback keeps running with nothing to play, and counting those
+                // frames would put the clock ahead of the sound.
+                data_shared.render(count as u64);
             },
             move |err| {
                 error_shared.report_error(format!("el dispositivo de audio falló: {err}"));
@@ -375,8 +400,9 @@ fn engine_loop(
     let mut running = false;
 
     loop {
-        // Did the song finish?
-        if running && shared.queue.is_drained() {
+        // Did the song finish? Only a track that was playing can end: an error also empties the
+        // queue, and that must not start the next song.
+        if running && shared.state() == State::Playing && shared.queue.is_drained() {
             shared.set_state(state::next(shared.state(), state::Change::Ended));
             shared.set_clock_running(false);
             running = false;
@@ -461,6 +487,43 @@ fn engine_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Silence (loading, or a stalled track) must not move the position: it would run ahead of
+    /// the sound and the lyrics and the bar would follow the wrong place.
+    #[test]
+    fn silence_does_not_move_the_clock() {
+        let shared = Shared::new(48_000.0);
+        shared.set_clock_running(true);
+        let mut last = Duration::ZERO;
+        for step in 0..200u64 {
+            let now = Duration::from_millis(step * 10);
+            shared.clock.lock().unwrap().render(0, now);
+            let position = shared.clock.lock().unwrap().position(now);
+            assert!(position < Duration::from_millis(5), "{position:?}");
+            assert!(position >= last);
+            last = position;
+        }
+    }
+
+    #[test]
+    fn an_error_empties_the_queue_and_stops_the_clock() {
+        let shared = Shared::new(48_000.0);
+        shared.set_state(State::Loading);
+        shared.report_error("boom".into());
+        assert_eq!(shared.state(), State::Idle);
+        // Nothing already decoded may play on; the queue is empty (its `drained` flag is only
+        // for a decoder that finished, and this one failed).
+        assert_eq!(shared.queue.take(1024).1, 0);
+    }
+
+    #[test]
+    fn pausing_before_the_first_audio_keeps_it_paused() {
+        let shared = Shared::new(48_000.0);
+        shared.set_state(State::Loading);
+        shared.set_state(state::next(State::Loading, state::Change::Pause));
+        shared.started_audio();
+        assert_eq!(shared.state(), State::Paused);
+    }
 
     /// The engine has to know when the track stops moving forward, to give up on it.
     #[test]

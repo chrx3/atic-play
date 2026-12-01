@@ -2,7 +2,7 @@
 //!
 //! It is a small JSON file under the user's data directory — `%LOCALAPPDATA%\atic-play` on
 //! Windows, `~/Library/Application Support/atic-play` on macOS — and never holds the account:
-//! the session is a secret and lives in the keyring, not here.
+//! the session is a secret and lives in the keyring or, on macOS, in its own private file.
 //!
 //! The file is read once, on start, and written whenever something changes. A damaged file is
 //! not a crash: it is logged and replaced.
@@ -47,6 +47,8 @@ pub struct Settings {
     pub dark: Option<bool>,
     /// 0..=100, like the volume slider.
     pub volume: Option<f32>,
+    /// `None` follows the system's "reduce motion"; `Some` is the user's choice.
+    pub reduce_motion: Option<bool>,
     pub window: Option<WindowPrefs>,
 }
 
@@ -153,6 +155,16 @@ pub fn save_theme(dark: bool) {
     update(|settings| settings.dark = Some(dark));
 }
 
+/// `None` goes back to following the system appearance.
+pub fn save_theme_option(dark: Option<bool>) {
+    update(|settings| settings.dark = dark);
+}
+
+/// `None` goes back to following the system's accessibility setting.
+pub fn save_reduce_motion(reduce: Option<bool>) {
+    update(|settings| settings.reduce_motion = reduce);
+}
+
 /// The saved volume, 0..=100.
 pub fn volume() -> Option<f32> {
     get().volume
@@ -209,7 +221,15 @@ pub fn system_animations() -> bool {
 }
 
 /// macOS and the others: no reading of the preference yet, so the app animates.
-#[cfg(not(target_os = "windows"))]
+/// macOS says whether the user asked the system to move less.
+#[cfg(target_os = "macos")]
+pub fn system_animations() -> bool {
+    use objc2_app_kit::NSWorkspace;
+
+    !NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 pub fn system_animations() -> bool {
     true
 }
@@ -218,6 +238,9 @@ pub fn system_animations() -> bool {
 pub fn reduced_motion() -> bool {
     if std::env::var("M3_REDUCED").is_ok_and(|value| value == "1") {
         return true;
+    }
+    if let Some(reduce) = get().reduce_motion {
+        return reduce;
     }
     !system_animations()
 }
@@ -264,6 +287,7 @@ mod tests {
         let json = serde_json::to_string(&Settings {
             dark: Some(true),
             volume: Some(42.),
+            reduce_motion: None,
             window: Some(prefs),
         })
         .unwrap();

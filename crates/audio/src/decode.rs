@@ -4,7 +4,7 @@
 //! disagree, and the result goes into the queue for the device callback to pick up.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use symphonia::core::units::Time;
 
 use crate::http::HttpSource;
 use crate::queue::Block;
-use crate::{dsp, state, Shared, Source};
+use crate::{Shared, Source, dsp};
 
 /// How many frames the resampler produces at a time.
 const RESAMPLE_CHUNK: usize = 1024;
@@ -29,6 +29,9 @@ const RESAMPLE_CHUNK: usize = 1024;
 /// A running decoder. Dropping it does not stop the thread; call `stop`.
 pub struct DecoderHandle {
     cancel: Arc<AtomicBool>,
+    /// The download of the decoder, once it has one: cancelling it wakes a thread blocked on the
+    /// network instead of leaving it until the stall timeout.
+    http: Arc<Mutex<Option<crate::http::CancelHandle>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -36,13 +39,16 @@ impl DecoderHandle {
     /// Asks the decoder to stop as soon as it can.
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(http) = self.http.lock().unwrap_or_else(|err| err.into_inner()).take() {
+            http.cancel();
+        }
         self.join.take();
     }
 }
 
 impl Drop for DecoderHandle {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.stop();
     }
 }
 
@@ -55,15 +61,25 @@ pub fn spawn(
     device_channels: usize,
 ) -> Result<DecoderHandle, String> {
     let cancel = Arc::new(AtomicBool::new(false));
+    let http = Arc::new(Mutex::new(None));
     let thread_cancel = Arc::clone(&cancel);
+    let thread_http = Arc::clone(&http);
     let join = std::thread::Builder::new()
         .name("atic-audio-decode".into())
         .spawn(move || {
-            let decoder = AudioDecoder { shared, device_rate, device_channels };
-            decoder.run(source, epoch, thread_cancel);
+            let decoder = AudioDecoder {
+                shared,
+                device_rate,
+                device_channels,
+            };
+            decoder.run(source, epoch, thread_cancel, thread_http);
         })
         .map_err(|err| format!("no se pudo iniciar el decodificador: {err}"))?;
-    Ok(DecoderHandle { cancel, join: Some(join) })
+    Ok(DecoderHandle {
+        cancel,
+        http,
+        join: Some(join),
+    })
 }
 
 struct AudioDecoder {
@@ -73,11 +89,22 @@ struct AudioDecoder {
 }
 
 impl AudioDecoder {
-    fn run(&self, source: Source, mut epoch: u64, cancel: Arc<AtomicBool>) {
+    fn run(
+        &self,
+        source: Source,
+        mut epoch: u64,
+        cancel: Arc<AtomicBool>,
+        http_slot: Arc<Mutex<Option<crate::http::CancelHandle>>>,
+    ) {
         let progress = self.shared.clone();
-        let http = match HttpSource::new(&source.url, &source.headers, source.content_length, move || {
-            progress.note_progress();
-        }) {
+        let http = match HttpSource::new(
+            &source.url,
+            &source.headers,
+            source.content_length,
+            move || {
+                progress.note_progress();
+            },
+        ) {
             Ok(http) => http,
             Err(err) => {
                 self.shared.report_error(err.to_string());
@@ -85,6 +112,9 @@ impl AudioDecoder {
             }
         };
         let cancel_http = http.cancel_handle();
+        // The engine can stop this thread even while it is blocked on the network.
+        *http_slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(cancel_http.clone());
+        log::debug!("decoder: source ready");
 
         let mut hint = Hint::new();
         if let Some(extension) = guess_extension(&source.url) {
@@ -99,10 +129,17 @@ impl AudioDecoder {
             &MetadataOptions::default(),
         );
         let mut format = match probed {
-            Ok(probed) => probed.format,
+            Ok(probed) => {
+                log::debug!(
+                    "decoder: probed ({} track(s))",
+                    probed.format.tracks().len()
+                );
+                probed.format
+            }
             Err(err) => {
                 cancel_http.cancel();
-                self.shared.report_error(format!("no se pudo leer el archivo de audio: {err}"));
+                self.shared
+                    .report_error(format!("no se pudo leer el archivo de audio: {err}"));
                 return;
             }
         };
@@ -118,14 +155,19 @@ impl AudioDecoder {
                 Some(track) => (track.id, track.codec_params.clone()),
                 None => {
                     cancel_http.cancel();
-                    self.shared.report_error("el archivo no tiene pistas de audio".into());
+                    self.shared
+                        .report_error("el archivo no tiene pistas de audio".into());
                     return;
                 }
             }
         };
 
         let file_rate = params.sample_rate.unwrap_or(self.device_rate);
-        let file_channels = params.channels.map(|channels| channels.count()).unwrap_or(2).max(1);
+        let file_channels = params
+            .channels
+            .map(|channels| channels.count())
+            .unwrap_or(2)
+            .max(1);
 
         if let (Some(frames), Some(rate)) = (params.n_frames, params.sample_rate) {
             if rate > 0 {
@@ -134,15 +176,16 @@ impl AudioDecoder {
             }
         }
 
-        let mut decoder = match symphonia::default::get_codecs().make(&params, &DecoderOptions::default())
-        {
-            Ok(decoder) => decoder,
-            Err(err) => {
-                cancel_http.cancel();
-                self.shared.report_error(format!("no se pudo crear el decodificador: {err}"));
-                return;
-            }
-        };
+        let mut decoder =
+            match symphonia::default::get_codecs().make(&params, &DecoderOptions::default()) {
+                Ok(decoder) => decoder,
+                Err(err) => {
+                    cancel_http.cancel();
+                    self.shared
+                        .report_error(format!("no se pudo crear el decodificador: {err}"));
+                    return;
+                }
+            };
 
         let mut resampler: Option<Async<f32>> = None;
         let mut pending: Vec<f32> = Vec::new();
@@ -188,7 +231,8 @@ impl AudioDecoder {
                         break;
                     }
                     failed = true;
-                    self.shared.report_error(format!("error leyendo el archivo: {err}"));
+                    self.shared
+                        .report_error(format!("error leyendo el archivo: {err}"));
                     break;
                 }
             };
@@ -219,7 +263,12 @@ impl AudioDecoder {
 
             if file_rate == self.device_rate {
                 block.clear();
-                dsp::remix(&interleaved, file_channels, self.device_channels, &mut block);
+                dsp::remix(
+                    &interleaved,
+                    file_channels,
+                    self.device_channels,
+                    &mut block,
+                );
                 let frames = block.len() / self.device_channels;
                 if !self.push(epoch, std::mem::take(&mut block), frames, &mut started) {
                     if cancel.load(Ordering::Relaxed) {
@@ -264,11 +313,13 @@ impl AudioDecoder {
                 {
                     let input = InterleavedSlice::new(&pending, file_channels, pending_frames)
                         .expect("the input buffer has the frames it should");
-                    let mut output = InterleavedSlice::new_mut(&mut resampled, file_channels, out_frames)
-                        .expect("the output buffer has the frames it should");
+                    let mut output =
+                        InterleavedSlice::new_mut(&mut resampled, file_channels, out_frames)
+                            .expect("the output buffer has the frames it should");
                     if let Err(err) = resampler.process_into_buffer(&input, &mut output, None) {
-                        self.shared
-                            .report_error(format!("no se pudo convertir la tasa de muestreo: {err}"));
+                        self.shared.report_error(format!(
+                            "no se pudo convertir la tasa de muestreo: {err}"
+                        ));
                         stale = true;
                         break;
                     }
@@ -308,15 +359,19 @@ impl AudioDecoder {
         if frames == 0 {
             return true;
         }
-        let block = Block { samples, frames, channels: self.device_channels };
+        let block = Block {
+            samples,
+            frames,
+            channels: self.device_channels,
+        };
         if !self.shared.queue.push(epoch, block) {
             return false;
         }
         if !*started {
             *started = true;
-            // The audio is here: the engine is playing.
-            let next = state::next(self.shared.state(), state::Change::AudioStarted);
-            self.shared.set_state(next);
+            log::debug!("decoder: first audio block ready");
+            // The audio is here: the engine may start (unless the user already paused it).
+            self.shared.started_audio();
         }
         true
     }
@@ -326,18 +381,34 @@ impl AudioDecoder {
 fn seek(format: &mut Box<dyn FormatReader>, target: Duration) -> Result<(), SymphoniaError> {
     let seconds = target.as_secs_f64();
     let time = Time::new(seconds as u64, seconds.fract());
-    format.seek(SeekMode::Accurate, SeekTo::Time { time, track_id: None })?;
+    format.seek(
+        SeekMode::Accurate,
+        SeekTo::Time {
+            time,
+            track_id: None,
+        },
+    )?;
     Ok(())
 }
 
 /// Copies a decoded buffer into plain f32 planes.
 fn to_planar(buffer: &AudioBufferRef<'_>) -> Vec<Vec<f32>> {
     match buffer {
-        AudioBufferRef::F32(planes) => planes.planes().planes().iter().map(|plane| plane.to_vec()).collect(),
+        AudioBufferRef::F32(planes) => planes
+            .planes()
+            .planes()
+            .iter()
+            .map(|plane| plane.to_vec())
+            .collect(),
         other => {
             let mut converted = other.make_equivalent::<f32>();
             other.convert(&mut converted);
-            converted.planes().planes().iter().map(|plane| plane.to_vec()).collect()
+            converted
+                .planes()
+                .planes()
+                .iter()
+                .map(|plane| plane.to_vec())
+                .collect()
         }
     }
 }
@@ -360,7 +431,8 @@ fn fit_channels(planes: Vec<Vec<f32>>, channels: usize) -> Vec<Vec<f32>> {
         }
         source => {
             for frame in 0..frames {
-                let average: f32 = planes.iter().map(|plane| plane[frame]).sum::<f32>() / source as f32;
+                let average: f32 =
+                    planes.iter().map(|plane| plane[frame]).sum::<f32>() / source as f32;
                 for channel in 0..channels {
                     out[channel][frame] = if channels == 1 {
                         average
@@ -380,7 +452,11 @@ fn fit_channels(planes: Vec<Vec<f32>>, channels: usize) -> Vec<Vec<f32>> {
 fn guess_extension(url: &str) -> Option<String> {
     const KNOWN: [&str; 7] = ["m4a", "mp4", "m4b", "m4v", "mov", "aac", "mp3"];
     let path = url.split(['?', '#']).next().unwrap_or(url);
-    let extension = path.rsplit('/').next()?.rsplit_once('.').map(|(_, ext)| ext)?;
+    let extension = path
+        .rsplit('/')
+        .next()?
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)?;
     let extension = extension.to_ascii_lowercase();
     if KNOWN.contains(&extension.as_str()) {
         Some(extension)
@@ -392,15 +468,21 @@ fn guess_extension(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing;
     use crate::State;
+    use crate::testing;
     use std::time::Instant;
 
     /// The extension comes from the URL.
     #[test]
     fn the_extension_comes_from_the_url() {
-        assert_eq!(guess_extension("https://x.test/audio.m4a"), Some("m4a".into()));
-        assert_eq!(guess_extension("https://x.test/audio.m4a?token=1"), Some("m4a".into()));
+        assert_eq!(
+            guess_extension("https://x.test/audio.m4a"),
+            Some("m4a".into())
+        );
+        assert_eq!(
+            guess_extension("https://x.test/audio.m4a?token=1"),
+            Some("m4a".into())
+        );
         assert_eq!(guess_extension("https://x.test/audio"), None);
         assert_eq!(guess_extension("https://x.test/audio."), None);
         assert_eq!(guess_extension("https://x.test/audio.exe"), None);
@@ -468,7 +550,11 @@ mod tests {
             crate::Event::Duration(duration) => Some(*duration),
             _ => None,
         });
-        assert_eq!(duration, Some(Duration::from_millis(2000)), "duración incorrecta");
+        assert_eq!(
+            duration,
+            Some(Duration::from_millis(2000)),
+            "duración incorrecta"
+        );
 
         // Nothing went wrong on the way.
         let errors: Vec<String> = events(&shared)
@@ -542,6 +628,10 @@ mod tests {
 
     /// The events the engine has reported so far.
     fn events(shared: &Shared) -> Vec<crate::Event> {
-        shared.events.lock().unwrap_or_else(|err| err.into_inner()).clone()
+        shared
+            .events
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
     }
 }

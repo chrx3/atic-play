@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{App, AppContext as _, Context, Entity, Hsla, SharedString, hsla};
-use gpui_m3::{Scheme, SchemeVariant, animate_scheme};
+use gpui_m3::{TextFieldEvent,Scheme, SchemeVariant, animate_scheme};
 
 use crate::audio::Engine;
 use crate::covers::CoverCache;
@@ -149,6 +149,8 @@ pub struct Model {
     pub query: SharedString,
     pub search: Load<Arc<SearchResults>>,
     pub suggestions: Vec<String>,
+    /// Row of the suggestion list the keyboard is on (↑ ↓), clamped to what the panel shows.
+    pub suggestion_selected: usize,
     /// Whether the suggestion list is showing under the search bar. It is only up while the
     /// field has focus and the text changed since the last search; see [`Model::set_query`].
     pub suggestions_open: bool,
@@ -201,6 +203,7 @@ impl Model {
             query: SharedString::default(),
             search: Load::Idle,
             suggestions: Vec::new(),
+            suggestion_selected: 0,
             suggestions_open: false,
             search_tab: 0,
             search_generation: 0,
@@ -239,6 +242,24 @@ impl Model {
                 model.seed = seed;
                 model.apply_theme(cx);
             }
+        })
+        .detach();
+        // The name field of "agregar a lista": Enter creates the list, Escape closes the dialog.
+        let field = model.dialogs.text.clone();
+        cx.subscribe(&field, |model, _, event: &TextFieldEvent, cx| match event {
+            TextFieldEvent::Submitted(title) => {
+                let Some(track) = model.dialogs.add.clone() else {
+                    return;
+                };
+                let title = title.trim().to_string();
+                if title.is_empty() {
+                    model.say("Ponle un nombre a la lista", cx);
+                    return;
+                }
+                model.create_playlist_with(title, track, cx);
+            }
+            TextFieldEvent::Cancelled => model.dialogs.close(cx),
+            TextFieldEvent::Changed(_) => {}
         })
         .detach();
         model.refresh_home(cx);
@@ -321,6 +342,11 @@ impl Model {
                 _ => None,
             })
         })
+    }
+
+    /// The first song of the search results, for the dev seed (`ATIC_PLAY_SEED`).
+    pub fn first_search_song(&self) -> Option<Track> {
+        self.search.ready()?.songs.first().cloned()
     }
 
     /// The first album of the loaded shelves, in reading order.
@@ -558,7 +584,10 @@ impl Model {
     fn load_playlist(&mut self, id: String, cx: &mut Context<Self>) {
         let generation = self.nav_generation + 1;
         self.nav_generation = generation;
-        if let View::Playlist { id: current, load, .. } = &mut self.view {
+        if let View::Playlist {
+            id: current, load, ..
+        } = &mut self.view
+        {
             if current == &id {
                 *load = Load::Loading;
             }
@@ -567,7 +596,9 @@ impl Model {
         let source = self.source.clone();
         cx.spawn(async move |this, cx| {
             let label = id.clone();
-            let result = cx.background_spawn(async move { source.playlist(&id) }).await;
+            let result = cx
+                .background_spawn(async move { source.playlist(&id) })
+                .await;
             this.update(cx, |model, cx| {
                 if model.nav_generation != generation {
                     return;
@@ -614,6 +645,40 @@ impl Model {
         self.start_search(text.into(), Duration::ZERO, cx);
     }
 
+    /// How many suggestions the panel shows.
+    pub const SUGGESTIONS_SHOWN: usize = 6;
+
+    /// The row of the suggestion list the keyboard is on, always inside the visible rows.
+    pub fn suggestion_selected(&self) -> usize {
+        self.suggestion_selected
+            .min(self.suggestions.len().saturating_sub(1))
+    }
+
+    pub fn suggestion_previous(&mut self, cx: &mut Context<Self>) {
+        let count = self.suggestions.len().min(Self::SUGGESTIONS_SHOWN);
+        if count == 0 {
+            return;
+        }
+        self.suggestion_selected = (self.suggestion_selected + count - 1) % count;
+        cx.notify();
+    }
+
+    pub fn suggestion_next(&mut self, cx: &mut Context<Self>) {
+        let count = self.suggestions.len().min(Self::SUGGESTIONS_SHOWN);
+        if count == 0 {
+            return;
+        }
+        self.suggestion_selected = (self.suggestion_selected + 1) % count;
+        cx.notify();
+    }
+
+    /// The text of the highlighted suggestion, if there is one.
+    pub fn suggestion_accept(&self) -> Option<String> {
+        self.suggestions
+            .get(self.suggestion_selected())
+            .cloned()
+    }
+
     /// Puts the suggestion list away without touching the text or the results.
     pub fn close_suggestions(&mut self, cx: &mut Context<Self>) {
         if self.suggestions_open {
@@ -622,12 +687,7 @@ impl Model {
         }
     }
 
-    fn start_search(
-        &mut self,
-        text: SharedString,
-        delay: Duration,
-        cx: &mut Context<Self>,
-    ) {
+    fn start_search(&mut self, text: SharedString, delay: Duration, cx: &mut Context<Self>) {
         self.query = text;
         if self.view.kind() != ViewKind::Search {
             self.nav_generation += 1;
@@ -638,6 +698,7 @@ impl Model {
         let generation = self.search_generation;
         let query = self.query.trim().to_string();
         self.suggestions.clear();
+        self.suggestion_selected = 0;
         // Typing shows the suggestions until the results of that search arrive; Enter always
         // closes them. Editing back to the text that was already searched does not reopen them.
         let changed = query != self.last_search;
@@ -713,7 +774,10 @@ impl Model {
                     return;
                 }
                 match list {
-                    Ok(list) => model.suggestions = list,
+                    Ok(list) => {
+                        model.suggestions = list;
+                        model.suggestion_selected = 0;
+                    }
                     Err(err) => log::warn!("suggestions «{label}» failed: {err}"),
                 }
                 cx.notify();
@@ -736,6 +800,7 @@ impl Model {
         let query = self.query.trim().to_string();
         self.search = Load::Idle;
         self.suggestions.clear();
+        self.suggestion_selected = 0;
         self.last_search = self.query.clone();
         self.suggestions_open = !query.is_empty();
         cx.notify();
@@ -797,12 +862,7 @@ impl Model {
     }
 
     fn start_track(&mut self, track: Track, cx: &mut Context<Self>) {
-        log::info!(
-            "play {} «{}» — {}",
-            track.id,
-            track.title,
-            track.artist
-        );
+        log::info!("play {} «{}» — {}", track.id, track.title, track.artist);
         self.show_track(track.clone(), cx);
         let generation = self.playback_generation;
         self.playing = true;
@@ -1205,7 +1265,7 @@ impl Model {
             hash ^= *byte as u32;
             hash = hash.wrapping_mul(16777619);
         }
-        hsla((hash % 360) as f32 / 360., 0.5, 0.45, 1.)
+        hsla((hash % 360) as f32 / 360., 0.4, 0.45, 1.)
     }
 
     /// Why there is no sound, when the engine could not start at all.
@@ -1263,9 +1323,7 @@ pub fn click(
 }
 
 /// A value-change handler that sets the volume (sliders send 0..=100).
-pub fn change_volume(
-    model: &Entity<Model>,
-) -> impl Fn(f32, &mut gpui::Window, &mut App) + 'static {
+pub fn change_volume(model: &Entity<Model>) -> impl Fn(f32, &mut gpui::Window, &mut App) + 'static {
     let model = model.clone();
     move |value, _, cx| model.update(cx, |model, cx| model.set_volume(value, cx))
 }

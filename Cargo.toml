@@ -36,4 +36,4 @@ codegen-units = 1
 
 # TEMPORARY while gpui-m3 changes are in progress: use the local checkout. Remove before pushing.
 [patch."https://github.com/chrx3/gpui-m3"]
-gpui-m3 = { path = "C:/Users/Christian/OneDrive - The Synergy Group SPA/Documentos/gpui-m3" }
+gpui-m3 = { path = "../gpui-m3-wip" }

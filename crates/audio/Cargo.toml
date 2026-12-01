@@ -4,10 +4,10 @@ description = "Audio engine: ranged HTTP streaming, decoding and output"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
 log.workspace = true
 ureq.workspace = true
 symphonia = { version = "0.5", default-features = false, features = ["isomp4", "aac"] }

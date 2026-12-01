@@ -41,7 +41,8 @@ pub fn run_login() -> anyhow::Result<Option<Session>> {
     let path = login_binary_path();
     if !path.is_file() {
         bail!(
-            "the login window is not next to the app: {}",
+            "falta la ventana de inicio de sesión junto a la app ({}). Compila el workspace \
+             completo con `cargo build --workspace`",
             path.display()
         );
     }
@@ -51,7 +52,7 @@ pub fn run_login() -> anyhow::Result<Option<Session>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .output()
-        .with_context(|| format!("could not open the login window: {}", path.display()))?;
+        .with_context(|| format!("no se pudo abrir la ventana de inicio de sesión: {}", path.display()))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let line = stdout
@@ -60,13 +61,14 @@ pub fn run_login() -> anyhow::Result<Option<Session>> {
         .find(|line| !line.is_empty())
         .ok_or_else(|| {
             anyhow!(
-                "the login window did not answer (exit code {})",
+                "la ventana de inicio de sesión no respondió (código {})",
                 output.status
             )
         })?;
 
-    let answer: Answer = serde_json::from_str(line)
-        .context("the login window answered something we could not read")?;
+    let answer: Answer = serde_json::from_str(line).context(
+        "la ventana de inicio de sesión respondió algo que no se pudo leer",
+    )?;
 
     match answer.status.as_str() {
         "ok" => crate::load(),
@@ -75,7 +77,7 @@ pub fn run_login() -> anyhow::Result<Option<Session>> {
             "{}",
             answer
                 .message
-                .unwrap_or_else(|| format!("the login window failed: {other}"))
+                .unwrap_or_else(|| format!("la ventana de inicio de sesión falló ({other})"))
         ),
     }
 }

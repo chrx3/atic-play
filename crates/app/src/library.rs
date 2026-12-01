@@ -452,6 +452,7 @@ pub fn body(
     model: &Entity<Model>,
     page: &mut Page,
     s: &Scheme,
+    window: &mut gpui::Window,
     cx: &mut Context<Page>,
 ) -> AnyElement {
     let (tab, dark, signed_in, titles) = {
@@ -529,7 +530,7 @@ pub fn body(
                     &s,
                     "Todavía no le diste «Me gusta» a nada. El corazón de cada canción lo guarda aquí.",
                 ),
-                Load::Ready(list) => page.song_list(&s, &list, true, dark, cx),
+                Load::Ready(list) => page.song_list(&s, &list, true, dark, window, cx),
             });
         }
         LibTab::Playlists => {
@@ -544,7 +545,7 @@ pub fn body(
                     &s,
                     "No tienes listas todavía. Puedes crear una desde el menú de cualquier canción.",
                 ),
-                Load::Ready(list) => page.playlist_grid(&s, &list, dark, cx),
+                Load::Ready(list) => page.playlist_grid(&s, &list, dark, window, cx),
             });
         }
         LibTab::Albums => {
@@ -558,7 +559,7 @@ pub fn body(
                 Load::Ready(list) if list.is_empty() => {
                     hint(&s, "Todavía no guardaste ningún álbum.")
                 }
-                Load::Ready(list) => page.album_grid(&s, &list, dark, cx),
+                Load::Ready(list) => page.album_grid(&s, &list, dark, window, cx),
             });
         }
         LibTab::Artists => {
@@ -572,7 +573,7 @@ pub fn body(
                 Load::Ready(list) if list.is_empty() => {
                     hint(&s, "Todavía no sigues a ningún artista.")
                 }
-                Load::Ready(list) => page.artist_grid(&s, &list, dark, cx),
+                Load::Ready(list) => page.artist_grid(&s, &list, dark, window, cx),
             });
         }
         LibTab::History => {
@@ -586,7 +587,7 @@ pub fn body(
                 Load::Ready(list) if list.is_empty() => {
                     hint(&s, "Todavía no hay nada en tu historial.")
                 }
-                Load::Ready(list) => page.song_list(&s, &list, true, dark, cx),
+                Load::Ready(list) => page.song_list(&s, &list, true, dark, window, cx),
             });
         }
     }
@@ -645,11 +646,14 @@ pub fn heart(
             track.is_some_and(|track| model.is_liked(&track.id)),
         )
     };
+    let has_song = track.is_some();
     let track = track.cloned();
     let entity = model.clone();
     gpui_m3::IconButton::new(id.into(), icon(if liked { "heart-filled" } else { "heart" }))
         .size(px(size))
-        .tooltip(if !signed_in {
+        .tooltip(if !has_song {
+            "Elige una canción"
+        } else if !signed_in {
             "Inicia sesión para dar Me gusta"
         } else if liked {
             "Quitar de Me gusta"
@@ -657,7 +661,7 @@ pub fn heart(
             "Me gusta"
         })
         .when(liked, |button| button.tonal())
-        .when(!signed_in, |button| button.disabled(true))
+        .when(!has_song || !signed_in, |button| button.disabled(true))
         .on_click(move |_, _, cx| {
             if let Some(track) = track.clone() {
                 entity.update(cx, |model, cx| model.toggle_like(track, cx));

@@ -36,6 +36,29 @@ pub enum Open {
     Queue,
     /// Biblioteca, on one of its tabs.
     Library(crate::library::LibTab),
+    /// The "Acerca de Atic Play" dialog.
+    About,
+    /// The Preferencias dialog.
+    Preferences,
+}
+
+/// `ATIC_PLAY_SEED`: a search whose first song seeds the "now" sheet, for looking at the lyrics
+/// or the sheet with a specific song instead of the first one of the start page. Only used by the
+/// states that need a current song (`now`, `lyrics`, `queue`).
+pub fn seed() -> Option<String> {
+    let value = std::env::var("ATIC_PLAY_SEED").ok()?;
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        return None;
+    }
+    log::info!("seed: {value}");
+    Some(value)
+}
+
+/// `ATIC_PLAY_PLAY=1`: after opening a state that has a song, start playing it. For looking at
+/// the lyrics following the song without a mouse.
+pub fn auto_play() -> bool {
+    std::env::var("ATIC_PLAY_PLAY").is_ok_and(|value| value == "1")
 }
 
 /// `ATIC_PLAY_OPEN`, parsed and logged. `home` when it is missing or not understood.
@@ -49,7 +72,10 @@ pub fn open() -> Open {
             open
         }
         None => {
-            log::warn!("ATIC_PLAY_OPEN «{}» is not a known state; opening home", value.trim());
+            log::warn!(
+                "ATIC_PLAY_OPEN «{}» is not a known state; opening home",
+                value.trim()
+            );
             Open::Home
         }
     }
@@ -70,7 +96,10 @@ pub fn dark() -> bool {
     if let Ok(value) = std::env::var("ATIC_PLAY_THEME") {
         match parse_theme(&value) {
             Some(dark) => {
-                log::info!("theme: {} (ATIC_PLAY_THEME)", if dark { "dark" } else { "light" });
+                log::info!(
+                    "theme: {} (ATIC_PLAY_THEME)",
+                    if dark { "dark" } else { "light" }
+                );
                 return dark;
             }
             None => log::warn!(
@@ -80,17 +109,11 @@ pub fn dark() -> bool {
         }
     }
     if let Some(dark) = crate::settings::dark() {
-        log::info!(
-            "theme: {} (saved)",
-            if dark { "dark" } else { "light" }
-        );
+        log::info!("theme: {} (saved)", if dark { "dark" } else { "light" });
         return dark;
     }
     if let Some(dark) = system_dark() {
-        log::info!(
-            "theme: {} (system)",
-            if dark { "dark" } else { "light" }
-        );
+        log::info!("theme: {} (system)", if dark { "dark" } else { "light" });
         return dark;
     }
     legacy_dark()
@@ -150,6 +173,8 @@ pub fn parse_open(value: &str) -> Option<Open> {
         "lyrics" => Open::Lyrics,
         "queue" => Open::Queue,
         "library" => Open::Library(crate::library::LibTab::from_name(text).unwrap_or_default()),
+        "about" => Open::About,
+        "preferences" => Open::Preferences,
         _ => return None,
     };
     Some(open)
@@ -225,7 +250,10 @@ mod tests {
             parse_open("library:HISTORIAL"),
             Some(Open::Library(crate::library::LibTab::History))
         );
-        assert_eq!(parse_open("empty-search"), Some(Open::EmptySearch("zzzz".into())));
+        assert_eq!(
+            parse_open("empty-search"),
+            Some(Open::EmptySearch("zzzz".into()))
+        );
         assert_eq!(parse_open("shelf"), None);
     }
 

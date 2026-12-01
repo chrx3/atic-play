@@ -1,0 +1,142 @@
+# Atic Play
+
+Un reproductor de escritorio para YouTube Music: rápido, cómodo y liviano. Rust puro, con
+[GPUI](https://crates.io/crates/gpui) y [gpui-m3](https://github.com/chrx3/gpui-m3)
+(Material 3 Expressive).
+
+Reproduce tu biblioteca, tus listas y tus me gusta sin navegador, con letras sincronizadas de
+[LRCLIB](https://lrclib.net), el panel de medios del sistema («Ahora suena», teclas multimedia) y
+los colores de la portada que suena.
+
+Este repositorio es la reescritura limpia del proyecto: licencia **MIT OR Apache-2.0**, cinco
+crates y ningún código de otros reproductores.
+
+> Proyecto personal, no afiliado a Google ni a YouTube. Usa tu propia cuenta.
+
+## Capturas
+
+| Inicio | Letras |
+|---|---|
+| ![Inicio](docs/screenshots/inicio.jpg) | ![Letras](docs/screenshots/letras.jpg) |
+
+| Reproductor | Preferencias |
+|---|---|
+| ![Reproductor](docs/screenshots/reproductor.jpg) | ![Preferencias](docs/screenshots/preferencias.jpg) |
+
+| Buscar | Acerca de |
+|---|---|
+| ![Buscar](docs/screenshots/buscar.jpg) | ![Acerca de](docs/screenshots/acerca-de.jpg) |
+
+## Crates
+
+| Crate | Qué hace |
+|---|---|
+| `crates/ytmusic` (`play-ytmusic`) | Cliente propio de YouTube Music: inicio, búsqueda, álbum, artista, lista, radio, biblioteca y sesión. |
+| `crates/audio` (`play-audio`) | Motor de audio: descarga por rangos HTTP, decodifica con Symphonia y suena con cpal. |
+| `crates/lyrics` (`play-lyrics`) | Letras sincronizadas de LRCLIB y parser LRC. |
+| `crates/account` (`play-account`) | Sesión de Google (almacén del sistema y ventana de login `atic-play-login`). |
+| `crates/app` (`atic-play`) | La app GPUI: riel, páginas, cola, letra, panel de medios, ajustes. |
+
+## Requisitos
+
+- **macOS 13 o más nuevo.** Con menú de app (Acerca de, Preferencias, atajos), Dock menu y
+  panel de medios del sistema. (La app también compila para Windows; el panel de medios de Windows
+  está sin verificar en esta rama.)
+- **Xcode** y, la primera vez, el compilador de Metal que usa GPUI:
+  ```bash
+  xcodebuild -downloadComponent MetalToolchain
+  ```
+- Rust estable (edición 2024).
+- Una cuenta de YouTube Music para la biblioteca; sin sesión también funciona el catálogo público.
+
+### gpui-m3 (mientras siga en desarrollo)
+
+El `Cargo.toml` trae un `[patch]` temporal que apunta a `../gpui-m3-wip`, un checkout de
+gpui-m3 en la rama `wip/migracion-mac`:
+
+```bash
+git -C ~/dev/gpui-m3 worktree add ~/dev/gpui-m3-wip origin/wip/migracion-mac
+```
+
+Si tienes gpui-m3 en otra ruta, cambia el `[patch]` en `Cargo.toml`. Antes de publicar hay que
+quitarlo (con gpui-m3 publicado, el `gpui-m3 = { git = … }` normal basta).
+
+## Compilar y correr
+
+```bash
+cargo build -j 4 -p atic-play -p play-account   # la app y la ventana de login
+cargo run -j 4 -p atic-play
+```
+
+La primera compilación tarda varios minutos (GPUI es grande). `-j 4` deja el resto del equipo
+para ti.
+
+### App de macOS
+
+```bash
+scripts/bundle-macos.sh          # compila release y crea «Atic Play.app»
+open "Atic Play.app"
+```
+
+Queda en la raíz del repositorio (no se sube). Con `--debug` usa el binario de desarrollo. La
+firma es ad-hoc: para llevarla a otro Mac hay que notarizarla o quitar la cuarentena
+(`xattr -d com.apple.quarantine "Atic Play.app"`).
+
+## Teclado y accesibilidad
+
+Además de los atajos, toda la app se puede usar con el teclado: `Tab` recorre las tarjetas de las
+grillas y las filas de canciones (con anillo de foco), `Enter`/`Espacio` las abre o reproduce, y
+en la búsqueda `↑` `↓` mueven la sugerencia resaltada mientras `Enter` la elige. Los diálogos se
+cierran con `Esc` y el campo de «nueva lista» recibe el foco al abrirse.
+
+## Atajos
+
+En macOS, `⌘`; en Windows y Linux, `Ctrl`.
+
+| Tecla | Qué hace |
+|---|---|
+| `Espacio` | Reproducir o pausar |
+| `←` / `→` | Retroceder o avanzar 5 s |
+| `⌘←` / `⌘→` | Canción anterior / siguiente |
+| `⌘↑` / `⌘↓` | Subir / bajar el volumen |
+| `⌘F` | Buscar |
+| `⌘L` | Me gusta |
+| `⌘[` o `Alt+←` | Volver |
+| `⌘/` | Ver los atajos |
+| `⌃⌘F` | Pantalla completa |
+| `Tab` + `Enter` | Recorrer y abrir tarjetas y filas sin mouse |
+| `↑` `↓` + `Enter` | Elegir una sugerencia de búsqueda |
+
+## Estados de revisión (desarrollo)
+
+La app entiende estas variables de entorno para abrirse directamente en un estado y revisarlo sin
+tocar el mouse:
+
+- `ATIC_PLAY_OPEN=home|search:<texto>|suggest:<texto>|album|artist|playlist|now|lyrics|queue|library:<pestaña>|about|preferences`
+- `ATIC_PLAY_SEED=<búsqueda>`: canción que siembra el reproductor en los estados `now`, `lyrics` y `queue`.
+- `ATIC_PLAY_PLAY=1`: empieza a sonar al abrir uno de esos estados.
+- `ATIC_PLAY_THEME=light|dark` y `ATIC_PLAY_SIZE=<ancho>x<alto>`.
+- `ATIC_PLAY_SOURCE=fake` para datos de prueba; `ATIC_PLAY_ANONYMOUS=1` para no usar la sesión.
+
+## Datos y privacidad
+
+- Ajustes, historial y la sesión: `~/Library/Application Support/atic-play/`.
+- Portadas para el panel del sistema y otros cachés: `~/Library/Caches/atic-play/`.
+- Registros: `~/Library/Logs/atic-play/`.
+- La sesión vive en un archivo privado (`0600`) en macOS; en Windows y Linux, en el llavero del
+  sistema. Nunca se escribe en los registros.
+- Las letras se piden a LRCLIB con el título, el artista y la duración. No hay telemetría.
+
+## Pruebas
+
+```bash
+cargo test -j 4 -p play-audio        # incluye tests de red locales
+cargo test -j 4 --workspace
+```
+
+Las pruebas que tocan la red externa o el llavero están marcadas `#[ignore]` y se corren a mano
+con `cargo test -p <crate> -- --ignored`.
+
+## Licencia
+
+[MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE).

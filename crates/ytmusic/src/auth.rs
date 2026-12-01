@@ -90,7 +90,9 @@ fn hex(bytes: &[u8]) -> String {
 ///
 /// Accepts newlines as separators too, in case the login window gave us one cookie per line.
 fn normalize_cookies(raw: &str) -> String {
-    let mut pairs = Vec::new();
+    // One pair per name: a stale header may carry the same cookie twice (from two domains), and
+    // the later one is the one the browser would send. The order of first appearance is kept.
+    let mut pairs: Vec<(String, &str)> = Vec::new();
     for part in raw.split([';', '\n', '\r']) {
         let part = part.trim();
         if part.is_empty() || !part.contains('=') {
@@ -100,9 +102,20 @@ fn normalize_cookies(raw: &str) -> String {
         if part.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
             continue;
         }
-        pairs.push(part);
+        let name = part.split('=').next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        match pairs.iter_mut().find(|(seen, _)| seen == name) {
+            Some((_, existing)) => *existing = part,
+            None => pairs.push((name.to_string(), part)),
+        }
     }
-    pairs.join("; ")
+    pairs
+        .into_iter()
+        .map(|(_, part)| part)
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Value of one cookie out of a normalized `Cookie` header.
@@ -182,6 +195,15 @@ mod tests {
     fn cookie_pairs_with_control_characters_are_dropped() {
         let parsed = auth("SAPISID=secret; X=bad\u{1}value");
         assert_eq!(parsed.cookies(), "SAPISID=secret");
+    }
+
+    #[test]
+    fn a_duplicated_cookie_keeps_the_later_value() {
+        // The web view can hand over the same name twice (`.youtube.com` and `.google.com`);
+        // the later one is the one a browser would send, and the one that signs.
+        let parsed = auth("SAPISID=old; SID=s; SAPISID=new");
+        assert_eq!(parsed.cookies(), "SAPISID=new; SID=s");
+        assert_eq!(parsed.sapisid, "new");
     }
 
     #[test]

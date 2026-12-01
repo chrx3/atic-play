@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,6 +71,12 @@ struct Entry {
     seen: Cell<Instant>,
 }
 
+/// A cover that could not be downloaded, and when it is worth trying again.
+struct Failure {
+    attempts: u8,
+    retry_at: Instant,
+}
+
 pub struct CoverCache {
     agent: ureq::Agent,
     large: HashMap<String, Entry>,
@@ -79,6 +86,9 @@ pub struct CoverCache {
     pending_thumbs: HashSet<String>,
     /// Covers that are waiting for a free download slot, oldest first.
     waiting: VecDeque<(String, ArtSize)>,
+    /// Covers that failed (keyed by size and URL): a transient network error is retried with a
+    /// short backoff instead of leaving the placeholder forever.
+    failed: HashMap<(u8, String), Failure>,
     in_flight: usize,
     bytes: usize,
     use_tick: Cell<u64>,
@@ -95,6 +105,7 @@ impl CoverCache {
             pending_large: HashSet::new(),
             pending_thumbs: HashSet::new(),
             waiting: VecDeque::new(),
+            failed: HashMap::new(),
             in_flight: 0,
             bytes: 0,
             use_tick: Cell::new(0),
@@ -155,6 +166,14 @@ impl CoverCache {
         url.and_then(|url| self.seeds.get(url).copied())
     }
 
+    /// The file of a cover kept for the system media panel (`MPMediaItemArtwork` needs an image
+    /// on disk, not the decoded sprite of the app). It is written when the big cover arrives and
+    /// survives restarts, so it is looked up on disk and not in memory.
+    pub fn artwork(&self, url: Option<&str>) -> Option<PathBuf> {
+        let path = artwork_file_path(url?)?;
+        path.is_file().then_some(path)
+    }
+
     /// The big cover for `url`, starting the download the first time it is asked for.
     pub fn image(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         self.image_size(url, ArtSize::Large, cx)
@@ -176,8 +195,20 @@ impl CoverCache {
     }
 
     fn request(&mut self, url: &str, size: ArtSize, cx: &mut Context<Self>) {
-        if self.pending(size).contains(url) || self.map(size).contains_key(url) {
+        if self.pending(size).contains(url) {
             return;
+        }
+        if let Some(entry) = self.map(size).get(url)
+            && entry.image.is_some()
+        {
+            return;
+        }
+        let key = (size as u8, url.to_string());
+        if let Some(failure) = self.failed.get(&key) {
+            if failure.attempts >= MAX_ATTEMPTS || Instant::now() < failure.retry_at {
+                return;
+            }
+            self.failed.remove(&key);
         }
         self.pending_mut(size).insert(url.to_string());
         self.waiting.push_back((url.to_string(), size));
@@ -202,6 +233,21 @@ impl CoverCache {
                 let bytes = cx.background_spawn(download).await;
                 let decoded = match bytes {
                     Ok(bytes) => {
+                        // The panel of the system wants a file; the big cover is the one it
+                        // shows. Writing it here means it is ready before the track is asked
+                        // about, and it is not downloaded twice on the next launch.
+                        if size == ArtSize::Large {
+                            let stored = bytes.clone();
+                            let for_url = url.clone();
+                            let written = cx
+                                .background_spawn(async move {
+                                    write_artwork(&for_url, &stored)
+                                })
+                                .await;
+                            if let Err(err) = written {
+                                log::warn!("cover {url}: could not keep it for the media panel: {err}");
+                            }
+                        }
                         let decode = async move { decode(&bytes, size) };
                         cx.background_spawn(decode).await
                     }
@@ -225,11 +271,12 @@ impl CoverCache {
         let (image, bytes) = match decoded {
             Ok((image, seed)) => {
                 self.seeds.entry(url.to_string()).or_insert(seed);
+                self.failed.remove(&(size as u8, url.to_string()));
                 (Some(Arc::new(image)), size.bytes())
             }
             Err(err) => {
-                log::warn!("cover {url}: {err}");
-                (None, 0)
+                self.schedule_retry(url, size, &err);
+                return;
             }
         };
         // The cover that just arrived is the freshest thing in the cache.
@@ -246,6 +293,32 @@ impl CoverCache {
         }
         self.bytes += bytes;
         self.trim();
+    }
+
+    /// How long to wait before asking for the cover again: short at first, then longer. A cover
+    /// can fail because the CDN hiccuped, so the first retry is worth it; after the last one the
+    /// session leaves the placeholder and the next launch tries again.
+    fn schedule_retry(&mut self, url: &str, size: ArtSize, error: &str) {
+        let key = (size as u8, url.to_string());
+        let attempts = self
+            .failed
+            .get(&key)
+            .map_or(1, |failure| failure.attempts.saturating_add(1));
+        if attempts > MAX_ATTEMPTS {
+            return;
+        }
+        let delay = retry_delay(attempts);
+        log::warn!(
+            "cover {url}: {error} (reintento {attempts}/{MAX_ATTEMPTS} en {} s)",
+            delay.as_secs()
+        );
+        self.failed.insert(
+            key,
+            Failure {
+                attempts,
+                retry_at: Instant::now() + delay,
+            },
+        );
     }
 
     /// Drops the least recently drawn entries until the cache fits.
@@ -334,6 +407,94 @@ fn decode(bytes: &[u8], size: ArtSize) -> Result<(RenderImage, Hsla), String> {
     Ok((RenderImage::new(vec![image::Frame::new(buffer)]), seed))
 }
 
+/// Where the covers kept for the system media panel go.
+fn artwork_dir() -> Option<PathBuf> {
+    let base = if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("atic-play")
+        })
+    } else if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("atic-play"))
+    } else {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".cache").join("atic-play"))
+            })
+    }?;
+    Some(base.join("artwork"))
+}
+
+/// The file that holds `url`'s cover: its name is a hash of the URL, which is all that is kept.
+fn artwork_file_path(url: &str) -> Option<PathBuf> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.hash(&mut hasher);
+    Some(artwork_dir()?.join(format!("{:016x}.img", hasher.finish())))
+}
+
+/// Keeps the cover bytes for the system media panel. The image format is whatever YouTube sent
+/// (JPEG or WebP); `NSImage` reads it from the data, so the extension does not matter.
+fn write_artwork(url: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let Some(path) = artwork_file_path(url) else {
+        return Err(std::io::Error::other("no place for the cover files"));
+    };
+    if path.is_file() {
+        return Ok(path);
+    }
+    let Some(dir) = path.parent() else {
+        return Err(std::io::Error::other("the cover file has no directory"));
+    };
+    std::fs::create_dir_all(dir)?;
+    let partial = path.with_extension("img.part");
+    std::fs::write(&partial, bytes)?;
+    std::fs::rename(&partial, &path)?;
+    prune_artwork(dir);
+    Ok(path)
+}
+
+/// Keeps the cover folder from growing forever: very old files are dropped once there are many.
+/// They are only a cache for the system panel; the app can download any of them again.
+fn prune_artwork(dir: &std::path::Path) {
+    const MAX_FILES: usize = 300;
+
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((modified, path))
+        })
+        .collect();
+    if files.len() <= MAX_FILES {
+        return;
+    }
+    files.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in files.iter().take(files.len() - MAX_FILES) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// How many times a failed cover is retried in one run.
+const MAX_ATTEMPTS: u8 = 3;
+
+/// Backoff for a failed cover: 3 s, 10 s, 30 s. Pure so it can be tested.
+fn retry_delay(attempts: u8) -> Duration {
+    match attempts {
+        0 | 1 => Duration::from_secs(3),
+        2 => Duration::from_secs(10),
+        _ => Duration::from_secs(30),
+    }
+}
+
 /// The most common saturated colour of the cover, softened for use as a theme seed.
 fn seed_of(image: &image::DynamicImage) -> Hsla {
     let small = image.thumbnail(48, 48).to_rgba8();
@@ -362,10 +523,12 @@ fn seed_of(image: &image::DynamicImage) -> Hsla {
     if best[3] <= 0.001 {
         return hsla(0.6, 0.4, 0.5, 1.);
     }
+    // Softened: the tint of the cover reaches the whole app, so a very saturated cover would
+    // paint everything with it. Saturation and lightness stay in a calm band.
     hsla(
         best[0] / best[3],
-        (best[1] / best[3]).clamp(0.3, 0.9),
-        (best[2] / best[3]).clamp(0.35, 0.68),
+        (best[1] / best[3]).clamp(0.22, 0.58),
+        (best[2] / best[3]).clamp(0.4, 0.62),
         1.,
     )
 }
@@ -404,6 +567,15 @@ mod tests {
         assert!((h - 0.).abs() < 1e-4 && (s - 1.).abs() < 1e-4 && (l - 0.5).abs() < 1e-4);
         let (h, s, _) = rgb_to_hsl(128, 128, 128);
         assert_eq!((h, s), (0., 0.));
+    }
+
+    #[test]
+    fn a_failed_cover_backs_off_and_gives_up() {
+        assert_eq!(retry_delay(1), Duration::from_secs(3));
+        assert_eq!(retry_delay(2), Duration::from_secs(10));
+        assert_eq!(retry_delay(3), Duration::from_secs(30));
+        assert!(retry_delay(3) > retry_delay(2));
+        assert!(retry_delay(2) > retry_delay(1));
     }
 
     #[test]

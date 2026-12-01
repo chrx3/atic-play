@@ -28,14 +28,29 @@ use wry::{WebContext, WebViewBuilder};
 /// The sign in page of Google, which sends us to YouTube Music.
 const LOGIN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F";
 
-/// Where the account lives.
-const MUSIC_URL: &str = "https://music.youtube.com/";
-
 /// The title of the window.
 const TITLE: &str = "Iniciar sesión — Atic Play";
 
-/// How often we look at the cookies of the web view.
-const TICK: Duration = Duration::from_millis(500);
+/// How often we look at the cookies of the web view. Short, because the window hides as soon as
+/// the login ends: a slow tick would leave YouTube Music on screen for longer than needed.
+const TICK: Duration = Duration::from_millis(150);
+
+/// How long we wait for the session after the browser reaches YouTube Music before showing the
+/// window again, in ticks (three seconds).
+const HIDE_WAIT_TICKS: u32 = 20;
+
+/// What the web view says it is.
+///
+/// WKWebView's own user agent makes YouTube Music answer with a "browser not supported" page, and
+/// the login flow ends on that site; the Mac window presents itself as Safari instead. WebView2 is
+/// Chromium and is accepted as it is.
+#[cfg(target_os = "macos")]
+const USER_AGENT: Option<&str> = Some(
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) \
+     Version/18.6 Safari/605.1.15",
+);
+#[cfg(not(target_os = "macos"))]
+const USER_AGENT: Option<&str> = None;
 
 /// The tick of the clock that looks at the cookies.
 struct Tick;
@@ -68,13 +83,23 @@ fn main() {
 ///
 /// It never comes back: the window answers and the process ends with it.
 fn login(printed: &Rc<Cell<bool>>) -> ! {
-    let event_loop = EventLoopBuilder::<Tick>::with_user_event().build();
+    let mut event_loop = EventLoopBuilder::<Tick>::with_user_event().build();
+    // The window belongs to Atic Play: it is not a second app, and it is gone as soon as the
+    // session is in.
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        event_loop.set_dock_visibility(false);
+    }
     let proxy = event_loop.create_proxy();
 
     let window = match WindowBuilder::new()
         .with_title(TITLE)
         .with_inner_size(LogicalSize::new(480.0, 720.0))
         .with_min_inner_size(LogicalSize::new(360.0, 480.0))
+        // Shown once the page is on its way: the window never paints an empty rectangle.
+        .with_visible(false)
         .build(&event_loop)
     {
         Ok(window) => window,
@@ -102,14 +127,32 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
     }
     let mut context = WebContext::new(Some(data_dir));
 
-    let webview = match WebViewBuilder::new_with_web_context(&mut context)
-        .with_url(LOGIN_URL)
-        .with_navigation_handler(|url| {
+    // Set when the browser lands on YouTube Music (the login ends there: the window hides so the
+    // site is not left on screen while the session goes to the keyring) and when the first page
+    // starts loading (the window shows then).
+    let arrived = Rc::new(Cell::new(false));
+    let arrived_in_handler = arrived.clone();
+    let started = Rc::new(Cell::new(false));
+    let started_in_handler = started.clone();
+
+    let mut builder = WebViewBuilder::new_with_web_context(&mut context)
+        .with_url("about:blank")
+        // Nothing of the browser survives the window: the session only lives where we put it.
+        .with_incognito(true)
+        .with_navigation_handler(move |url| {
             log::debug!("navigation: {url}");
+            if url.starts_with("https://") {
+                started_in_handler.set(true);
+            }
+            if is_music_url(&url) {
+                arrived_in_handler.set(true);
+            }
             true
-        })
-        .build(&window)
-    {
+        });
+    if let Some(user_agent) = USER_AGENT {
+        builder = builder.with_user_agent(user_agent);
+    }
+    let webview = match builder.build(&window) {
         Ok(webview) => webview,
         Err(err) => {
             report(
@@ -120,6 +163,25 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
             std::process::exit(1);
         }
     };
+
+    // Older versions kept the web view store on disk (macOS used the store of the system even
+    // with a data directory): those leftovers may hold a signed-in session and must not be left
+    // around. The window now runs incognito, so this is the last time they are needed.
+    #[cfg(target_os = "macos")]
+    if let Err(err) = play_account::clear_macos_browser_leftovers() {
+        log::warn!("could not delete the old browser leftovers: {err:#}");
+    }
+    if let Err(err) = webview.clear_all_browsing_data() {
+        log::warn!("could not clear the browser of the login window: {err}");
+    }
+    if let Err(err) = webview.load_url(LOGIN_URL) {
+        report(
+            printed,
+            "error",
+            Some(&format!("could not open the sign in page: {err}")),
+        );
+        std::process::exit(1);
+    }
 
     // A clock that wakes us up to look at the cookies while the user signs in.
     thread::spawn(move || {
@@ -132,20 +194,59 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
     });
 
     let printed = printed.clone();
+    let mut hidden = false;
+    let mut shown = false;
+    let mut waited = 0;
     event_loop.run(move |event, _, control_flow| {
         match event {
             Event::UserEvent(Tick) => {
-                if let Some(session) = session_in_webview(&webview) {
-                    match play_account::save(&session) {
-                        Ok(()) => {
-                            report(&printed, "ok", None);
-                            *control_flow = ControlFlow::Exit;
-                        }
-                        Err(err) => {
-                            // The keyring may be busy: we try again with the next tick.
-                            log::error!("could not save the session: {err:#}");
+                // The first page is on its way: show the window now (not before: an empty window
+                // would flash for a moment).
+                if started.get() && !shown && !hidden {
+                    window.set_visible(true);
+                    window.set_focus();
+                    shown = true;
+                }
+                // The login is over: hide the window before the keyring write, which can take a
+                // moment, and before the music site has time to paint.
+                if arrived.get() && !hidden {
+                    window.set_visible(false);
+                    hidden = true;
+                }
+                match session_in_webview(&webview) {
+                    Some(session) => {
+                        window.set_visible(false);
+                        match play_account::save(&session) {
+                            Ok(()) => {
+                                // The session now lives in Atic Play's own file; the browser's
+                                // copy goes away, as it does on Windows with its throwaway profile.
+                                let _ = webview.clear_all_browsing_data();
+                                report(&printed, "ok", None);
+                                *control_flow = ControlFlow::Exit;
+                            }
+                            Err(err) => {
+                                // The keyring may be busy: we try again with the next tick.
+                                log::error!("could not save the session: {err:#}");
+                                window.set_visible(true);
+                                hidden = false;
+                            }
                         }
                     }
+                    None if hidden => {
+                        // The session did not show up: give the window back so the user can see
+                        // what the browser is asking for.
+                        waited += 1;
+                        if waited > HIDE_WAIT_TICKS {
+                            log::warn!("no session after the login; showing the window again");
+                            window.set_visible(true);
+                            window.set_focus();
+                            hidden = false;
+                            shown = true;
+                            waited = 0;
+                            arrived.set(false);
+                        }
+                    }
+                    None => {}
                 }
             }
             Event::WindowEvent {
@@ -156,6 +257,8 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
                 event: WindowEvent::Destroyed,
                 ..
             } => {
+                // The browser must not keep the account on disk after the window closes.
+                let _ = webview.clear_all_browsing_data();
                 report(&printed, "cancelled", None);
                 *control_flow = ControlFlow::Exit;
             }
@@ -167,12 +270,17 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
 /// The session of the account, when the web view already has it.
 fn session_in_webview(webview: &wry::WebView) -> Option<Session> {
     let url = webview.url().ok()?;
+    // Only YouTube Music: a Google page that sets the YouTube cookies (accounts.youtube.com)
+    // comes before the login is really over.
     if !is_music_url(&url) {
         return None;
     }
 
+    // Every cookie of the web view, not `cookies_for_url`: wry compares the cookie's domain with
+    // the URL's exactly, and YouTube's session cookies belong to `.youtube.com`, which never
+    // equals `music.youtube.com`.
     let cookies: Vec<Cookie> = webview
-        .cookies_for_url(MUSIC_URL)
+        .cookies()
         .ok()?
         .iter()
         .map(|cookie| Cookie {
@@ -182,11 +290,14 @@ fn session_in_webview(webview: &wry::WebView) -> Option<Session> {
         })
         .collect();
 
-    if !play_account::cookies::has_account(&cookies) {
+    // Filter first: the session is built out of the kept cookies, so that is what has to be
+    // complete (a SID family that only exists under another Google domain would be dropped).
+    let kept = play_account::cookies::filter(&cookies);
+    if !play_account::cookies::has_complete_session(&kept) {
         return None;
     }
 
-    let header = play_account::cookies::header(&play_account::cookies::filter(&cookies));
+    let header = play_account::cookies::header(&kept);
     if header.is_empty() {
         return None;
     }
@@ -197,7 +308,7 @@ fn session_in_webview(webview: &wry::WebView) -> Option<Session> {
     })
 }
 
-/// `true` when the url is YouTube Music.
+/// `true` when the url is YouTube Music, where the session is complete.
 fn is_music_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;

@@ -4,6 +4,7 @@ description = "Google account for Atic Play: session in the system keyring and t
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["login-window"]
@@ -15,9 +16,12 @@ anyhow.workspace = true
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-keyring = { version = "4", default-features = false, features = ["v1"] }
 tao = { version = "0.37", optional = true }
 wry = { version = "0.57", optional = true }
+
+# The session goes in the keyring of the system, except on macOS (see `store.rs`).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = { version = "4", default-features = false, features = ["v1"] }
 
 [[bin]]
 name = "atic-play-login"

@@ -459,10 +459,14 @@ name = "atic-play"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "block2",
  "gpui",
  "gpui-m3",
  "image",
  "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
  "play-account",
  "play-audio",
  "play-lyrics",
@@ -5048,7 +5052,6 @@ dependencies = [
  "log",
  "rubato",
  "symphonia",
- "thiserror 2.0.21",
  "ureq",
 ]
 
@@ -5068,7 +5071,6 @@ dependencies = [
 name = "play-ytmusic"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "log",
  "serde",
  "serde_json",

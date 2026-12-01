@@ -154,7 +154,7 @@ impl Render for QueuePanel {
                     .px(px(24.))
                     .text_size(px(13.))
                     .text_color(s.on_surface_variant)
-                    .child("Toca una canción y aquí verás lo que sigue.")
+                    .child("Elige una canción y aquí verás lo que sigue.")
                     .into_any_element()
             } else {
                 rows.into_any_element()

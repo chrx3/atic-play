@@ -4,9 +4,9 @@ description = "Small YouTube Music client: search, browse, up next and audio str
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 thiserror.workspace = true
 log.workspace = true
 serde.workspace = true

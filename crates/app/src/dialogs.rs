@@ -6,10 +6,12 @@
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    WindowAppearance, div, px,
 };
 use gpui_m3::{
-    Button, Dialog, Icon, ListItem, TextField, Theme,
+    Button, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, Switch, TextField,
+    Theme,
     theme::{
         type_scale::{LABEL_MEDIUM, TypeScaleExt},
     },
@@ -18,6 +20,7 @@ use gpui_m3::{
 use crate::icons::icon;
 use crate::library::LibTab;
 use crate::model::{Load, Model};
+use crate::settings;
 use crate::source::Track;
 
 /// What is open, if anything.
@@ -28,6 +31,10 @@ pub struct Dialogs {
     pub add: Option<Track>,
     /// The keyboard shortcut reference.
     pub shortcuts: bool,
+    /// "Acerca de Atic Play".
+    pub about: bool,
+    /// Preferencias (tema, movimiento, registros).
+    pub preferences: bool,
     /// The name of the playlist being created.
     pub text: Entity<TextField>,
 }
@@ -43,6 +50,8 @@ impl Dialogs {
             song: None,
             add: None,
             shortcuts: false,
+            about: false,
+            preferences: false,
             text,
         }
     }
@@ -51,6 +60,8 @@ impl Dialogs {
         self.song = None;
         self.add = None;
         self.shortcuts = false;
+        self.about = false;
+        self.preferences = false;
         cx.notify();
     }
 }
@@ -88,7 +99,7 @@ pub fn song_menu_button(
 ) -> AnyElement {
     let entity = model.clone();
     gpui_m3::IconButton::new(id.into(), icon("grip"))
-        .size(px(32.))
+        .size(px(40.))
         .tooltip("Más opciones")
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
@@ -99,14 +110,22 @@ pub fn song_menu_button(
 
 /// Every dialog that is open, as one element for the shell to place over the window.
 pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
-    let (song, add, shortcuts) = {
+    let (song, add, shortcuts, about, preferences) = {
         let model = model.read(cx);
         (
             model.dialogs.song.clone(),
             model.dialogs.add.clone(),
             model.dialogs.shortcuts,
+            model.dialogs.about,
+            model.dialogs.preferences,
         )
     };
+    if about {
+        return Some(about_dialog(model, cx));
+    }
+    if preferences {
+        return Some(preferences_dialog(model, cx));
+    }
     if shortcuts {
         return Some(shortcuts_dialog(model, cx));
     }
@@ -199,6 +218,7 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
     };
 
     Dialog::new("song-menu")
+        .on_dismiss(dismiss(model))
         .icon(icon("music"))
         .title(track.title.clone())
         .width(px(430.))
@@ -250,7 +270,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
                     .py(px(18.))
                     .text_size(px(13.))
                     .text_color(s.error)
-                    .child(format!("No se pudieron cargar tus listas: {error}")),
+                    .child(crate::page::human_error(&format!("No se pudieron cargar tus listas: {error}"))),
             );
         }
         Load::Ready(lists) if lists.is_empty() => {
@@ -302,6 +322,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
     };
 
     Dialog::new("add-to-playlist")
+        .on_dismiss(dismiss(model))
         .icon(icon("queue"))
         .title("Agregar a una lista")
         .width(px(460.))
@@ -356,6 +377,7 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         );
     }
     Dialog::new("shortcuts")
+        .on_dismiss(dismiss(model))
         .icon(icon("music"))
         .title("Atajos de teclado")
         .width(px(470.))
@@ -376,3 +398,207 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
+/// "Acerca de Atic Play": name, version, licence and what it is built with.
+fn about_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let version = env!("CARGO_PKG_VERSION");
+    let row = |label: &'static str, value: String| {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.))
+            .py(px(4.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(s.on_surface_variant)
+                    .child(label),
+            )
+            .child(div().text_size(px(12.5)).text_color(s.on_surface).child(value))
+    };
+    Dialog::new("about")
+        .on_dismiss(dismiss(model))
+        .icon(icon("music"))
+        .title("Atic Play")
+        .width(px(420.))
+        .child(
+            div()
+                .text_size(px(13.))
+                .text_color(s.on_surface)
+                .child("Un reproductor de YouTube Music, rápido y liviano."),
+        )
+        .child(
+            div()
+                .mt(px(8.))
+                .flex()
+                .flex_col()
+                .child(row("Versión", version.to_string()))
+                .child(row("Hecho con", "Rust, GPUI y gpui-m3".into()))
+                .child(row("Letras", "LRCLIB".into()))
+                .child(row("Licencia", "MIT OR Apache-2.0".into())),
+        )
+        .child(
+            div()
+                .mt(px(10.))
+                .text_size(px(11.5))
+                .text_color(s.on_surface_variant)
+                .child("Proyecto personal, no afiliado a Google ni a YouTube."),
+        )
+        .action(Button::new("about-close", "Cerrar").on_click(dismiss(model)))
+        .into_any_element()
+}
+
+/// Preferencias: the theme (and going back to the system), less movement, and the logs.
+fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let saved = settings::dark();
+    let selected = match saved {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    let reduced = settings::reduced_motion();
+
+    let theme = SegmentedButtons::new(
+        "preferences-theme",
+        [
+            Segment::label("Sistema"),
+            Segment::label("Claro"),
+            Segment::label("Oscuro"),
+        ],
+        selected,
+    )
+    .on_change({
+        let model = model.clone();
+        move |index, window, cx| {
+            let choice = match index {
+                1 => Some(false),
+                2 => Some(true),
+                _ => None,
+            };
+            settings::save_theme_option(choice);
+            let dark = match choice {
+                Some(dark) => dark,
+                None => matches!(
+                    window.appearance(),
+                    WindowAppearance::Dark | WindowAppearance::VibrantDark
+                ),
+            };
+            model.update(cx, |model, cx| model.set_dark(dark, cx));
+            let scheme = model.read(cx).scheme();
+            Theme::set_scheme(scheme, dark, cx);
+            cx.refresh_windows();
+        }
+    });
+
+    let motion = {
+        let model = model.clone();
+        Switch::new("preferences-motion", reduced).on_toggle(move |on, _, cx| {
+            settings::save_reduce_motion(Some(on));
+            cx.set_global(MotionSettings {
+                time_scale: 1.,
+                reduced: on,
+            });
+            // The dialog is built from the saved setting: notify so the switch paints its state.
+            model.update(cx, |_, cx| cx.notify());
+            cx.refresh_windows();
+        })
+    };
+
+    Dialog::new("preferences")
+        .on_dismiss(dismiss(model))
+        .icon(icon("settings"))
+        .title("Preferencias")
+        .width(px(460.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .type_style(LABEL_MEDIUM)
+                                .text_color(s.on_surface)
+                                .child("Tema"),
+                        )
+                        .child(theme),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(s.on_surface)
+                                        .child("Reducir movimiento"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(s.on_surface_variant)
+                                        .child("Menos animaciones, también en las portadas."),
+                                ),
+                        )
+                        .child(motion),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(s.on_surface)
+                                        .child("Registros"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(s.on_surface_variant)
+                                        .child("Lo que pasó en las últimas ejecuciones."),
+                                ),
+                        )
+                        .child(Button::new("preferences-logs", "Abrir carpeta").on_click(|_, _, _| {
+                            open_logs_folder()
+                        })),
+                ),
+        )
+        .action(Button::new("preferences-close", "Listo").on_click(dismiss(model)))
+        .into_any_element()
+}
+
+/// Shows the folder with the log file in the file manager.
+fn open_logs_folder() {
+    let Some(folder) = crate::logging::log_path().and_then(|path| path.parent().map(|path| path.to_path_buf())) else {
+        return;
+    };
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    if let Err(err) = std::process::Command::new(opener).arg(&folder).spawn() {
+        log::warn!("could not open {}: {err}", folder.display());
+    }
+}

@@ -279,8 +279,9 @@ pub fn signed_source(language: &str, region: &str) -> Arc<dyn MusicSource> {
 pub struct YtMusicSource {
     client: Option<play_ytmusic::Client>,
     error: String,
-    /// The keyring had a session, but it could not be used: the UI offers the login again.
-    session_rejected: bool,
+    /// A session could not be used (the one saved or a later renewal): the UI offers the login
+    /// again. It is atomic because any call may discover it from a background thread.
+    session_rejected: std::sync::atomic::AtomicBool,
 }
 
 impl YtMusicSource {
@@ -326,7 +327,7 @@ impl YtMusicSource {
                         return Self {
                             client: Some(client),
                             error: String::new(),
-                            session_rejected: false,
+                            session_rejected: Default::default(),
                         };
                     }
                     Ok(Err(err)) => {
@@ -353,7 +354,7 @@ impl YtMusicSource {
                     return Self {
                         client: Some(client),
                         error: String::new(),
-                        session_rejected,
+                        session_rejected: session_rejected.into(),
                     };
                 }
                 Ok(Err(err)) => failure = Some(format!("no se pudo iniciar YouTube Music: {err}")),
@@ -368,7 +369,7 @@ impl YtMusicSource {
         Self {
             client: None,
             error,
-            session_rejected,
+            session_rejected: session_rejected.into(),
         }
     }
 
@@ -389,7 +390,13 @@ impl YtMusicSource {
         };
         match catch_unwind(AssertUnwindSafe(|| f(client))) {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(err)) => Err(Self::describe(err)),
+            Ok(Err(err)) => {
+                if matches!(err, play_ytmusic::Error::SignedOut) {
+                    self.session_rejected
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(Self::describe(err))
+            }
             Err(_) => Err("esa función de YouTube Music todavía no está disponible".into()),
         }
     }
@@ -500,7 +507,7 @@ impl MusicSource for YtMusicSource {
     }
 
     fn session_rejected(&self) -> bool {
-        self.session_rejected
+        self.session_rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn account(&self) -> Result<AccountInfo, String> {

@@ -1,3 +1,6 @@
 /target
 *.log
 .DS_Store
+
+# The macOS app bundle the script builds.
+/Atic Play.app

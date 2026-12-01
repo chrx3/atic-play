@@ -4,6 +4,7 @@ description = "Fast, comfortable desktop music player built with GPUI and gpui-m
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "atic-play"
@@ -43,3 +44,11 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# The media panel on macOS: MPNowPlayingInfoCenter and MPRemoteCommandCenter (MediaPlayer.framework),
+# reached through the Objective-C runtime. Same versions wry already brings in.
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSApplication", "NSImage", "NSWorkspace"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSProcessInfo", "NSString"] }

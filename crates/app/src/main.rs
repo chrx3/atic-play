@@ -7,7 +7,7 @@
 //! Biblioteca page ([`library`]) shows Me gusta, listas, álbumes, artistas and historial. The
 //! theme, the volume and where the window was are remembered in `settings.json` ([`settings`]),
 //! the media panel of the system follows what plays ([`media_controls`]), and the keyboard is
-//! [`shortcuts`] (Espacio, Ctrl+F, Alt+←, Ctrl+← →, Ctrl+↑ ↓, Ctrl+L, Ctrl+/).
+//! [`shortcuts`] (Espacio, ⌘F/Ctrl+F, ⌘[ / Alt+←, ⌘← → / Ctrl+← →, ⌘↑ ↓ / Ctrl+↑ ↓, ⌘L, ⌘/).
 //!
 //! `ATIC_PLAY_SOURCE=fake` swaps the YouTube Music client for a built-in catalog, so the app can
 //! be opened and clicked without the network (or while `play-ytmusic` is still in progress).
@@ -48,6 +48,8 @@ mod dialogs;
 mod icons;
 mod library;
 mod logging;
+#[cfg(target_os = "macos")]
+mod menus;
 mod media_controls;
 mod model;
 mod motion;
@@ -63,18 +65,18 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyView, App, AppContext as _, Application, Bounds, Context, Entity, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Pixels, Point, Render, StyleRefinement, Styled,
-    Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions,
-    canvas, div, point, prelude::FluentBuilder as _, px, size,
+    AnyView, App, AppContext as _, Application, Bounds, Context, Entity, Focusable as _,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render,
+    StyleRefinement, Styled,
+    Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, canvas,
+    div, point, prelude::FluentBuilder as _, px, size,
 };
 use gpui_m3::{
     Icon, IconButton, MotionSettings, RailItem, Shape, ShapeName, Theme, ThemeReveal, Toast,
-    Toolbar, ToolbarItem,
-    motion::animate_f32,
-    theme_reveal_at,
+    Toolbar, ToolbarItem, motion::animate_f32, theme_reveal_at,
 };
 
+use covers::{ArtSize, CoverCache};
 use icons::{AppAssets, icon};
 use library::LibTab;
 use media_controls::{MediaCommand, MediaControls, Now};
@@ -83,8 +85,8 @@ use page::Page;
 use player::{MiniPlayer, NowPlaying};
 use queue::QueuePanel;
 use shortcuts::{
-    FocusSearch, GoBack, NextTrack, PreviousTrack, ShowShortcuts, ToggleLike, TogglePlay, VolumeDown,
-    VolumeUp,
+    CloseDialog, FocusSearch, GoBack, NextTrack, PreviousTrack, ShowShortcuts, ToggleLike,
+    TogglePlay, VolumeDown, VolumeUp,
 };
 use source::Track;
 
@@ -100,6 +102,18 @@ fn set_dark(
     cx: &mut App,
 ) {
     settings::save_theme(dark);
+    apply_dark(model, dark, origin, window, cx);
+}
+
+/// Switches the mode without touching the saved preference: this is what following the system
+/// does, so the app does not stop following it after the first change.
+fn apply_dark(
+    model: &Entity<Model>,
+    dark: bool,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let scheme = model.update(cx, |model, cx| {
         model.set_dark(dark, cx);
         model.scheme()
@@ -112,6 +126,8 @@ fn set_dark(
 
 pub struct Shell {
     model: Entity<Model>,
+    /// The covers, for the one the system media panel shows.
+    covers: Entity<CoverCache>,
     page: Entity<Page>,
     queue: Entity<QueuePanel>,
     mini: Entity<MiniPlayer>,
@@ -122,12 +138,16 @@ pub struct Shell {
     media: MediaControls,
     /// Last window bounds seen while drawing; the ticker saves them once they stop moving.
     bounds_seen: Rc<Cell<Option<[f32; 4]>>>,
+    /// Whether the window is maximized/zoomed while those bounds were seen.
+    bounds_maximized: Rc<Cell<bool>>,
     bounds_saved: Option<[f32; 4]>,
     bounds_stable: u32,
     /// `ATIC_PLAY_SIZE` owns the window while it is set: a design review does not overwrite what
     /// the user had.
     saves_window: bool,
     volume_saved: f32,
+    /// The name field of "agregar a lista" takes the focus when that dialog opens.
+    add_focus: bool,
     /// Keeps the theme in step with the system appearance while there is no saved preference.
     _appearance: Option<Subscription>,
 }
@@ -139,11 +159,12 @@ impl Shell {
         let page = cx.new(|cx| Page::new(model.clone(), covers.clone(), cx));
         let queue = cx.new(|cx| QueuePanel::new(model.clone(), covers.clone(), cx));
         let mini = cx.new(|cx| MiniPlayer::new(model.clone(), clock.clone(), covers.clone(), cx));
-        let now = cx.new(|cx| NowPlaying::new(model.clone(), clock.clone(), covers, cx));
+        let now = cx.new(|cx| NowPlaying::new(model.clone(), clock.clone(), covers.clone(), cx));
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         let volume = model.read(cx).volume;
         let shell = Self {
             model: model.clone(),
+            covers,
             page,
             queue,
             mini,
@@ -151,12 +172,42 @@ impl Shell {
             toggle_origin: Rc::new(Cell::new(point(px(40.), px(600.)))),
             media: MediaControls::new(),
             bounds_seen: Rc::default(),
+            bounds_maximized: Rc::default(),
             bounds_saved: None,
             bounds_stable: 0,
             saves_window: std::env::var("ATIC_PLAY_SIZE").is_err(),
             volume_saved: volume,
+            add_focus: false,
             _appearance: None,
         };
+        // The menu bar sends actions to whoever hears them: these open the two dialogs.
+        #[cfg(target_os = "macos")]
+        {
+            let about = cx.entity().downgrade();
+            App::on_action(cx, move |_: &crate::menus::About, cx| {
+                about
+                    .update(cx, |shell, cx| {
+                        shell.model.update(cx, |model, cx| {
+                            model.dialogs.about = true;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+            });
+            let preferences = cx.entity().downgrade();
+            App::on_action(cx, move |_: &crate::menus::Preferences, cx| {
+                preferences
+                    .update(cx, |shell, cx| {
+                        shell.model.update(cx, |model, cx| {
+                            model.dialogs.preferences = true;
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+            });
+        }
         shell.start_ticking(cx);
         shell
     }
@@ -191,6 +242,9 @@ impl Shell {
     fn tick_extras(&mut self, cx: &mut Context<Self>) {
         // Buttons of the media panel and the media keys of the keyboard and the headset.
         let commands = self.media.drain();
+        let seeked = commands
+            .iter()
+            .any(|command| matches!(command, MediaCommand::Seek(_)));
         if !commands.is_empty() {
             self.model.update(cx, |model, cx| {
                 for command in commands {
@@ -205,6 +259,7 @@ impl Shell {
                                 model.toggle_play(cx);
                             }
                         }
+                        MediaCommand::Toggle => model.toggle_play(cx),
                         MediaCommand::Next => model.next(cx),
                         MediaCommand::Previous => model.previous(cx),
                         MediaCommand::Seek(position) => model.seek(position.as_secs_f32(), cx),
@@ -217,8 +272,13 @@ impl Shell {
         let model = self.model.clone();
         let _ = model.update(cx, |model, cx| model.check_session(cx));
 
+        // The panel's timeline is interpolating: after a jump it has to be told where we are.
+        if seeked {
+            self.media.invalidate();
+        }
+
         // What the system panel shows. It follows the song, the state and (slowly) the position.
-        let now = {
+        let mut now = {
             let model = self.model.read(cx);
             let (position, duration) = {
                 let clock = model.clock.read(cx);
@@ -231,6 +291,14 @@ impl Shell {
                 Duration::from_secs_f32(duration.max(0.)),
             )
         };
+        // The panel wants the cover as a file: the big one is downloaded even when the sheet that
+        // shows it is closed, and the file is handed over once it is there.
+        if let Some(url) = now.thumbnail.as_deref() {
+            self.covers.update(cx, |covers, cx| {
+                covers.image_size(Some(url), ArtSize::Large, cx);
+            });
+        }
+        now.artwork = self.covers.read(cx).artwork(now.thumbnail.as_deref());
         self.media.update(&now);
 
         // The volume: written once it settled, not on every pixel of the drag.
@@ -255,7 +323,7 @@ impl Shell {
                         y,
                         width,
                         height,
-                        maximized: false,
+                        maximized: self.bounds_maximized.get(),
                     });
                 }
             }
@@ -268,7 +336,10 @@ impl Shell {
     fn attach_media(&mut self, hwnd: isize) {
         self.media.attach(hwnd);
         self.media.invalidate();
-        log::info!("media panel: {}", if self.media.attached() { "on" } else { "off" });
+        log::info!(
+            "media panel: {}",
+            if self.media.attached() { "on" } else { "off" }
+        );
     }
 
     /// Follows the system appearance, while the theme is not the user's choice.
@@ -280,7 +351,7 @@ impl Shell {
             window.viewport_size().width / 2.,
             window.viewport_size().height / 2.,
         );
-        set_dark(&self.model.clone(), dark, origin, window, cx);
+        apply_dark(&self.model.clone(), dark, origin, window, cx);
     }
 
     /// `ATIC_PLAY_OPEN`: walks to a state once the data it needs has arrived, without a click.
@@ -294,6 +365,18 @@ impl Shell {
         let wanted = format!("{open:?}");
         cx.spawn(async move |_, cx| match open {
             dev::Open::Home => {}
+            dev::Open::About => {
+                let _ = model.update(cx, |model, cx| {
+                    model.dialogs.about = true;
+                    cx.notify();
+                });
+            }
+            dev::Open::Preferences => {
+                let _ = model.update(cx, |model, cx| {
+                    model.dialogs.preferences = true;
+                    cx.notify();
+                });
+            }
             dev::Open::Library(tab) => {
                 // With a session the library loads on its own; the wait is only for the account.
                 wait_for(&model, cx, 10, |model| model.account.signed_in).await;
@@ -416,6 +499,9 @@ impl Shell {
                 if lyrics_tab {
                     let _ = now.update(cx, |now, cx| now.show_lyrics(cx));
                 }
+                if dev::auto_play() {
+                    let _ = model.update(cx, |model, cx| model.toggle_play(cx));
+                }
                 // The queue comes from the radio: wait for it so the sheet is not empty.
                 if !wait_for(&model, cx, 15, |model| !model.queue.is_empty()).await {
                     log::warn!("open {wanted}: the radio queue is still empty");
@@ -435,11 +521,10 @@ impl Shell {
         let page = self.page.clone();
 
         let logo = div().pt(px(20.)).pb(px(12.)).child(
-            Shape::new(ShapeName::Cookie9).size(px(44.)).color(s.primary).child(
-                Icon::new(icon("music"))
-                    .size(px(22.))
-                    .color(s.on_primary),
-            ),
+            Shape::new(ShapeName::Cookie9)
+                .size(px(44.))
+                .color(s.primary)
+                .child(Icon::new(icon("music")).size(px(22.)).color(s.on_primary)),
         );
         let home = RailItem::new("rail-home", icon("home"), "Inicio")
             .selected(kind == ViewKind::Home)
@@ -565,6 +650,8 @@ impl Render for Shell {
             bounds.size.width.into(),
             bounds.size.height.into(),
         ]));
+        self.bounds_maximized
+            .set(matches!(window.window_bounds(), WindowBounds::Maximized(_)));
 
         let s = *Theme::of(cx);
         let (queue_open, now_open, toast) = {
@@ -638,6 +725,18 @@ impl Render for Shell {
         let key_model8 = self.model.clone();
 
         let banner = account::banner(&model, &s, cx);
+        // The dialog asks for a list name: the field gets the focus, so you can type right away.
+        let (add_open, add_field) = {
+            let model = self.model.read(cx);
+            (model.dialogs.add.is_some(), model.dialogs.text.clone())
+        };
+        if add_open && !self.add_focus {
+            window.focus(&add_field.read(cx).focus_handle(cx));
+            self.add_focus = true;
+        } else if !add_open {
+            self.add_focus = false;
+        }
+
         let account_dialog = account::dialog(&model, cx);
         let dialog = dialogs::render(&model, cx);
 
@@ -680,6 +779,34 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(move |_, _: &ToggleLike, _, cx| {
                 key_model7.update(cx, |model, cx| model.toggle_like_current(cx));
+            }))
+            .on_action(cx.listener(move |shell, _: &CloseDialog, _, cx| {
+                let open = {
+                    let model = shell.model.read(cx);
+                    model.dialogs.about
+                        || model.dialogs.preferences
+                        || model.dialogs.shortcuts
+                        || model.dialogs.song.is_some()
+                        || model.dialogs.add.is_some()
+                };
+                if open {
+                    shell
+                        .model
+                        .update(cx, |model, cx| model.dialogs.close(cx));
+                    return;
+                }
+                let (queue, now, open_sheet) = {
+                    let model = shell.model.read(cx);
+                    (model.queue_open, model.now_open, model.queue_open || model.now_open)
+                };
+                let _ = (queue, now);
+                if open_sheet {
+                    shell.model.update(cx, |model, cx| {
+                        model.queue_open = false;
+                        model.now_open = false;
+                        cx.notify();
+                    });
+                }
             }))
             .on_action(cx.listener(move |_, _: &ShowShortcuts, _, cx| {
                 key_model8.update(cx, |model, cx| {
@@ -748,6 +875,21 @@ async fn wait_for_home(model: &Entity<Model>, cx: &mut gpui::AsyncApp) -> bool {
 /// The first song the start page can offer: a song card, or else the first song of the first
 /// playlist (the real start page is all playlists for now).
 async fn seed_track(model: &Entity<Model>, cx: &mut gpui::AsyncApp) -> Option<Track> {
+    // For a design review of a specific song: search it and take its first result.
+    if let Some(query) = dev::seed() {
+        if search_for(model, &query, cx).await {
+            if let Some(track) = model
+                .update(cx, |model, _| model.first_search_song())
+                .unwrap_or(None)
+            {
+                return Some(track);
+            }
+            log::warn!("seed «{query}»: the search found no songs");
+        } else {
+            log::warn!("seed «{query}»: the search did not finish in time");
+        }
+        return None;
+    }
     if let Some(track) = model
         .update(cx, |model, _| model.first_home_song())
         .unwrap_or(None)
@@ -757,9 +899,7 @@ async fn seed_track(model: &Entity<Model>, cx: &mut gpui::AsyncApp) -> Option<Tr
     let playlist = model
         .update(cx, |model, _| model.first_home_playlist())
         .unwrap_or(None)?;
-    let source = model
-        .update(cx, |model, _| model.source.clone())
-        .ok()?;
+    let source = model.update(cx, |model, _| model.source.clone()).ok()?;
     let list = cx
         .background_spawn(async move { source.playlist(&playlist.id) })
         .await;
@@ -819,101 +959,119 @@ fn main() {
         true => log::info!("settings: {}", settings::path().display()),
         false => log::info!("settings: none yet at {}", settings::path().display()),
     }
-    Application::new().with_assets(AppAssets).run(|cx: &mut App| {
-        gpui_m3::init(cx);
-        // Windows' "Animation effects" is the app's motion switch; M3_REDUCED=1 forces it on.
-        if settings::reduced_motion() {
-            log::info!("motion: reduced");
-            cx.set_global(MotionSettings {
-                time_scale: 1.,
-                reduced: true,
-            });
-        }
-        shortcuts::install(cx);
-        let source = source::from_env();
-        log::info!("music source: {}", source.name());
-        // The window: what was saved, or ATIC_PLAY_SIZE for a design review, or the default.
-        let (window_size, min_size) = match dev::size() {
-            Some((width, height)) => (
-                size(px(width), px(height)),
-                size(px(width.min(980.)), px(height.min(640.))),
-            ),
-            None => (size(px(1280.), px(800.)), size(px(980.), px(640.))),
-        };
-        let saved = settings::window();
-        let bounds = match (saved, dev::size()) {
-            (_, Some((width, height))) => Bounds::centered(None, size(px(width), px(height)), cx),
-            (Some(saved), None) => Bounds::new(
-                point(px(saved.x), px(saved.y)),
-                size(px(saved.width), px(saved.height)),
-            ),
-            (None, None) => Bounds::centered(None, window_size, cx),
-        };
-        let window_bounds = match saved {
-            Some(saved) if saved.maximized && dev::size().is_none() => {
-                WindowBounds::Maximized(bounds)
+    Application::new()
+        .with_assets(AppAssets)
+        .run(|cx: &mut App| {
+            gpui_m3::init(cx);
+            // Windows' "Animation effects" is the app's motion switch; M3_REDUCED=1 forces it on.
+            if settings::reduced_motion() {
+                log::info!("motion: reduced");
+                cx.set_global(MotionSettings {
+                    time_scale: 1.,
+                    reduced: true,
+                });
             }
-            _ => WindowBounds::Windowed(bounds),
-        };
-        let volume = settings::volume();
-        let handle = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(window_bounds),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Atic Play".into()),
+            shortcuts::install(cx);
+        #[cfg(target_os = "macos")]
+        menus::init(cx);
+            set_app_icon();
+            let source = source::from_env();
+            log::info!("music source: {}", source.name());
+            // The window: what was saved, or ATIC_PLAY_SIZE for a design review, or the default.
+            let (window_size, min_size) = match dev::size() {
+                Some((width, height)) => (
+                    size(px(width), px(height)),
+                    size(px(width.min(980.)), px(height.min(640.))),
+                ),
+                None => (size(px(1280.), px(800.)), size(px(980.), px(640.))),
+            };
+            let saved = settings::window();
+            let bounds = match (saved, dev::size()) {
+                (_, Some((width, height))) => {
+                    Bounds::centered(None, size(px(width), px(height)), cx)
+                }
+                (Some(saved), None) => Bounds::new(
+                    point(px(saved.x), px(saved.y)),
+                    size(px(saved.width), px(saved.height)),
+                ),
+                (None, None) => Bounds::centered(None, window_size, cx),
+            };
+            let window_bounds = match saved {
+                Some(saved) if saved.maximized && dev::size().is_none() => {
+                    WindowBounds::Maximized(bounds)
+                }
+                _ => WindowBounds::Windowed(bounds),
+            };
+            let volume = settings::volume();
+            let handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(window_bounds),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Atic Play".into()),
+                            ..Default::default()
+                        }),
+                        app_id: Some("atic-play".into()),
+                        window_min_size: Some(min_size),
                         ..Default::default()
-                    }),
-                    app_id: Some("atic-play".into()),
-                    window_min_size: Some(min_size),
-                    ..Default::default()
-                },
-                move |window, cx| {
-                    // The theme follows Windows until the user picks one.
-                    let system_dark = matches!(
-                        window.appearance(),
-                        WindowAppearance::Dark | WindowAppearance::VibrantDark
-                    );
-                    dev::set_system_dark(system_dark);
-                    let model = cx.new(|cx| Model::new(source, cx));
-                    if let Some(volume) = volume {
-                        model.update(cx, |model, cx| model.set_volume(volume, cx));
-                    }
-                    let dark = model.read(cx).dark;
-                    Theme::set_scheme(model.read(cx).scheme(), dark, cx);
-                    let shell = cx.new(|cx| Shell::new(model, cx));
-                    // The media panel belongs to the window: it is attached as soon as there is
-                    // one, and from then on the media keys and the panel drive the app.
-                    if let Some(hwnd) = window_handle(window) {
-                        shell.update(cx, |shell, _| shell.attach_media(hwnd));
-                        set_dark_titlebar(hwnd, dark);
-                    }
-                    // Windows changes its mind about light and dark while the app is open.
-                    let weak = shell.downgrade();
-                    let appearance = window.observe_window_appearance(move |window, cx| {
-                        let dark = matches!(
+                    },
+                    move |window, cx| {
+                        // The theme follows Windows until the user picks one.
+                        let system_dark = matches!(
                             window.appearance(),
                             WindowAppearance::Dark | WindowAppearance::VibrantDark
                         );
-                        dev::set_system_dark(dark);
-                        if dev::theme_follows_system() {
-                            weak.update(cx, |shell, cx| shell.follow_system(dark, window, cx))
-                                .ok();
+                        dev::set_system_dark(system_dark);
+                        let model = cx.new(|cx| Model::new(source, cx));
+                        if let Some(volume) = volume {
+                            model.update(cx, |model, cx| model.set_volume(volume, cx));
                         }
-                    });
-                    shell.update(cx, |shell, _| shell._appearance = Some(appearance));
-                    let _ = shell.update(cx, |shell, cx| shell.apply_open(dev::open(), cx));
-                    shell
-                },
-            )
-            .expect("no se pudo abrir la ventana");
-        handle
-            .update(cx, |_, window, cx| {
-                set_window_icon(window);
-                cx.activate(true);
+                        let dark = model.read(cx).dark;
+                        Theme::set_scheme(model.read(cx).scheme(), dark, cx);
+                        let shell = cx.new(|cx| Shell::new(model, cx));
+                        // The media panel belongs to the window: it is attached as soon as there is
+                        // one, and from then on the media keys and the panel drive the app.
+                        if let Some(hwnd) = window_handle(window) {
+                            shell.update(cx, |shell, _| shell.attach_media(hwnd));
+                            set_dark_titlebar(hwnd, dark);
+                        }
+                        // macOS has no window handle to hand over: the media panel is the app's.
+                        #[cfg(target_os = "macos")]
+                        shell.update(cx, |shell, _| shell.attach_media(0));
+                        // Windows changes its mind about light and dark while the app is open.
+                        let weak = shell.downgrade();
+                        let appearance = window.observe_window_appearance(move |window, cx| {
+                            let dark = matches!(
+                                window.appearance(),
+                                WindowAppearance::Dark | WindowAppearance::VibrantDark
+                            );
+                            dev::set_system_dark(dark);
+                            if dev::theme_follows_system() {
+                                weak.update(cx, |shell, cx| shell.follow_system(dark, window, cx))
+                                    .ok();
+                            }
+                        });
+                        shell.update(cx, |shell, _| shell._appearance = Some(appearance));
+                        let _ = shell.update(cx, |shell, cx| shell.apply_open(dev::open(), cx));
+                        shell
+                    },
+                )
+                .expect("no se pudo abrir la ventana");
+            handle
+                .update(cx, |_, window, cx| {
+                    set_window_icon(window);
+                    cx.activate(true);
+                })
+                .expect("la ventana se cerró al abrirse");
+
+            // One window: when it closes there is nothing left to show, so the app goes with it.
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
             })
-            .expect("la ventana se cerró al abrirse");
-    });
+            .detach();
+        });
 }
 
 /// The raw window handle, for the icon, the title bar colour and the media panel.
@@ -938,8 +1096,7 @@ fn window_handle(_window: &Window) -> Option<isize> {
 fn set_window_icon(window: &Window) {
     use raw_window_handle::RawWindowHandle;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateIconFromResourceEx, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, SendMessageW,
-        WM_SETICON,
+        CreateIconFromResourceEx, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, SendMessageW, WM_SETICON,
     };
 
     const ICON: &[u8] = include_bytes!("../assets/brand/atic-play.ico");
@@ -978,13 +1135,37 @@ fn set_window_icon(window: &Window) {
 #[cfg(not(target_os = "windows"))]
 fn set_window_icon(_window: &Window) {}
 
+/// The icon in the Dock while the app runs outside a bundle (`cargo run`, a script): the bundle
+/// takes it from its `Info.plist` instead.
+#[cfg(target_os = "macos")]
+fn set_app_icon() {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let bytes = include_bytes!("../assets/brand/atic-play.png");
+    // SAFETY: the AppKit calls happen on the main thread (the marker says so).
+    unsafe {
+        let data = NSData::with_bytes(bytes);
+        let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+            log::warn!("could not read the app icon");
+            return;
+        };
+        NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image));
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_app_icon() {}
+
 /// `DWMWA_USE_IMMERSIVE_DARK_MODE`: Windows draws the title bar dark or light to match the app.
 #[cfg(target_os = "windows")]
 fn set_dark_titlebar(hwnd: isize, dark: bool) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Dwm::{
-        DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
-    };
+    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 
     let value: i32 = if dark { 1 } else { 0 };
     let result = unsafe {
@@ -1049,13 +1230,14 @@ fn largest_icon(bytes: &[u8]) -> Option<(usize, usize)> {
     best.map(|(_, offset, size)| (offset, size))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
 
     #[test]
     fn finds_the_largest_icon_entry() {
-        if let Some((offset, size)) = largest_icon(include_bytes!("../assets/brand/atic-play.ico")) {
+        if let Some((offset, size)) = largest_icon(include_bytes!("../assets/brand/atic-play.ico"))
+        {
             assert!(size > 0);
             assert!(offset + size <= include_bytes!("../assets/brand/atic-play.ico").len());
         }

@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{
+use gpui::{FocusHandle, KeyDownEvent, 
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Corners, ElementId, Entity,
     Focusable, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
@@ -21,7 +21,8 @@ use gpui::{
 };
 use gpui_m3::{
     Banner, Button, Carousel, CarouselItem, Elevation, Icon, IconButton, ListItem, LoadingIndicator,
-    Scheme, Search, SearchBar, Segment, SegmentedButtons, TextFieldEvent, Theme, TopAppBar,
+    Scheme, Search, SearchBar, Segment, SegmentedButtons, SuggestionAccept, SuggestionDismiss,
+    SuggestionNext, SuggestionPrevious, TextFieldEvent, Theme, TopAppBar,
     TopAppBarSize, collapse_progress, collapse_range, interaction::{
         interactive, state_layer, use_interaction,
     }, motion::{
@@ -88,6 +89,10 @@ pub struct Page {
     row_h: Rc<Cell<f32>>,
     /// Last measured place of every long song list, for clipping it to the viewport.
     list_geom: Rc<RefCell<HashMap<&'static str, ListGeom>>>,
+    /// A focus handle per card of a grid, stable across renders so Tab keeps its place.
+    card_focus: HashMap<String, FocusHandle>,
+    /// The same for the rows of a song list.
+    row_focus: HashMap<String, FocusHandle>,
 }
 
 /// Identifies a view in [`Page::view_scroll`]. Search is one place whatever the query.
@@ -169,6 +174,8 @@ impl Page {
             last_content: 0.,
             row_h: Rc::new(Cell::new(0.)),
             list_geom: Rc::new(RefCell::new(HashMap::new())),
+            card_focus: HashMap::new(),
+            row_focus: HashMap::new(),
         }
     }
 
@@ -287,23 +294,64 @@ impl Page {
     // -------------------------------------------------------- search bar
 
     fn search_block(&mut self, s: &Scheme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (suggestions, open) = {
+        let (suggestions, open, selected) = {
             let model = self.model.read(cx);
-            (model.suggestions.clone(), model.suggestions_open)
+            (
+                model.suggestions.clone(),
+                model.suggestions_open,
+                model.suggestion_selected(),
+            )
         };
+        // ↑ ↓ Enter Tab Esc navigate the list instead of the text while it is on screen.
+        let keys_on_list = open && !suggestions.is_empty();
+        let field = self.search.read(cx).field().clone();
+        field.update(cx, |field, cx| field.set_suggesting(keys_on_list, cx));
         let search = self.search.clone();
         let model = self.model.clone();
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (index, text) in suggestions.iter().take(6).enumerate() {
+        for (index, text) in suggestions
+            .iter()
+            .take(crate::model::Model::SUGGESTIONS_SHOWN)
+            .enumerate()
+        {
             let (search, model, text) = (search.clone(), model.clone(), text.clone());
             let picked = text.clone();
+            let current = index == selected;
             rows.push(
-                ListItem::new(("suggestion", index), text)
-                    .leading(
+                div()
+                    .id(("suggestion", index))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .min_h(px(40.))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(if current { 12. } else { 20. }))
+                    .text_size(px(13.))
+                    .text_color(if current {
+                        s.on_secondary_container
+                    } else {
+                        s.on_surface
+                    })
+                    .when(current, |d| d.bg(s.secondary_container))
+                    .hover(|d| {
+                        d.bg(if current {
+                            s.secondary_container
+                        } else {
+                            s.surface_container_highest
+                        })
+                    })
+                    .cursor_pointer()
+                    .child(
                         Icon::new("search")
                             .size(px(18.))
-                            .color(s.on_surface_variant),
+                            .color(if current {
+                                s.on_secondary_container
+                            } else {
+                                s.on_surface_variant
+                            }),
                     )
+                    .child(div().flex_1().min_w_0().truncate().child(text))
                     .on_click(move |_, _, cx| {
                         // Choosing a suggestion fills the field and searches it right away.
                         search.update(cx, |search, cx| {
@@ -530,6 +578,19 @@ impl Page {
             ),
             None => 1.,
         };
+        // Grid cards are reachable with Tab and open with Enter or Espacio (the shelves use the
+        // carousel's own keyboard handling instead).
+        let focus = interactive_card.then(|| {
+            let key = card.key();
+            self.card_focus
+                .entry(key.to_string())
+                .or_insert_with(|| cx.focus_handle())
+                .clone()
+        });
+        let focused = match (&focus, window.as_deref()) {
+            (Some(handle), Some(window)) => handle.is_focused(window),
+            _ => false,
+        };
         let image = self.cover(card.thumbnail(), ArtSize::Large, cx);
         let shown = size * scale;
         let art = match window.as_deref_mut() {
@@ -570,7 +631,20 @@ impl Page {
                     .relative()
                     .size(px(shown))
                     .child(art)
-                    .children(layer),
+                    .children(layer)
+                    .when(focused, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-3.))
+                                .left(px(-3.))
+                                .right(px(-3.))
+                                .bottom(px(-3.))
+                                .rounded(px(radius * scale + 3.))
+                                .border_2()
+                                .border_color(s.primary),
+                        )
+                    }),
             );
         let title = card.title().to_string();
         let subtitle = card.subtitle();
@@ -601,10 +675,24 @@ impl Page {
             tile = interactive(tile, state, true, false);
         }
         if interactive_card {
-            let model = self.model.clone();
-            let card = card.clone();
-            tile.on_click(move |_, _, cx| open_card(&model, &card, cx))
-                .into_any_element()
+            let click_model = self.model.clone();
+            let click_card = card.clone();
+            tile = tile.on_click(move |_, _, cx| open_card(&click_model, &click_card, cx));
+            if let Some(handle) = focus {
+                let key_model = self.model.clone();
+                let key_card = card.clone();
+                tile = tile
+                    .track_focus(&handle)
+                    .tab_index(0)
+                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                        let key = event.keystroke.key.as_str();
+                        if key == "enter" || key == "space" {
+                            cx.stop_propagation();
+                            open_card(&key_model, &key_card, cx);
+                        }
+                    });
+            }
+            tile.into_any_element()
         } else {
             tile.into_any_element()
         }
@@ -620,6 +708,7 @@ impl Page {
         tracks: &[Track],
         as_queue: bool,
         dark: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.song_list_in(
@@ -629,7 +718,7 @@ impl Page {
             "library",
             RowHints::default(),
             dark,
-            None,
+            Some(window),
             cx,
         )
     }
@@ -747,6 +836,19 @@ impl Page {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Rows answer Tab too: Enter or Espacio plays the song, as a click does. The focus is
+        // worked out before `window` is handed to the cover animation.
+        let focus = window.as_deref().map(|_| {
+            let key = format!("{slot}|{index}|{}", track.id);
+            self.row_focus
+                .entry(key)
+                .or_insert_with(|| cx.focus_handle())
+                .clone()
+        });
+        let focused = match (&focus, window.as_deref()) {
+            (Some(handle), Some(window)) => handle.is_focused(window),
+            _ => false,
+        };
         let image = self.cover(track.thumbnail.as_deref(), ArtSize::Thumb, cx);
         let model = self.model.clone();
         let shared = shared.clone();
@@ -755,8 +857,22 @@ impl Page {
             .flex()
             .items_center()
             .gap(px(14.))
-            .when(is_current && playing, |d| {
-                d.child(Icon::new(icon("waves")).size(px(18.)).color(s.primary))
+            // The menu of the song (Me gusta, agregar a lista) was only reachable from the queue
+            // sheet; rows get their own button.
+            .when(!as_queue, |d| {
+                d.child(crate::dialogs::song_menu_button(
+                    &self.model,
+                    track.clone(),
+                    format!("row-menu-{slot}-{index}-{}", track.id),
+                ))
+            })
+            .when(is_current, |d| {
+                // The current song keeps its mark when paused; a pause icon instead of the waves.
+                d.child(
+                    Icon::new(icon(if playing { "waves" } else { "pause" }))
+                        .size(px(18.))
+                        .color(if playing { s.primary } else { s.on_surface_variant }),
+                )
             })
             .child(
                 div()
@@ -788,7 +904,9 @@ impl Page {
                 dark,
             ),
         };
-        ListItem::new((slot, index), track.title.clone())
+        let key_model = self.model.clone();
+        let key_shared = shared.clone();
+        let row = ListItem::new((slot, index), track.title.clone())
             .subtitle(track_line(track, hints))
             .leading(art)
             .trailing(trailing)
@@ -800,6 +918,39 @@ impl Page {
                         model.play_now((*shared)[index].clone(), cx);
                     }
                 })
+            });
+        let Some(handle) = focus else {
+            return row.into_any_element();
+        };
+        div()
+            .relative()
+            .w_full()
+            .track_focus(&handle)
+            .tab_index(0)
+            .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.as_str();
+                if key != "enter" && key != "space" {
+                    return;
+                }
+                cx.stop_propagation();
+                key_model.update(cx, |model, cx| {
+                    if as_queue {
+                        model.play_list((*key_shared).clone(), index, cx);
+                    } else {
+                        model.play_now((*key_shared)[index].clone(), cx);
+                    }
+                });
+            })
+            .child(row)
+            .when(focused, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(20.))
+                        .border_2()
+                        .border_color(s.primary),
+                )
             })
             .into_any_element()
     }
@@ -807,13 +958,14 @@ impl Page {
     // -------------------------------------------------------- search
 
     fn search_body(&mut self, s: &Scheme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (query, search, tab, dark) = {
+        let (query, search, tab, dark, suggestions_open) = {
             let model = self.model.read(cx);
             (
                 model.query.clone(),
                 model.search.clone(),
                 model.search_tab,
                 model.dark,
+                model.suggestions_open,
             )
         };
         let mut column = div()
@@ -834,7 +986,11 @@ impl Page {
         }
         match search {
             Load::Idle | Load::Loading => {
-                column = column.child(loading_block(s, "Buscando…"));
+                // While the suggestion panel is up it is what belongs under the field: a
+                // spinner peeking from behind the panel looks broken.
+                if !suggestions_open {
+                    column = column.child(loading_block(s, "Buscando…"));
+                }
             }
             Load::Failed(err) => {
                 let model = self.model.clone();
@@ -1281,9 +1437,10 @@ impl Page {
         s: &Scheme,
         albums: &[AlbumCard],
         dark: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.album_grid_in(s, albums, dark, "library-albums", None, cx)
+        self.album_grid_in(s, albums, dark, "library-albums", Some(window), cx)
     }
 
     fn album_grid_in(
@@ -1316,9 +1473,10 @@ impl Page {
         s: &Scheme,
         artists: &[ArtistCard],
         dark: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.artist_grid_in(s, artists, dark, "library-artists", None, cx)
+        self.artist_grid_in(s, artists, dark, "library-artists", Some(window), cx)
     }
 
     fn artist_grid_in(
@@ -1351,9 +1509,10 @@ impl Page {
         s: &Scheme,
         playlists: &[PlaylistCard],
         dark: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.playlist_grid_in(s, playlists, dark, "library-lists", None, cx)
+        self.playlist_grid_in(s, playlists, dark, "library-lists", Some(window), cx)
     }
 
     fn playlist_grid_in(
@@ -1674,7 +1833,7 @@ impl Render for Page {
             ViewKind::Search => self.search_body(&s, window, cx),
             ViewKind::Library => {
                 let model = self.model.clone();
-                crate::library::body(&model, self, &s, cx)
+                crate::library::body(&model, self, &s, window, cx)
             }
             ViewKind::Album => {
                 let load = {
@@ -1761,6 +1920,27 @@ impl Render for Page {
                 }
                 page.scroll_generation += 1;
                 cx.notify();
+            }))
+            .on_action(cx.listener(|page, _: &SuggestionPrevious, _, cx| {
+                page.model
+                    .update(cx, |model, cx| model.suggestion_previous(cx));
+            }))
+            .on_action(cx.listener(|page, _: &SuggestionNext, _, cx| {
+                page.model.update(cx, |model, cx| model.suggestion_next(cx));
+            }))
+            .on_action(cx.listener(|page, _: &SuggestionAccept, _, cx| {
+                let Some(text) = page.model.read(cx).suggestion_accept() else {
+                    return;
+                };
+                let field = page.search.read(cx).field().clone();
+                field.update(cx, |field, cx| field.set_text(text.clone(), cx));
+                page.model.update(cx, |model, cx| {
+                    model.close_suggestions(cx);
+                    model.submit_query(text, cx);
+                });
+            }))
+            .on_action(cx.listener(|page, _: &SuggestionDismiss, _, cx| {
+                page.model.update(cx, |model, cx| model.close_suggestions(cx));
             }))
             // A press anywhere but the search itself puts the suggestion list away.
             .on_mouse_down(
@@ -2200,7 +2380,7 @@ pub(crate) fn error_block(
 
 /// One of a few human sentences instead of the layer's technical string; the detail goes to the
 /// log, where it is useful.
-fn human_error(error: &str) -> String {
+pub(crate) fn human_error(error: &str) -> String {
     log::warn!("page: {error}");
     let detail = error.to_lowercase();
     let offline = [

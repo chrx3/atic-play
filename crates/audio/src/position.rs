@@ -138,6 +138,17 @@ mod tests {
     }
 
     #[test]
+    fn callbacks_without_audio_do_not_move_the_clock() {
+        let mut clock = Clock::new(RATE);
+        clock.set_running(true, Duration::ZERO);
+        for step in 0..200u64 {
+            let now = Duration::from_millis(step * 10);
+            clock.render(0, now);
+            assert!(clock.position(now) < Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn seeking_moves_the_base() {
         let mut clock = Clock::new(RATE);
         clock.set_running(true, Duration::ZERO);
