@@ -1,0 +1,11 @@
+{
+  "providerId": "plantilla",
+  "name": "Adaptador plantilla",
+  "version": "0.1.0",
+  "apiVersion": "1.0",
+  "entry": { "command": "adapter.py", "args": [] },
+  "capabilities": ["catalog", "stream"],
+  "permissions": { "networkHosts": ["upload.wikimedia.org"], "allowLocalFileAudio": false, "allowBrowserOpen": false },
+  "auth": { "kind": "none" },
+  "sha256": "e8a3d9e13f3737ac3a46b69e12852cc1f77dd394b58a4397c54cd2b10d06c6c9"
+}

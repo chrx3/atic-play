@@ -167,11 +167,13 @@ Forma en el cable: `{"code": 1003, "message": "slow down", "data": {"retryAfterM
 
 - **Código de un tercero**: el adaptador es un programa aparte con su propia licencia que
   corre en tu equipo con tus permisos de usuario. Apruébalo solo si confías en su origen.
-- **Sin sandbox del sistema en esta fase**: `networkHosts` y los permisos son
-  informativos (el host los muestra y los fija en el consentimiento, pero no los impone a
-  nivel de SO). Un adaptador malicioso aprobado podría hablar con otros servidores o leer
-  tus archivos. Está documentado aquí con honestidad: la defensa hoy es no aprobar lo que
-  no conozcas.
+- **Sandbox del sistema (solo macOS)**: en macOS el adaptador corre con un perfil
+  de Seatbelt generado desde su manifiesto (ver «Sandbox de macOS»): escritura
+  confinada a su carpeta de datos, sin llavero ni `~/Library` del usuario, sin red
+  si no declara hosts. Pero Seatbelt **no filtra por nombre de host** (con hosts
+  declarados hay red saliente en general), no limita CPU ni memoria, y no oculta lo
+  que el adaptador puede leer. En Windows y Linux no hay sandbox todavía. En todos
+  los casos, la defensa principal sigue siendo no aprobar lo que no conozcas.
 - **Secretos**: el host jamás inyecta cookies ni llavero de otros proveedores, no ejecuta
   JS ni descifra nada, no da acceso al FS de la app. Los tokens del adaptador viven solo
   en su `ATIC_DATA_DIR`; el host solo ve `auth.status` y el login guiado.
@@ -180,6 +182,9 @@ Forma en el cable: `{"code": 1003, "message": "slow down", "data": {"retryAfterM
   `Debug` ni mensajes de error.
 
 ## Cómo escribir un adaptador (una página)
+
+El tutorial de 10 minutos está en `docs/ADAPTER_QUICKSTART.md` y la plantilla
+funcional en `docs/adapter-template/` (Python 3, solo biblioteca estándar).
 
 1. Crea la carpeta `<provider-id>/` con tu ejecutable y `provider.json` (con el `sha256`
    real del ejecutable).
@@ -210,16 +215,49 @@ por cada línea de stdin:
     responderError(pedido.id, -32601, "unknown method")
 ```
 
-Probá tu adaptador contra el binario de demostración del crate (`play-external-demo-adapter`,
-`src/bin/demo_adapter.rs`) y los tests de `crates/external/tests/integration.rs`, que cubren
-saludo, búsqueda, rangos, timeout, cancelación, mensaje gigante, crash y reinicio,
-revocación por cambio de hash, manifiesto malicioso, entorno limpio, stderr acotado y
-ausencia de huérfanos.
+Probá tu adaptador con el verificador de conformidad (`play-adapter-check`,
+`src/bin/adapter_check.rs`): valida el manifiesto, lanza tu adaptador con el mismo
+entorno limpio y los mismos límites del host, y revisa saludo, capacidades, límites,
+errores tipados, cancelación y apagado limpio. Corre también contra el binario de
+demostración del crate (`play-external-demo-adapter`, `src/bin/demo_adapter.rs`);
+los tests de `crates/external/tests/` cubren saludo, búsqueda, rangos, timeout,
+cancelación, mensaje gigante, crash y reinicio, revocación por cambio de hash,
+manifiesto malicioso, entorno limpio, stderr acotado, huérfanos, instalación,
+sandbox y los adaptadores defectuosos del verificador.
+
+## Verificador de conformidad
+
+`play-adapter-check <carpeta-del-adaptador> [--json] [--quick]` es la herramienta
+del autor: **ejecuta el adaptador** como lo haría Atic Play (mismo entorno limpio,
+mismos límites y tiempos), **sin pedir consentimiento** y sin aprobar nada. Informa
+en español una línea por comprobación (`OK` / `AVISO` / `FALLO`, con el motivo y el
+JSON ofensor) y sale con código distinto de cero si hay FALLOS; `--json` da el
+informe para CI y `--quick` omite los sondeos lentos (Range y cancelación).
+
+## Instalación desde carpeta
+
+`ExternalHost::install_from_dir(src, adapters_dir, overwrite)` copia
+`<src>/` a `<adapters_dir>/<providerId>/` de forma atómica (directorio temporal
+más renombre): valida el manifiesto estrictamente, exige que el `sha256` declarado
+coincida con el ejecutable real, rechaza symlinks y rutas que escapen, **no ejecuta
+ni aprueba nada**. `uninstall(provider_id)` borra la carpeta y revoca su
+consentimiento.
+
+## Sandbox de macOS (opcional)
+
+En macOS el host envuelve al adaptador con `sandbox-exec` y un perfil de Seatbelt
+generado desde tu manifiesto (`SandboxMode::Auto`, el predeterminado, cuando
+`sandbox-exec` existe; `Off` lo desactiva bajo tu responsabilidad): lectura de tu
+carpeta y del sistema, escritura solo en tu `ATIC_DATA_DIR` y tu temporal propio,
+sin red si no declaras hosts, sin llavero ni `~/Library`. Si el adaptador no
+arranca por el sandbox, el error en español sugiere desactivarlo. En Windows y
+Linux todavía no hay sandbox: los permisos se muestran y se fijan en el
+consentimiento, pero no se imponen.
 
 ## Limitaciones actuales
 
-- Sin sandbox de SO (ver amenazas): los permisos se declaran, se muestran y se fijan en el
-  consentimiento, pero no se imponen.
+- El sandbox solo existe en macOS y no filtra por nombre de host (ver amenazas);
+  tampoco limita CPU ni memoria.
 - Sin resolución entre proveedores desde el adaptador (el `Hub` compone ids, el adaptador
   solo ve nativos).
 - `stderr` no tiene niveles: todo lo que el adaptador imprima ahí se guarda (acotado) y se

@@ -38,7 +38,7 @@ crates y ningún código de otros reproductores.
 | `crates/provider` (`play-provider`) | Contrato de proveedor de música, `Hub` con ids compuestos (`proveedor:id`), resolución de audio con respaldo entre proveedores, emparejamiento por ISRC o metadatos y preferencias de calidad. |
 | `crates/subsonic` (`play-subsonic`) | Proveedor Subsonic / OpenSubsonic (Navidrome, Airsonic). |
 | `crates/jellyfin` (`play-jellyfin`) | Proveedor Jellyfin: tu música del servidor, con portadas y letras. |
-| `crates/external` (`play-external`) | Adaptadores externos: programas de terceros que traen música de otros servicios (ver `docs/EXTERNAL_PROVIDERS.md`). |
+| `crates/external` (`play-external`) | Adaptadores externos: programas de terceros que traen música de otros servicios (ver `docs/ADAPTER_QUICKSTART.md`, `docs/EXTERNAL_PROVIDERS.md` y `docs/COMMUNITY_ADAPTERS.md`). |
 | `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas, suena desde el disco y puede vigilarlas (`LocalLibrary::watch`, con `notify`) para reescanear solas al cambiar. |
 | `crates/import` (`play-import`) | Importación de tu propia biblioteca de Spotify (API con tu client ID o carpeta de «Download your data»), completado de ISRC con MusicBrainz y proveedor de solo lectura `ImportedProvider` («Importadas»). |
 | `crates/scrobble` (`play-scrobble`) | Scrobbling a ListenBrainz y Last.fm (con cola persistente y reintentos), e importación de queridas. |
@@ -52,8 +52,10 @@ Además de YouTube Music y tu biblioteca local, Atic Play se conecta a:
   o una clave de API (recomendada). La demo pública `https://demo.jellyfin.org/stable`
   (usuario `demo`, sin contraseña) sirve para probar.
 - **Adaptadores externos**: programas aparte que traen música de otros servicios. Viven en la
-  carpeta `providers` junto a los ajustes, se activan con tu aprobación explícita y nunca se
-  ejecutan sin ella. Cómo escribir uno: `docs/EXTERNAL_PROVIDERS.md`.
+  carpeta `providers` junto a los ajustes, se instalan desde su carpeta, corren en macOS con
+  el sandbox del sistema cuando está activo, se activan con tu aprobación explícita y nunca se
+  ejecutan sin ella. Cómo escribir uno: `docs/ADAPTER_QUICKSTART.md` (tutorial de 10 minutos),
+  `docs/EXTERNAL_PROVIDERS.md` (protocolo) y `docs/COMMUNITY_ADAPTERS.md` (publicar e instalar).
 - **Spotify (importar, no reproducir)**: desde «Fuentes de música › Importar», con TU propio
   client ID (una app en modo desarrollo en developer.spotify.com, con la URI de redirección
   `http://127.0.0.1:51234/callback`). Copia tus playlists y tu biblioteca a este equipo
