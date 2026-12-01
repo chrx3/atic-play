@@ -176,7 +176,7 @@ mod tests {
                 b"HTTP/1.1 429 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
         });
-        let agent = ureq::Agent::new_with_defaults();
+        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
         let response = agent.get(format!("http://127.0.0.1:{port}/")).call();
         worker.join().unwrap();
         response.unwrap()

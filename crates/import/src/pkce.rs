@@ -526,21 +526,35 @@ mod tests {
 
     // ------------------------------------------------------------ token endpoint
 
-    fn token_server(first_status: u16, first_body: &'static str) -> (String, thread::JoinHandle<()>) {
-        token_server_with_retry(first_status, first_body, 200, r#"{"access_token":"new","token_type":"Bearer","expires_in":3600,"refresh_token":"rotated"}"#)
+    fn token_server(status: u16, body: &'static str) -> (String, thread::JoinHandle<()>) {
+        token_server_sequence(vec![(status, body)])
     }
 
-    fn token_server_with_retry(
-        first_status: u16,
-        first_body: &'static str,
-        second_status: u16,
-        second_body: &'static str,
+    /// A fake token endpoint that answers exactly one connection per entry of `answers`, then
+    /// stops. Each wait for a connection is bounded so a test can fail but never hang.
+    fn token_server_sequence(
+        answers: Vec<(u16, &'static str)>,
     ) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let url = format!("http://127.0.0.1:{}/api/token", listener.local_addr().unwrap().port());
         let worker = thread::spawn(move || {
-            for (status, body) in [(first_status, first_body), (second_status, second_body)] {
-                let (mut stream, _) = listener.accept().unwrap();
+            for (status, body) in answers {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() > deadline {
+                                return;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
                 let mut raw = [0u8; 4096];
                 let _ = stream.read(&mut raw);
                 let answer = format!(

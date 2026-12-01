@@ -80,7 +80,7 @@ fn read_playlist_file(path: &Path, library: &mut ImportedLibrary) {
     let Some(value) = read_file(path) else { return };
     let stem = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("Lista").to_string();
     if let Some(playlists) = value.get("playlists").and_then(|value| value.as_array()) {
-        for playlist in playlists {
+        for playlist in playlists.iter().filter(|playlist| playlist.is_object()) {
             library.playlists.push(playlist_of(playlist, &stem));
         }
     } else if value.get("name").is_some() || value.get("items").is_some() || value.get("tracks").is_some() {

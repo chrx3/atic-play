@@ -301,7 +301,7 @@ fn track_of(entry: &serde_json::Value) -> Option<ImportedTrack> {
     let isrc = item
         .get("external_ids")
         .and_then(|ids| string_of(ids, "isrc"))
-        .map(|isrc| isrc.trim().to_ascii_uppercase())
+        .map(|isrc| crate::musicbrainz::normalize_isrc(&isrc))
         .filter(|isrc| !isrc.is_empty());
     let source_uri = string_of(item, "uri")
         .or_else(|| string_of(item, "id").map(|id| format!("spotify:track:{id}")));

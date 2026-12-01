@@ -237,7 +237,9 @@ impl std::fmt::Debug for MusicBrainzClient {
     }
 }
 
-fn normalize_isrc(raw: &str) -> String {
+/// An ISRC the way services compare it: letters and digits only, upper case (so `gb-aye-00-00001`
+/// and `GBAYE0000001` are the same code).
+pub(crate) fn normalize_isrc(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(|c| c.to_uppercase()).collect()
 }
 
