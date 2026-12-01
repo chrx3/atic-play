@@ -72,7 +72,14 @@ impl Decoded {
 
 /// Runs a decoder over a fixture, from `start`, until it has nothing left.
 fn decode_fixture(name: &str, start: Duration, device_rate: u32) -> Decoded {
+    decode_fixture_at(name, start, device_rate, 1.0, false)
+}
+
+/// Runs a decoder over a fixture at `speed` (with or without pitch preservation).
+fn decode_fixture_at(name: &str, start: Duration, device_rate: u32, speed: f32, preserve_pitch: bool) -> Decoded {
     let shared = Arc::new(Shared::new(device_rate as f64));
+    shared.set_speed(speed);
+    shared.set_preserve_pitch(preserve_pitch);
     let epoch = shared.queue.reset();
     shared.set_state(State::Loading);
     let mut handle = decode::spawn(shared.clone(), file_track(name), epoch, start, device_rate, 2, false)
@@ -235,6 +242,29 @@ fn a_jump_past_the_end_is_the_end_not_a_failure() {
         assert!(played.errors().is_empty(), "{name}: {:?}", played.errors());
         assert_eq!(played.frames(), 0, "{name}");
     }
+}
+
+/// Varispeed at 1.5x takes a third less audio and moves the 440 Hz tone up: the clock would
+/// count the whole song in that shorter wall time (covered in the engine tests).
+#[test]
+fn varispeed_shortens_and_shifts_the_pitch() {
+    let played = decode_fixture_at("tone_24_96.flac", Duration::ZERO, DEVICE_RATE, 1.5, false);
+    assert!(played.errors().is_empty(), "{:?}", played.errors());
+    assert!(near(played.seconds(DEVICE_RATE), 1.0 / 1.5, 0.01), "{:.4} s", played.seconds(DEVICE_RATE));
+    let window = Duration::from_millis(400);
+    let left = played.pitch(0, Duration::from_millis(50), window, DEVICE_RATE);
+    assert!(near(left, 660.0, 30.0), "left {left:.1} Hz");
+}
+
+/// Preserve-pitch at 1.5x takes the same shorter audio but keeps the 440 Hz tone.
+#[test]
+fn preserve_pitch_shortens_without_shifting() {
+    let played = decode_fixture_at("tone_24_96.flac", Duration::ZERO, DEVICE_RATE, 1.5, true);
+    assert!(played.errors().is_empty(), "{:?}", played.errors());
+    assert!(near(played.seconds(DEVICE_RATE), 1.0 / 1.5, 0.02), "{:.4} s", played.seconds(DEVICE_RATE));
+    let window = Duration::from_millis(400);
+    let left = played.pitch(0, Duration::from_millis(50), window, DEVICE_RATE);
+    assert!(near(left, 440.0, 30.0), "left {left:.1} Hz");
 }
 
 /// 24 bits at 96 kHz come through whole: both tones are where they should be, with the device at

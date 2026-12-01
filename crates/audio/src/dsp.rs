@@ -167,6 +167,215 @@ impl Ramp {
     }
 }
 
+/// The equal-power gains of a crossfade at position `t` (0 = all old, 1 = all new).
+///
+/// Constant power (`cos^2 + sin^2 = 1`) so a continuous tone does not dip or peak in the
+/// middle of the overlap.
+pub fn crossfade_gains(t: f32) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    (t.cos(), t.sin())
+}
+
+/// Mixes the end of one track (`tail`, `overlap_frames` frames) with the start of the next
+/// (`head`, at least `overlap_frames` frames) with equal-power cosine curves.
+///
+/// Both are interleaved with `channels` channels. The result holds `overlap_frames` frames.
+pub fn mix_crossfade(tail: &[f32], head: &[f32], overlap_frames: usize, channels: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if channels == 0 || overlap_frames == 0 {
+        return;
+    }
+    out.reserve(overlap_frames * channels);
+    let tail_frames = tail.len() / channels.max(1);
+    let head_frames = head.len() / channels.max(1);
+    let overlap_frames = overlap_frames.min(tail_frames).min(head_frames);
+    if overlap_frames == 0 {
+        return;
+    }
+    // The tail may be longer than the overlap (an early trigger): only its end is mixed.
+    let tail_skip = tail_frames.saturating_sub(overlap_frames) * channels;
+    for frame in 0..overlap_frames {
+        let t = if overlap_frames <= 1 { 1.0 } else { frame as f32 / (overlap_frames - 1) as f32 };
+        let (old_gain, new_gain) = crossfade_gains(t);
+        for channel in 0..channels {
+            let old = tail[tail_skip + frame * channels + channel];
+            let new = head[frame * channels + channel];
+            out.push(old * old_gain + new * new_gain);
+        }
+    }
+}
+
+/// A Hann window value at `n` of `len`.
+fn hann(n: usize, len: usize) -> f32 {
+    if len <= 1 {
+        return 1.0;
+    }
+    (0.5 - 0.5 * (2.0 * std::f32::consts::PI * n as f32 / (len - 1) as f32).cos()).max(0.0)
+}
+
+/// A crude overlap-add time stretcher: changes the tempo without changing the pitch.
+///
+/// It steps through the input `hop_a` frames at a time and overlaps Hann-windowed blocks every
+/// `hop_s = hop_a / speed` frames, so the output holds about `1 / speed` of the input length.
+/// Same hops on every channel keep stereo intact. Quality is lo-fi (transients smear, sustained
+/// tones survive): good enough for speech and casual listening, not for mastering.
+pub struct TimeStretcher {
+    channels: usize,
+    hop_a: usize,
+    hop_s: usize,
+    window: usize,
+    win: Vec<f32>,
+    /// Pending input frames (interleaved).
+    pending: Vec<f32>,
+    pending_frames: usize,
+    /// Overlap accumulator (interleaved, `window` frames) and its window sum.
+    acc: Vec<f32>,
+    norm: Vec<f32>,
+    /// Ready output frames (interleaved).
+    ready: Vec<f32>,
+    ready_frames: usize,
+    /// Frames taken out so far: with `inputs_seen` it trims the flushed tail to the exact length.
+    taken: u64,
+    inputs_seen: u64,
+}
+
+impl TimeStretcher {
+    /// A stretcher for `channels` channels at `speed` (0.5..=2.0, 1.0 = no-op passthrough).
+    pub fn new(channels: usize, speed: f32) -> Self {
+        let channels = channels.max(1);
+        let window = 2048;
+        let hop_a = 1024;
+        let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+        let hop_s = ((hop_a as f32 / speed).round() as usize).clamp(1, window);
+        let win = (0..window).map(|n| hann(n, window)).collect();
+        TimeStretcher {
+            channels,
+            hop_a,
+            hop_s,
+            window,
+            win,
+            pending: Vec::new(),
+            pending_frames: 0,
+            acc: vec![0.0; window * channels],
+            norm: vec![0.0; window],
+            ready: Vec::new(),
+            ready_frames: 0,
+            taken: 0,
+            inputs_seen: 0,
+        }
+    }
+
+    /// Adds `frames` interleaved input frames.
+    pub fn feed(&mut self, input: &[f32], frames: usize) {
+        let frames = frames.min(input.len() / self.channels.max(1));
+        self.pending.extend_from_slice(&input[..frames * self.channels]);
+        self.pending_frames += frames;
+        self.inputs_seen += frames as u64;
+        self.pump(false);
+    }
+
+    /// Takes up to `max_frames` stretched frames into `out` (interleaved). Returns the count.
+    pub fn take(&mut self, out: &mut Vec<f32>, max_frames: usize) -> usize {
+        let frames = max_frames.min(self.ready_frames);
+        self.taken += frames as u64;
+        out.clear();
+        out.extend_from_slice(&self.ready[..frames * self.channels]);
+        self.ready.drain(..frames * self.channels);
+        self.ready_frames -= frames;
+        frames
+    }
+
+    /// Pads the input with silence and emits everything that is left.
+    pub fn flush(&mut self) {
+        self.pump(true);
+        // The overlap tail outlives the input by up to a window: trim it to the exact length,
+        // like the resampler does, so the track keeps its length (`taken + ready <= expected`).
+        let expected = self.expected_out(self.inputs_seen);
+        let done = self.taken + self.ready_frames as u64;
+        if done > expected {
+            let drop_frames = (done - expected) as usize;
+            self.ready.truncate(self.ready.len() - drop_frames * self.channels);
+            self.ready_frames -= drop_frames;
+        }
+    }
+
+    /// Expected output frames for `input_frames` input frames at this speed.
+    pub fn expected_out(&self, input_frames: u64) -> u64 {
+        (input_frames as f64 * self.hop_s as f64 / self.hop_a as f64).round() as u64
+    }
+
+    fn pump(&mut self, flush: bool) {
+        loop {
+            if self.pending_frames >= self.window || (flush && self.pending_frames > 0) {
+                let take = self.window.min(self.pending_frames);
+                // Window the block (zero-padded when flushing a short tail).
+                for frame in 0..self.window {
+                    let w = self.win[frame];
+                    for channel in 0..self.channels {
+                        let sample = if frame < take {
+                            self.pending[frame * self.channels + channel]
+                        } else {
+                            0.0
+                        };
+                        self.acc[frame * self.channels + channel] += sample * w;
+                    }
+                    self.norm[frame] += w;
+                }
+                // The first `hop_s` frames are done.
+                for frame in 0..self.hop_s {
+                    let n = self.norm[frame].max(1e-6);
+                    for channel in 0..self.channels {
+                        self.ready.push(self.acc[frame * self.channels + channel] / n);
+                    }
+                }
+                self.ready_frames += self.hop_s;
+                // Shift the accumulator.
+                let keep = self.window - self.hop_s;
+                self.acc.copy_within(self.hop_s * self.channels.., 0);
+                for sample in self.acc[keep * self.channels..].iter_mut() {
+                    *sample = 0.0;
+                }
+                self.norm.copy_within(self.hop_s.., 0);
+                for n in self.norm[keep..].iter_mut() {
+                    *n = 0.0;
+                }
+                // Consume the analysis hop (or everything when flushing a short tail).
+                let consumed = self.hop_a.min(self.pending_frames);
+                self.pending.drain(..consumed * self.channels);
+                self.pending_frames -= consumed;
+                if flush && self.pending_frames == 0 && take < self.window {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if flush {
+            // Emit what the accumulator still holds.
+            let mut left = self.window - self.hop_s;
+            while left > 0 && self.norm[..left].iter().any(|n| *n > 1e-6) {
+                let emit = self.hop_s.min(left);
+                for frame in 0..emit {
+                    let n = self.norm[frame].max(1e-6);
+                    for channel in 0..self.channels {
+                        self.ready.push(self.acc[frame * self.channels + channel] / n);
+                    }
+                }
+                self.ready_frames += emit;
+                self.acc.copy_within(emit * self.channels.., 0);
+                for sample in self.acc[(left - emit) * self.channels..].iter_mut() {
+                    *sample = 0.0;
+                }
+                self.norm.copy_within(emit.., 0);
+                for n in self.norm[left - emit..].iter_mut() {
+                    *n = 0.0;
+                }
+                left -= emit;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +519,69 @@ mod tests {
             assert!(limited - last <= 0.002 + 1e-6, "jump at step {step}");
             last = limited;
         }
+    }
+
+    #[test]
+    fn crossfade_gains_keep_constant_power() {
+        let (old, new) = crossfade_gains(0.0);
+        assert!((old - 1.0).abs() < 1e-6 && new.abs() < 1e-6);
+        let (old, new) = crossfade_gains(1.0);
+        assert!(old.abs() < 1e-6 && (new - 1.0).abs() < 1e-6);
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            let (old, new) = crossfade_gains(t);
+            assert!((old * old + new * new - 1.0).abs() < 1e-5, "t={t}: {old},{new}");
+        }
+    }
+
+    #[test]
+    fn crossfade_mix_blends_end_to_start() {
+        let tail = vec![1.0, 1.0, 1.0, 1.0];
+        let head = vec![0.0, 0.0, 0.0, 0.0];
+        let mut out = Vec::new();
+        mix_crossfade(&tail, &head, 2, 2, &mut out);
+        assert_eq!(out.len(), 4);
+        assert!((out[0] - 1.0).abs() < 1e-6);
+        assert!((out[2]).abs() < 1e-6);
+    }
+
+    fn sine(rate: u32, freq: f64, seconds: f64) -> Vec<f32> {
+        let frames = (seconds * rate as f64) as usize;
+        (0..frames).map(|n| (2.0 * std::f64::consts::PI * freq * n as f64 / rate as f64).sin() as f32).collect()
+    }
+
+    fn dominant_freq(samples: &[f32], rate: u32) -> f64 {
+        let rising = samples.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count();
+        rising as f64 / (samples.len() as f64 / rate as f64)
+    }
+
+    #[test]
+    fn the_stretcher_shortens_without_changing_pitch() {
+        let rate = 44_100;
+        let tone = sine(rate, 440.0, 1.0);
+        let mut stretch = TimeStretcher::new(1, 1.5);
+        stretch.feed(&tone, tone.len());
+        stretch.flush();
+        let mut out = Vec::new();
+        let frames = stretch.take(&mut out, usize::MAX);
+        // About 1/1.5 of the input.
+        assert!((frames as f64 - 44_100.0 / 1.5).abs() < 2500.0, "{frames}");
+        assert!(out.iter().any(|s| s.abs() > 0.2), "silent");
+        let freq = dominant_freq(&out, rate);
+        assert!((freq - 440.0).abs() < 25.0, "{freq:.1} Hz");
+    }
+
+    #[test]
+    fn the_stretcher_lengthens_without_changing_pitch() {
+        let rate = 44_100;
+        let tone = sine(rate, 440.0, 0.5);
+        let mut stretch = TimeStretcher::new(1, 0.5);
+        stretch.feed(&tone, tone.len());
+        stretch.flush();
+        let mut out = Vec::new();
+        let frames = stretch.take(&mut out, usize::MAX);
+        assert!((frames as f64 - 44_100.0).abs() < 4000.0, "{frames}");
+        let freq = dominant_freq(&out, rate);
+        assert!((freq - 440.0).abs() < 25.0, "{freq:.1} Hz");
     }
 }

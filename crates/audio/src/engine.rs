@@ -4,10 +4,11 @@
 //! The device itself sits behind the [`Output`] trait, so the whole thing runs in the tests with
 //! no sound card.
 
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-use crate::{decode, state, Command, Shared, State, Track, LOAD_TIMEOUT};
+use crate::{decode, dsp, state, Command, Shared, State, Track, TrackChange, LOAD_TIMEOUT};
 
 /// How the device wants its audio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +67,75 @@ pub struct Engine<O: Output> {
     device_ok: bool,
     /// What to resume when the device returns.
     parked: Option<Parked>,
+    /// The epoch the queue is on: new decoders with another epoch are stale.
+    epoch: u64,
+    /// The next track, decoded ahead while the current one plays.
+    pending: Option<Pending>,
+    /// A crossfade melting into the preloaded track.
+    fading: Option<Fading>,
+    /// Preloaded head not yet in the queue (the queue was full): pumped a block at a time so
+    /// the engine loop never blocks on a full queue.
+    carry: Vec<f32>,
+    /// Whether `carry` plus what is queued is the whole next track (no continuing decoder).
+    carry_complete: bool,
+    /// When the queue drained while a preload was still decoding: the end waits this long for
+    /// it before giving up and reporting `Ended`.
+    takeover_wait: Option<std::time::Instant>,
+}
+
+/// The next track, as far as the handover knows it.
+struct Pending {
+    track: Track,
+    tag: u64,
+    state: PendingState,
+}
+
+enum PendingState {
+    /// A worker decodes the start; its outcome lands in the slot.
+    Waiting(Arc<Mutex<Option<PreloadOutcome>>>, Arc<AtomicBool>),
+    /// The start is decoded and ready to splice in.
+    Ready(ReadyTrack),
+    /// Probing it failed: at the end of the current track it is quietly dropped and the track
+    /// ends normally.
+    Failed,
+    /// Remembered while there is no device: a worker starts when one returns.
+    Parked,
+}
+
+/// What the background worker reports.
+type PreloadOutcome = Result<decode::Preloaded, String>;
+
+/// The start of the next track, decoded ahead at the device rate and channel count.
+struct ReadyTrack {
+    format: crate::PlayedFormat,
+    duration: Option<Duration>,
+    /// First seconds of the track (interleaved, device channels).
+    head: Vec<f32>,
+    /// Wall frames in `head`.
+    head_frames: usize,
+    /// Song time `head` covers (where the continuing decoder starts).
+    head_song: Duration,
+    /// Whether `head` is the whole track (no continuing decoder needed).
+    complete: bool,
+    /// The preloader wants another device rate (native-rate mode): no gapless splice.
+    needs_rate_switch: bool,
+}
+
+/// A crossfade in progress: the tail of the old track was mixed with the head of the new one
+/// and queued; the clock still shows the old track until it reaches its end.
+struct Fading {
+    track: Track,
+    tag: u64,
+    format: crate::PlayedFormat,
+    duration: Option<Duration>,
+    /// Total length of the old track: the switch happens when the clock reaches it.
+    old_duration: Duration,
+    /// Where the new track's clock starts when the fade ends (the overlap length).
+    overlap_song: Duration,
+    /// Where the continuing decoder of the new track starts (`head_song` of the preload).
+    resume_song: Duration,
+    /// Whether the preload held the whole new track (no continuing decoder).
+    complete: bool,
 }
 
 /// Runs the engine until the app drops the player.
@@ -79,6 +149,7 @@ pub fn run<O: Output>(mut engine: Engine<O>, commands: mpsc::Receiver<Command>) 
         }
     }
     engine.stop_decoder();
+    engine.cancel_preload();
 }
 
 impl<O: Output> Engine<O> {
@@ -94,6 +165,12 @@ impl<O: Output> Engine<O> {
             running: false,
             device_ok: failure.is_none(),
             parked: None,
+            epoch: 0,
+            pending: None,
+            fading: None,
+            carry: Vec::new(),
+            carry_complete: false,
+            takeover_wait: None,
         };
         if let Some(message) = failure {
             engine.shared.report_error(message);
@@ -112,9 +189,24 @@ impl<O: Output> Engine<O> {
             self.switch_rate(rate);
         }
 
+        // A preloader finished probing the next track: keep it or drop its failure quietly.
+        self.poll_preload();
+        // Keep pushing preloaded audio that did not fit the queue at once.
+        self.pump_carry();
+
+        // A crossfade melting: the old clock reached its end, so the new track takes over.
+        self.poll_fade_end();
+        // About to run out: melt into the preloaded track instead of ending.
+        self.maybe_start_crossfade();
+
         // Did the song finish? Only a track that was playing can end: an error also empties the
-        // queue, and that must not start the next song.
-        if self.running && self.shared.state() == State::Playing && self.shared.queue.is_drained() {
+        // queue, and that must not start the next song. A preloaded track takes over instead.
+        if self.running
+            && self.shared.state() == State::Playing
+            && self.shared.queue.is_drained()
+            && self.fading.is_none()
+            && !self.take_over_gapless()
+        {
             self.shared.set_state(state::next(self.shared.state(), state::Change::Ended));
             self.shared.set_clock_running(false);
             self.running = false;
@@ -150,6 +242,9 @@ impl<O: Output> Engine<O> {
             Command::Load(source, start) => self.load(Track::from(source), start),
             Command::LoadTrack(track, start) => self.load(track, start),
             Command::SetDevice(_) => {}
+            Command::Preload(track, tag) => self.preload(track, tag),
+            Command::ClearPreload => self.clear_preload(),
+            Command::ApplySpeed => self.apply_speed(),
             Command::Play => self.play(),
             Command::Pause => {
                 // There is nothing to pause once the track ended or failed.
@@ -169,7 +264,12 @@ impl<O: Output> Engine<O> {
     /// Starts a new track, from `start`.
     fn load(&mut self, track: Track, start: Duration) {
         self.stop_decoder();
+        self.cancel_preload();
+        self.fading = None;
+        self.carry.clear();
+        self.carry_complete = false;
         self.shared.clear_format();
+        self.shared.clear_track_duration();
         self.shared.set_normalization(track.gain_db(), track.peak());
         self.shared.clear_resume_at();
         self.track = Some(track);
@@ -191,7 +291,12 @@ impl<O: Output> Engine<O> {
 
     fn stop(&mut self) {
         self.stop_decoder();
+        self.cancel_preload();
+        self.fading = None;
+        self.carry.clear();
+        self.carry_complete = false;
         self.shared.clear_format();
+        self.shared.clear_track_duration();
         self.track = None;
         self.parked = None;
         self.shared.clear_resume_at();
@@ -230,10 +335,18 @@ impl<O: Output> Engine<O> {
     /// Jumps to `to`. If the decoder is gone (the file ended and only the last seconds were still
     /// queued, or it failed) or the track ended, it starts again at `to`; a track that had ended
     /// plays on from there.
+    ///
+    /// A manual jump cuts clean: it cancels the preloaded track and any crossfade melting, so
+    /// the next natural end will not melt into it.
     fn seek(&mut self, to: Duration) {
         if self.track.is_none() {
             return;
         }
+        // A manual jump cuts clean.
+        self.cancel_preload();
+        self.fading = None;
+        self.carry.clear();
+        self.carry_complete = false;
         let decoder_gone = self.decoder.as_ref().is_none_or(|decoder| decoder.is_finished());
         if decoder_gone || self.is_stopped() {
             let loading = self.is_stopped();
@@ -257,6 +370,7 @@ impl<O: Output> Engine<O> {
         }
         self.shared.take_seek();
         let epoch = self.shared.queue.reset();
+        self.epoch = epoch;
         self.shared.seek_clock(start);
         self.shared.set_clock_running(false);
         if loading {
@@ -322,6 +436,10 @@ impl<O: Output> Engine<O> {
                 let state = self.shared.state();
                 let at = self.shared.position();
                 self.stop_decoder();
+                // A melting mix belongs to the old device: drop it, the preload survives.
+                self.fading = None;
+                self.carry.clear();
+                self.carry_complete = false;
                 self.running = false;
                 self.device_ok = false;
                 let had_track = matches!(state, State::Loading | State::Playing | State::Paused);
@@ -345,6 +463,19 @@ impl<O: Output> Engine<O> {
                 self.device_ok = true;
                 // Another device may take the rate of the track.
                 self.rate_tried = false;
+                // A melting mix and anything preloaded belong to the old device: drop the mix
+                // and decode the next track ahead again at the new rate.
+                self.fading = None;
+                self.carry.clear();
+                self.carry_complete = false;
+                self.respawn_preload();
+                // A preload remembered while there was no device starts now.
+                if let Some(pending) = self.pending.take() {
+                    match pending.state {
+                        PendingState::Parked => self.preload(pending.track, pending.tag),
+                        _ => self.pending = Some(pending),
+                    }
+                }
 
                 if let Some(parked) = self.parked.take() {
                     if !parked.play {
@@ -363,9 +494,423 @@ impl<O: Output> Engine<O> {
         }
     }
 
+    /// Starts decoding the next track in the background while the current one plays.
+    ///
+    /// Calling it again replaces the pending track. A preload that fails to open is quietly
+    /// dropped: the current track then ends normally.
+    fn preload(&mut self, track: Track, tag: u64) {
+        self.cancel_preload();
+        let slot: Arc<Mutex<Option<PreloadOutcome>>> = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_slot = Arc::clone(&slot);
+        let worker_track = track.clone();
+        let device_rate = self.format.rate;
+        let device_channels = self.format.channels;
+        let shared = Arc::clone(&self.shared);
+        let spawned = std::thread::Builder::new()
+            .name("atic-audio-preload".into())
+            .spawn(move || {
+                let speed = shared.speed();
+                let preserve = shared.preserve_pitch();
+                let native = shared.native_rate();
+                let outcome = decode::preload_head(
+                    &worker_track,
+                    device_rate,
+                    device_channels,
+                    speed,
+                    preserve,
+                    native,
+                    &worker_cancel,
+                );
+                // Each preload owns its slot: an older worker writes to one nobody reads.
+                if let Ok(mut slot) = worker_slot.lock() {
+                    *slot = Some(outcome);
+                }
+            });
+        match spawned {
+            Ok(_join) => {
+                // The thread ends on its own (or on cancel); the handle is dropped: nothing
+                // here may block the engine loop waiting for it.
+            }
+            Err(err) => {
+                log::warn!("preload: no se pudo iniciar: {err}");
+                self.pending = Some(Pending { track, tag, state: PendingState::Failed });
+                return;
+            }
+        }
+        self.pending = Some(Pending { track, tag, state: PendingState::Waiting(slot, cancel) });
+    }
+
+    /// Forgets the preloaded track, if any. The current track plays on to a normal end.
+    fn clear_preload(&mut self) {
+        self.cancel_preload();
+    }
+
+    /// Cancels the pending preload: its worker is asked to stop and its outcome is dropped.
+    /// A manual `Load`, `Stop` or `Seek` calls this, so the jump cuts clean.
+    fn cancel_preload(&mut self) {
+        if let Some(pending) = self.pending.take()
+            && let PendingState::Waiting(_, cancel) = pending.state
+        {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.takeover_wait = None;
+    }
+
+    /// Decodes the pending track ahead again (same song, new device rate or speed): drops the
+    /// head baked for the old setup and starts a fresh worker. A failed or parked preload is
+    /// left alone.
+    fn respawn_preload(&mut self) {
+        let next = self.pending.take().and_then(|pending| match pending.state {
+            PendingState::Waiting(_, cancel) => {
+                cancel.store(true, Ordering::Relaxed);
+                Some((pending.track, pending.tag))
+            }
+            PendingState::Ready(_) => Some((pending.track, pending.tag)),
+            PendingState::Failed | PendingState::Parked => {
+                self.pending = Some(pending);
+                None
+            }
+        });
+        if let Some((track, tag)) = next {
+            self.preload(track, tag);
+        }
+    }
+
+    /// A speed (or pitch-preservation) change: the current track restarts where it is with the
+    /// new setup. Unlike `Seek` it keeps the pending song, decoded again at the new speed.
+    fn apply_speed(&mut self) {
+        if self.track.is_none() {
+            return;
+        }
+        let at = self.shared.position();
+        self.fading = None;
+        self.carry.clear();
+        self.carry_complete = false;
+        // The head was baked at the old speed: decode it again.
+        if let Some(pending) = self.pending.take() {
+            match pending.state {
+                PendingState::Waiting(_, cancel) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    self.preload(pending.track, pending.tag);
+                }
+                PendingState::Ready(_) => {
+                    self.preload(pending.track, pending.tag);
+                }
+                PendingState::Failed | PendingState::Parked => {
+                    self.pending = Some(pending);
+                }
+            }
+        }
+        let loading = self.is_stopped();
+        self.restart(at, loading);
+    }
+
+    /// Takes a finished preloader outcome into the pending track, or drops its failure quietly:
+    /// a preload that failed to open only means the current track ends normally.
+    fn poll_preload(&mut self) {
+        let outcome = match &self.pending {
+            Some(Pending { state: PendingState::Waiting(slot, _), .. }) => {
+                let Ok(mut slot) = slot.try_lock() else { return };
+                slot.take()
+            }
+            _ => return,
+        };
+        let Some(outcome) = outcome else { return };
+        let Some(pending) = self.pending.take() else { return };
+        let (track, tag) = (pending.track, pending.tag);
+        match outcome {
+            Ok(pre) => {
+                self.pending = Some(Pending {
+                    track,
+                    tag,
+                    state: PendingState::Ready(ReadyTrack {
+                        format: pre.format,
+                        duration: pre.duration,
+                        head: pre.head,
+                        head_frames: pre.head_frames,
+                        head_song: pre.head_song,
+                        complete: pre.complete,
+                        needs_rate_switch: pre.needs_rate_switch,
+                    }),
+                });
+            }
+            Err(message) => {
+                // A cancelled worker is not a failure of the track; a fresh preload is on its
+                // way (or the jump that cancelled it made it stale).
+                if message != "precarga cancelada" {
+                    log::warn!("preload: {message}");
+                }
+                self.pending = Some(Pending { track, tag, state: PendingState::Failed });
+            }
+        }
+    }
+
+    /// Pushes preloaded audio that did not fit the queue at the handover, a block at a time, so
+    /// the engine loop never blocks on a full queue. Finishes the track once a complete head is
+    /// fully queued.
+    fn pump_carry(&mut self) {
+        while !self.carry.is_empty() {
+            let channels = self.format.channels.max(1);
+            let frames = (self.carry.len() / channels).min(2048);
+            if frames == 0 {
+                self.carry.clear();
+                break;
+            }
+            let block = crate::queue::Block {
+                samples: self.carry[..frames * channels].to_vec(),
+                frames,
+                channels,
+            };
+            if !self.shared.queue.try_push(self.epoch, block) {
+                break;
+            }
+            self.carry.drain(..frames * channels);
+        }
+        if self.carry.is_empty() && self.carry_complete {
+            self.carry_complete = false;
+            self.shared.queue.finish(self.epoch);
+        }
+    }
+
+    /// Pushes `audio` (interleaved, device channels) into the queue without blocking; what does
+    /// not fit waits in `carry`.
+    fn push_head(&mut self, audio: &[f32]) {
+        let channels = self.format.channels.max(1);
+        let mut at = 0;
+        let frames_total = audio.len() / channels;
+        while at < frames_total {
+            let frames = (frames_total - at).min(2048);
+            let block = crate::queue::Block {
+                samples: audio[at * channels..(at + frames) * channels].to_vec(),
+                frames,
+                channels,
+            };
+            if !self.shared.queue.try_push(self.epoch, block) {
+                break;
+            }
+            at += frames;
+        }
+        self.carry.extend_from_slice(&audio[at * channels..]);
+    }
+
+    /// The current track drained while a preload was ready: splice it in with no gap and no
+    /// device restart. Returns whether the end was handled (otherwise the caller reports
+    /// `Ended`). A stale preload failure is dropped and the track ends normally.
+    fn take_over_gapless(&mut self) -> bool {
+        let pending = match self.pending.take() {
+            Some(pending) => pending,
+            None => return false,
+        };
+        match pending.state {
+            PendingState::Waiting(slot, cancel) => {
+                // Still decoding: hold the end briefly (the device plays silence meanwhile)
+                // instead of cutting to `Ended` before the head arrives.
+                let waiting = self.takeover_wait.get_or_insert_with(std::time::Instant::now);
+                if waiting.elapsed() < Duration::from_secs(2) {
+                    self.pending = Some(Pending { track: pending.track, tag: pending.tag, state: PendingState::Waiting(slot, cancel) });
+                    return true;
+                }
+                self.takeover_wait = None;
+                false
+            }
+            PendingState::Failed => false,
+            PendingState::Parked => {
+                self.pending = Some(Pending { track: pending.track, tag: pending.tag, state: PendingState::Parked });
+                false
+            }
+            PendingState::Ready(ready) => {
+                self.takeover_wait = None;
+                if ready.needs_rate_switch {
+                    // Native-rate mode and another file rate: a normal transition (the queue is
+                    // already empty, so only the decoder startup shows).
+                    self.shared.push_track_change(TrackChange { tag: pending.tag, position: Duration::ZERO });
+                    self.track = Some(pending.track);
+                    self.rate_tried = false;
+                    self.shared.clear_format();
+                    self.shared.clear_track_duration();
+                    let track = self.track.clone().expect("the track is there");
+                    self.shared.set_normalization(track.gain_db(), track.peak());
+                    self.restart(Duration::ZERO, true);
+                    true
+                } else {
+                    self.splice_ready(pending.track, pending.tag, ready, Duration::ZERO);
+                    true
+                }
+            }
+        }
+    }
+
+    /// Splices a ready preload in at `start_song` (zero for a clean splice, the overlap length
+    /// after a crossfade): the queue keeps what it holds, the device is untouched, and the
+    /// clock, duration, format and gain become the new track's.
+    fn splice_ready(&mut self, track: Track, tag: u64, ready: ReadyTrack, start_song: Duration) {
+        self.stop_decoder();
+        let epoch = self.shared.queue.reset();
+        self.epoch = epoch;
+        let generation = self.shared.next_decoder_generation();
+        self.shared.set_format(generation, ready.format.clone());
+        match ready.duration {
+            Some(duration) => self.shared.set_track_duration(duration),
+            None => self.shared.clear_track_duration(),
+        }
+        self.shared.set_normalization(track.gain_db(), track.peak());
+        self.shared.seek_clock(start_song);
+        self.shared.set_clock_running(true);
+        self.shared.push_track_change(TrackChange { tag, position: start_song });
+        self.track = Some(track.clone());
+        self.rate_tried = true;
+        self.running = true;
+        self.output.play();
+        self.shared.note_progress();
+        self.push_head(&ready.head);
+        if ready.complete {
+            // The head is the whole track: finish it once it is fully queued.
+            self.carry_complete = true;
+            self.pump_carry();
+        } else {
+            self.spawn_continuing(track, ready.head_song);
+        }
+    }
+
+    /// Starts the decoder that carries on where the preloaded head ends.
+    fn spawn_continuing(&mut self, track: Track, from: Duration) {
+        match decode::spawn(
+            self.shared.clone(),
+            track,
+            self.epoch,
+            from,
+            self.format.rate,
+            self.format.channels,
+            false,
+        ) {
+            Ok(handle) => self.decoder = Some(handle),
+            Err(err) => {
+                self.running = false;
+                self.shared.report_error(err);
+            }
+        }
+    }
+
+    /// About to run out with a preloaded track and a crossfade set: mix the queued tail with
+    /// the preloaded head. Only on a natural end (playing, decoder done, known duration, speed
+    /// 1.0); a manual jump cancels the preload first, so it always cuts clean.
+    fn maybe_start_crossfade(&mut self) {
+        if self.fading.is_some() || !self.running || !self.device_ok {
+            return;
+        }
+        if self.shared.state() != State::Playing {
+            return;
+        }
+        // A stretched tempo would need the overlap in song time, not wall time: keep it
+        // gapless instead (documented in `set_crossfade`).
+        if (self.shared.speed() - 1.0).abs() > f32::EPSILON {
+            return;
+        }
+        let crossfade = self.shared.crossfade();
+        if crossfade.is_zero() {
+            return;
+        }
+        let Some(old_duration) = self.shared.track_duration() else { return };
+        let position = self.shared.position();
+        let remaining = old_duration.saturating_sub(position);
+        if remaining.is_zero() || remaining > crossfade {
+            return;
+        }
+        if !self.decoder.as_ref().is_some_and(|decoder| decoder.is_finished()) {
+            return;
+        }
+        let (head, head_frames, head_song, format, duration, tag, track, complete) = match &self.pending {
+            Some(Pending { track, tag, state: PendingState::Ready(ready) }) if !ready.needs_rate_switch => (
+                ready.head.clone(),
+                ready.head_frames,
+                ready.head_song,
+                ready.format.clone(),
+                ready.duration,
+                *tag,
+                track.clone(),
+                ready.complete,
+            ),
+            _ => return,
+        };
+        if head_frames == 0 {
+            return;
+        }
+        let channels = self.format.channels.max(1);
+        let rate = self.format.rate.max(1);
+        let (tail, tail_frames) = self.shared.queue.drain_all(channels);
+        if tail_frames == 0 {
+            return;
+        }
+        let xfade_frames = (crossfade.as_secs_f64() * rate as f64).round() as usize;
+        let overlap = tail_frames.min(head_frames).min(xfade_frames).max(1);
+        // The tail beyond the overlap (a short head) plays first, unmixed.
+        let tail_extra = tail_frames.saturating_sub(overlap);
+        let mut mixed = Vec::new();
+        dsp::mix_crossfade(&tail, &head, overlap, channels, &mut mixed);
+        let mut queued: Vec<f32> = Vec::with_capacity((tail_extra + overlap) * channels + head.len().saturating_sub(overlap * channels));
+        queued.extend_from_slice(&tail[..tail_extra * channels]);
+        queued.extend_from_slice(&mixed);
+        queued.extend_from_slice(&head[overlap * channels..]);
+        self.push_head(&queued);
+        let overlap_song = Duration::from_secs_f64(overlap as f64 / rate as f64);
+        self.fading = Some(Fading {
+            track,
+            tag,
+            format,
+            duration,
+            old_duration,
+            overlap_song,
+            resume_song: head_song,
+            complete,
+        });
+        self.pending = None;
+        self.shared.note_progress();
+    }
+
+    /// The mixed fade played out (the old clock reached its end): the new track takes over.
+    fn poll_fade_end(&mut self) {
+        let Some(fading) = self.fading.take() else { return };
+        if self.shared.position() < fading.old_duration {
+            self.fading = Some(fading);
+            return;
+        }
+        // The new track starts `overlap` in: switch the clock, format, duration and gain.
+        let epoch = self.shared.queue.next_epoch_keep();
+        self.epoch = epoch;
+        self.stop_decoder();
+        let generation = self.shared.next_decoder_generation();
+        self.shared.set_format(generation, fading.format);
+        match fading.duration {
+            Some(duration) => self.shared.set_track_duration(duration),
+            None => self.shared.clear_track_duration(),
+        }
+        self.shared.set_normalization(fading.track.gain_db(), fading.track.peak());
+        self.shared.seek_clock(fading.overlap_song);
+        self.shared.set_clock_running(true);
+        self.shared.push_track_change(TrackChange { tag: fading.tag, position: fading.overlap_song });
+        self.track = Some(fading.track.clone());
+        self.rate_tried = true;
+        self.running = true;
+        self.output.play();
+        self.shared.note_progress();
+        if fading.complete {
+            self.carry_complete = true;
+            self.pump_carry();
+        } else {
+            self.spawn_continuing(fading.track, fading.resume_song);
+        }
+    }
+
     fn load_without_device(&mut self, track: Track, start: Duration) {
         self.stop_decoder();
+        self.cancel_preload();
+        self.fading = None;
+        self.carry.clear();
+        self.carry_complete = false;
         self.shared.clear_format();
+        self.shared.clear_track_duration();
         self.shared.set_normalization(track.gain_db(), track.peak());
         self.track = Some(track);
         self.parked = Some(Parked { at: start, play: true });
@@ -380,6 +925,13 @@ impl<O: Output> Engine<O> {
             Command::Load(source, start) => self.load_without_device(Track::from(source), start),
             Command::LoadTrack(track, start) => self.load_without_device(track, start),
             Command::SetDevice(_) => {}
+            Command::Preload(track, tag) => {
+                // No rate to decode at yet: remember the song, decode it when one returns.
+                self.cancel_preload();
+                self.pending = Some(Pending { track, tag, state: PendingState::Parked });
+            }
+            Command::ClearPreload => self.cancel_preload(),
+            Command::ApplySpeed => {}
             Command::Play => {
                 if let Some(parked) = &mut self.parked {
                     parked.play = true;
@@ -398,6 +950,8 @@ impl<O: Output> Engine<O> {
             }
             Command::Seek(to) => {
                 if self.track.is_some() {
+                    // A manual jump cuts clean, even without a device.
+                    self.cancel_preload();
                     self.shared.seek_clock(to);
                     match &mut self.parked {
                         Some(parked) => parked.at = to,
@@ -475,6 +1029,10 @@ mod tests {
         channels: usize,
         /// Every frame the fake device has taken from the queue.
         heard: u64,
+        /// The audio itself, for energy and pitch checks.
+        samples: Vec<f32>,
+        /// Frames taken per round, to spot gaps between tracks.
+        rounds: Vec<usize>,
         events: Vec<Event>,
     }
 
@@ -494,7 +1052,7 @@ mod tests {
                 asked: Vec::new(),
             }));
             let engine = Engine::new(shared.clone(), FakeOutput(device.clone()), format, None);
-            Harness { engine, shared, device, channels: format.channels, heard: 0, events: Vec::new() }
+            Harness { engine, shared, device, channels: format.channels, heard: 0, samples: Vec::new(), rounds: Vec::new(), events: Vec::new() }
         }
 
         fn source(server: &testing::Server) -> Source {
@@ -509,6 +1067,10 @@ mod tests {
                 let frames = self.shared.queue.take_into(&mut out, self.channels);
                 self.shared.render(frames as u64);
                 self.heard += frames as u64;
+                self.rounds.push(frames);
+                self.samples.extend_from_slice(&out[..frames * self.channels]);
+            } else {
+                self.rounds.push(0);
             }
             self.events.extend(self.shared.events.lock().unwrap().drain(..));
             std::thread::sleep(Duration::from_millis(5));
@@ -1298,5 +1860,317 @@ mod tests {
             assert_near(h.seconds_heard() - before, seconds - 0.5);
             assert!(h.errors().is_empty(), "{name}: {:?}", h.errors());
         }
+    }
+
+    // ---- gapless preload ----
+
+    fn preload_file(h: &mut Harness, name: &str, tag: u64) {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        h.engine.handle(Command::Preload(
+            Track::File { path: path.into(), options: TrackOptions::default() },
+            tag,
+        ));
+    }
+
+    fn preload_ready(h: &Harness) -> bool {
+        matches!(h.engine.pending.as_ref().map(|pending| &pending.state), Some(PendingState::Ready(_)))
+    }
+
+    fn take_change(h: &mut Harness) -> Option<TrackChange> {
+        h.shared.take_track_change()
+    }
+
+    /// Two local tracks with the next one preloaded: no `Ended` between them, the clock and the
+    /// format flip to the new track, and the audio never stalls.
+    #[test]
+    fn a_preloaded_track_takes_over_without_a_gap() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        preload_file(&mut h, "chirp_16_44_alac.m4a", 7);
+        h.run_until("la precarga lista", preload_ready);
+
+        // Two seconds of fixtures, back to back.
+        h.play_to_the_end();
+        let first_audio = h.rounds.iter().position(|frames| *frames > 0).expect("audio");
+        let last_audio = h.rounds.iter().rposition(|frames| *frames > 0).expect("audio");
+        assert_near(h.seconds_heard(), 2.0 * FILE_SECONDS);
+        // From the first audio to the last, every round carries sound: no gap between tracks
+        // (the round that reports `Ended` itself takes nothing, after all the audio played).
+        let stalled = h.rounds[first_audio..=last_audio].iter().filter(|frames| **frames == 0).count();
+        assert_eq!(stalled, 0, "the device starved {} round(s) between tracks", stalled);
+        // No end in the middle: a single `Ended` for both tracks.
+        let ends = h.events.iter().filter(|event| matches!(event, Event::State(State::Ended))).count();
+        assert_eq!(ends, 1, "{:?}", h.events);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+
+        let change = take_change(&mut h).expect("the handover");
+        assert_eq!((change.tag, change.position), (7, Duration::ZERO));
+        assert!(take_change(&mut h).is_none());
+        // Clock, duration and format belong to the new track: no flicker.
+        assert_near(h.shared.position().as_secs_f64(), 1.0);
+        let format = h.shared.format().expect("the format of the next track");
+        assert_eq!(format.codec.as_str(), "ALAC");
+    }
+
+    /// A preload that fails to open is quietly dropped: the current track ends normally.
+    #[test]
+    fn a_preload_that_fails_is_dropped_and_the_track_ends_normally() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        preload_file(&mut h, "no_such_file.flac", 9);
+        h.run_until("la precarga cae", |h| {
+            matches!(h.engine.pending.as_ref().map(|pending| &pending.state), Some(PendingState::Failed))
+        });
+
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), FILE_SECONDS);
+        assert!(take_change(&mut h).is_none());
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// `Load`, `Stop` and `Seek` cancel the pending preload: the jump cuts clean.
+    #[test]
+    fn load_stop_and_seek_cancel_the_preload() {
+        for action in ["load", "stop", "seek"] {
+            let mut h = Harness::new();
+            load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+            h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+            preload_file(&mut h, "chirp_16_44_alac.m4a", 3);
+            h.run_until("la precarga lista", preload_ready);
+
+            match action {
+                "load" => load_file(&mut h, "tone_24_96.flac", Duration::ZERO),
+                "stop" => h.engine.handle(Command::Stop),
+                _ => h.engine.handle(Command::Seek(Duration::from_millis(100))),
+            }
+            assert!(h.engine.pending.is_none(), "{action}: the preload survived");
+            for _ in 0..10 {
+                h.round();
+            }
+            assert!(h.engine.pending.is_none(), "{action}: a worker came back");
+            assert!(take_change(&mut h).is_none());
+        }
+    }
+
+    /// Pausing with a preload pending does not lose it: resuming melts into the next track.
+    #[test]
+    fn pausing_with_a_preload_pending_keeps_it() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        preload_file(&mut h, "chirp_16_44_alac.m4a", 11);
+        h.run_until("la precarga lista", preload_ready);
+
+        h.engine.handle(Command::Pause);
+        for _ in 0..10 {
+            h.round();
+        }
+        assert_eq!(h.state(), State::Paused);
+        assert!(preload_ready(&h));
+        let before = h.heard;
+        h.engine.handle(Command::Play);
+        h.run_until("audio otra vez", |h| h.heard > before);
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), 2.0 * FILE_SECONDS);
+        let change = take_change(&mut h).expect("the handover");
+        assert_eq!(change.tag, 11);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// The normalization changes at the splice point (with the usual ramp, so no click).
+    #[test]
+    fn replay_gain_changes_at_the_splice_point() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        assert!((h.shared.target_gain() - 1.0).abs() < 1e-4);
+
+        let path = format!("{}/tests/fixtures/chirp_16_44_alac.m4a", env!("CARGO_MANIFEST_DIR"));
+        let options = TrackOptions { gain_db: -6.0, peak: None };
+        h.engine.handle(Command::Preload(Track::File { path: path.into(), options }, 5));
+        h.run_until("la precarga lista", preload_ready);
+        // Still the old track: the gain holds until the splice.
+        assert!((h.shared.target_gain() - 1.0).abs() < 1e-4);
+
+        h.play_to_the_end();
+        let change = take_change(&mut h).expect("the handover");
+        assert_eq!(change.tag, 5);
+        assert!((h.shared.target_gain() - 0.501_187).abs() < 1e-4);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// A device change with a preload pending decodes it again at the new rate and still
+    /// hands over without an error.
+    #[test]
+    fn a_device_change_with_a_preload_reloads_it() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        preload_file(&mut h, "chirp_16_44_alac.m4a", 13);
+        h.run_until("la precarga lista", preload_ready);
+
+        let format = Format { rate: 48_000, channels: 1 };
+        h.device.borrow_mut().changes.push_back(DeviceChange::Rebuilt(format));
+        h.channels = 1;
+        h.run_until("el cambio", |h| h.engine.format == format);
+        h.play_to_the_end();
+        let change = take_change(&mut h).expect("the handover");
+        assert_eq!(change.tag, 13);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    // ---- crossfade ----
+
+    /// The root mean square of each window of the heard audio.
+    fn window_rms(samples: &[f32], window: usize) -> Vec<f32> {
+        samples
+            .chunks(window.max(1))
+            .map(|chunk| (chunk.iter().map(|sample| sample * sample).sum::<f32>() / chunk.len() as f32).sqrt())
+            .collect()
+    }
+
+    /// With half a second of crossfade, two one-second tracks melt into 1.5 s of continuous
+    /// audio: no silence, no peaks, and the clock flips at the end of the fade.
+    #[test]
+    fn crossfade_melts_two_tracks_into_the_sum_minus_the_overlap() {
+        let mut h = Harness::new();
+        h.shared.set_crossfade(Duration::from_millis(500));
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        preload_file(&mut h, "chirp_16_44_alac.m4a", 21);
+        h.run_until("la precarga lista", preload_ready);
+
+        h.play_to_the_end();
+        // 1 s + 1 s - 0.5 s of overlap.
+        assert_near(h.seconds_heard(), 1.5);
+        let ends = h.events.iter().filter(|event| matches!(event, Event::State(State::Ended))).count();
+        assert_eq!(ends, 1, "{:?}", h.events);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+
+        // The new track started when the fade ended: half a second in.
+        let change = take_change(&mut h).expect("the handover");
+        assert_eq!(change.tag, 21);
+        assert!((change.position.as_secs_f64() - 0.5).abs() < 0.15, "{:?}", change.position);
+
+        // Continuous energy: no silence and no peaks anywhere in the mix.
+        let rms = window_rms(&h.samples, RATE as usize / 20);
+        assert!(rms.len() > 20, "too few windows: {}", rms.len());
+        for (i, level) in rms.iter().enumerate() {
+            assert!(*level > 0.02, "silence in window {i}: {level}");
+        }
+        assert!(h.samples.iter().all(|sample| sample.abs() <= 1.0), "a peak over full scale");
+    }
+
+    /// Without a preload (or without a known duration) a crossfade setting does nothing: the
+    /// track ends normally.
+    #[test]
+    fn crossfade_without_a_preload_is_a_normal_end() {
+        let mut h = Harness::new();
+        h.shared.set_crossfade(Duration::from_millis(500));
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), FILE_SECONDS);
+        assert!(take_change(&mut h).is_none());
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// The crossfade is capped at 12 s.
+    #[test]
+    fn crossfade_is_capped_at_twelve_seconds() {
+        let h = Harness::new();
+        h.shared.set_crossfade(Duration::from_secs(60));
+        assert_eq!(h.shared.crossfade(), Duration::from_secs(12));
+        h.shared.set_crossfade(Duration::ZERO);
+        assert_eq!(h.shared.crossfade(), Duration::ZERO);
+    }
+
+    // ---- speed ----
+
+    /// At 1.5x the same song takes a third less wall time: the clock still counts song time.
+    #[test]
+    fn speed_changes_the_wall_time_not_the_song() {
+        let mut h = Harness::new();
+        h.shared.set_speed(1.5);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), FILE_SECONDS / 1.5);
+        // The position counted the whole song, not the shorter wall time.
+        assert_near(h.shared.position().as_secs_f64(), FILE_SECONDS);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// A seek at another speed lands in song time: what is left plays at that speed.
+    #[test]
+    fn seek_at_another_speed_starts_from_song_time() {
+        let mut h = Harness::new();
+        h.shared.set_speed(1.5);
+        load_file(&mut h, "chirp_16_44.flac", Duration::from_millis(500));
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), 0.5 / 1.5);
+        assert_near(h.shared.position().as_secs_f64(), FILE_SECONDS);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// The pitch of a tone follows varispeed and holds with preserve-pitch.
+    fn tone_pitch(samples: &[f32], channel: usize, channels: usize, rate: u32) -> f64 {
+        let mono: Vec<f32> = samples.chunks(channels).map(|frame| frame[channel]).collect();
+        let rising = mono.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count();
+        rising as f64 / (mono.len() as f64 / rate as f64)
+    }
+
+    #[test]
+    fn varispeed_moves_the_pitch_and_preserve_pitch_keeps_it() {
+        // Varispeed at 1.5x: the 440 Hz tone plays a fifth and a bit higher.
+        let mut h = Harness::new();
+        h.shared.set_speed(1.5);
+        load_file(&mut h, "tone_24_96.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), FILE_SECONDS / 1.5);
+        let pitch = tone_pitch(&h.samples, 0, 2, RATE);
+        assert!((pitch - 660.0).abs() < 40.0, "{pitch:.1} Hz");
+
+        // Preserve-pitch at 1.5x: same length, same tone.
+        let mut h = Harness::new();
+        h.shared.set_speed(1.5);
+        h.shared.set_preserve_pitch(true);
+        load_file(&mut h, "tone_24_96.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), FILE_SECONDS / 1.5);
+        let pitch = tone_pitch(&h.samples, 0, 2, RATE);
+        assert!((pitch - 440.0).abs() < 40.0, "{pitch:.1} Hz");
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// With a speed other than 1.0 the handover stays gapless (no crossfade melting).
+    #[test]
+    fn no_crossfade_at_another_speed() {
+        let mut h = Harness::new();
+        h.shared.set_speed(1.5);
+        h.shared.set_crossfade(Duration::from_millis(500));
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        preload_file(&mut h, "chirp_16_44_alac.m4a", 31);
+        h.run_until("la precarga lista", preload_ready);
+
+        h.play_to_the_end();
+        // Both seconds at 1.5x, with no overlap taken off.
+        assert_near(h.seconds_heard(), 2.0 * FILE_SECONDS / 1.5);
+        let change = take_change(&mut h).expect("the handover");
+        assert_eq!((change.tag, change.position), (31, Duration::ZERO));
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// The speed clamps to 0.5..=2.0.
+    #[test]
+    fn speed_clamps_to_its_range() {
+        let h = Harness::new();
+        h.shared.set_speed(10.0);
+        assert_eq!(h.shared.speed(), 2.0);
+        h.shared.set_speed(0.01);
+        assert_eq!(h.shared.speed(), 0.5);
+        h.shared.set_speed(f32::NAN);
+        assert_eq!(h.shared.speed(), 1.0);
     }
 }

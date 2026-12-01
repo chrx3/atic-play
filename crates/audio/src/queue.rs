@@ -91,6 +91,44 @@ impl Queue {
         true
     }
 
+    /// Pushes a block without waiting: `false` when it did not fit or the epoch is old.
+    ///
+    /// The engine uses it for a preloaded track: the head waits in the engine instead of
+    /// blocking the loop while the device catches up.
+    pub fn try_push(&self, epoch: u64, block: Block) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if inner.epoch != epoch {
+            return false;
+        }
+        if inner.frames + block.frames > inner.capacity {
+            return false;
+        }
+        inner.frames += block.frames;
+        inner.blocks.push_back(block);
+        true
+    }
+
+    /// Takes everything that waits in the queue (for mixing a crossfade) and leaves it empty.
+    /// Blocks of another channel count are dropped, like in [`Queue::take_into`]. Returns the
+    /// interleaved audio and how many frames it holds.
+    pub fn drain_all(&self, channels: usize) -> (Vec<f32>, usize) {
+        let mut out = Vec::new();
+        let mut frames = 0;
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        while let Some(block) = inner.blocks.pop_front() {
+            if block.channels != channels {
+                inner.frames = inner.frames.saturating_sub(block.frames);
+                continue;
+            }
+            out.extend_from_slice(&block.samples);
+            frames += block.frames;
+        }
+        inner.frames = 0;
+        drop(inner);
+        self.space.notify_all();
+        (out, frames)
+    }
+
     /// Changes how many frames the queue holds (the device changed its rate).
     pub fn set_capacity(&self, capacity_frames: usize) {
         {
@@ -139,6 +177,20 @@ impl Queue {
             self.space.notify_all();
         }
         frames
+    }
+
+    /// Starts a new epoch but keeps the queued blocks: the next track takes over audio that is
+    /// already waiting (a crossfade melting into it). Returns the new epoch. The old decoder
+    /// (finished) can no longer end the new track. Does not allocate.
+    pub fn next_epoch_keep(&self) -> u64 {
+        let epoch = {
+            let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            inner.epoch = inner.epoch.wrapping_add(1);
+            inner.finished = false;
+            inner.epoch
+        };
+        self.space.notify_all();
+        epoch
     }
 
     /// Takes up to `max_frames` stereo frames out of the queue (a test helper).
