@@ -24,16 +24,21 @@
 mod consent;
 mod error;
 mod host;
+mod install;
 mod limits;
 mod manifest;
 mod process;
 mod proto;
 mod provider_impl;
+mod sandbox;
 mod supervisor;
+
+pub mod check;
 
 pub use consent::{ConsentRequest, ConsentStore, consent_request_of};
 pub use error::{ExternalError, RpcError, provider_error_of};
 pub use host::{DiscoveredAdapter, ExternalHost};
+pub use install::InstalledAdapter;
 pub use play_provider::ProviderError;
 pub use limits::{
     API_VERSION, MAX_CARDS_PER_SHELF, MAX_MESSAGE_BYTES, MAX_SHELVES, MAX_TRACKS, MAX_URL_BYTES,
@@ -41,6 +46,9 @@ pub use limits::{
 };
 pub use manifest::{AdapterManifest, MANIFEST_FILE, is_valid_adapter_id, resolve_entry, sha256_of};
 pub use process::{AdapterConnection, AdapterEvent, StartedCall, connection_pid};
+pub use sandbox::{SandboxMode, private_tmp_for, sandbox_available, sandbox_profile};
+#[cfg(target_os = "macos")]
+pub use sandbox::sandbox_wrap;
 pub use proto::{
     AccountWire, AlbumDetailWire, AlbumWire, ArtistDetailWire, ArtistWire, AuthStatusWire, AuthStep,
     CardWire, FormatWire, Hello, Incoming, PermissionsInUse, PlaylistWire, SearchWire, ShelfWire,

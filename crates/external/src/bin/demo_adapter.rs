@@ -232,6 +232,36 @@ fn handle(method: &str, params: &Value, state: &State, cancelled: &AtomicBool) -
             let _ = err.flush();
             Ok(json!({ "ok": true }))
         }
+        "test.write_outside" => {
+            // Tries to write where the sandbox forbids it: a fixed spot in the shared
+            // `/tmp`, never the private `TMPDIR` the host gives the adapter.
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("/tmp/atic-play-sandbox-probe")
+                .to_string();
+            match std::fs::write(&path, b"probe") {
+                Ok(_) => {
+                    let _ = std::fs::remove_file(&path);
+                    Ok(json!({ "wrote": true }))
+                }
+                Err(error) => Ok(json!({ "wrote": false, "detail": error.to_string() })),
+            }
+        }
+        "test.connect" => {
+            // Tries a plain TCP connection; the sandbox profile without network hosts
+            // denies it. Only used by the host tests with a loopback fake server.
+            let host =
+                params.get("host").and_then(Value::as_str).unwrap_or("127.0.0.1").to_string();
+            let port = params.get("port").and_then(Value::as_u64).unwrap_or(9) as u16;
+            let address = format!("{host}:{port}");
+            let socket: std::net::SocketAddr =
+                address.parse().unwrap_or(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+            match std::net::TcpStream::connect_timeout(&socket, Duration::from_secs(3)) {
+                Ok(_) => Ok(json!({ "connected": true })),
+                Err(error) => Ok(json!({ "connected": false, "detail": error.to_string() })),
+            }
+        }
         _ => Err(error(-32601, &format!("unknown method: {method}"))),
     }
 }

@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::error::ExternalError;
 use crate::manifest::AdapterManifest;
 use crate::process::AdapterConnection;
+use crate::sandbox::SandboxMode;
 
 /// How many consecutive crashes disable the adapter.
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
@@ -39,6 +40,7 @@ pub struct SupervisedAdapter {
     manifest: AdapterManifest,
     dir: PathBuf,
     data_dir: PathBuf,
+    sandbox: Mutex<SandboxMode>,
     state: Mutex<State>,
 }
 
@@ -54,8 +56,19 @@ impl SupervisedAdapter {
             manifest,
             dir: dir.to_path_buf(),
             data_dir: data_dir.to_path_buf(),
+            sandbox: Mutex::new(SandboxMode::Auto),
             state: Mutex::new(State { supervisor: SupervisorState::Idle, consecutive_failures: 0, connection: None }),
         }
+    }
+
+    /// Which sandbox mode its next spawn uses (macOS only; a no-op elsewhere).
+    pub fn set_sandbox_mode(&self, mode: SandboxMode) {
+        *self.sandbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+    }
+
+    /// Which sandbox mode its next spawn uses.
+    pub fn sandbox_mode(&self) -> SandboxMode {
+        *self.sandbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn manifest(&self) -> &AdapterManifest {
@@ -111,6 +124,7 @@ impl SupervisedAdapter {
     }
 
     fn respawn(&self) -> Result<Arc<AdapterConnection>, ExternalError> {
+        let mode = self.sandbox_mode();
         let (backoff, disabled) = {
             let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             // Drops the dead connection, if any.
@@ -146,7 +160,7 @@ impl SupervisedAdapter {
                 return Err(ExternalError::Disabled);
             }
         }
-        match AdapterConnection::spawn(&self.manifest, &self.dir, &self.data_dir) {
+        match AdapterConnection::spawn_with_mode(&self.manifest, &self.dir, &self.data_dir, mode) {
             Ok(connection) => {
                 let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 state.supervisor = SupervisorState::Running;
