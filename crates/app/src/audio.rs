@@ -208,6 +208,17 @@ impl Engine {
         }
     }
 
+    /// Song time skipped so far by silence skipping, ever increasing. `Duration::ZERO` when the
+    /// engine is missing; the app diffs it per play.
+    pub fn skipped_secs(&self) -> Duration {
+        match &self.player {
+            Some(player) => {
+                catch_unwind(AssertUnwindSafe(|| player.skipped_secs())).unwrap_or(Duration::ZERO)
+            }
+            None => Duration::ZERO,
+        }
+    }
+
     /// Drains what the engine reported since the last call. Never panics.
     pub fn poll_events(&self) -> Vec<Event> {
         match &self.player {

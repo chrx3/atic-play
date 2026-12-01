@@ -510,6 +510,9 @@ pub struct Model {
     scrobble_watch: PlayWatch,
     /// The composite id of the play the scrobbler is watching; `None` when nothing is watched.
     scrobble_id: Option<String>,
+    /// The engine skip counter when the watched play started; the delta while it sounds counts
+    /// as heard (see `PlayWatch::add_skipped`).
+    scrobble_skipped_base: Duration,
     /// How many scrobbles wait per service (ListenBrainz, Last.fm), for the Preferencias block.
     /// Refreshed when the dialog opens and after the actions that change it.
     pub scrobble_queue: (usize, usize),
@@ -623,6 +626,7 @@ impl Model {
             scrobbler: None,
             scrobble_watch: PlayWatch::default(),
             scrobble_id: None,
+            scrobble_skipped_base: Duration::ZERO,
             scrobble_queue: (0, 0),
             gapless: true,
             crossfade_secs: 0,
@@ -2135,6 +2139,7 @@ impl Model {
         if self.scrobble_id != id {
             self.scrobble_id = id;
             self.scrobble_watch.start();
+            self.scrobble_skipped_base = self.audio.skipped_secs();
             if let Some(scrobbler) = &self.scrobbler {
                 scrobbler.track_started(info);
             }
@@ -2542,6 +2547,15 @@ impl Model {
                 self.scrobble_sounding();
             }
             self.scrobble_watch.sounding(position);
+            // Skipped silence jumps the clock past whole seconds: diff the engine counter so the
+            // jumped song time counts as heard instead of looking like a seek.
+            let skipped = self.audio.skipped_secs();
+            if let Some(delta) = skipped.checked_sub(self.scrobble_skipped_base)
+                && !delta.is_zero()
+            {
+                self.scrobble_watch.add_skipped(delta);
+                self.scrobble_skipped_base = skipped;
+            }
         }
         if ended && !self.resolving {
             // The sleep timer ("al terminar esta canción") pauses here instead of starting the

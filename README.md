@@ -162,7 +162,8 @@ no actúan mientras escribes en un campo de texto.
   Preferencias › Reproducción › Ecualizador (y botón `EQ` en «Reproduciendo»). Se oye al
   instante y se guarda.
 - **Omitir silencios**: en Preferencias › Reproducción, con umbral y duración mínima. No
-  recorta el inicio ni el final.
+  recorta el inicio ni el final. El tiempo saltado sigue contando como escuchado (para el
+  scrobbling y la letra, no es un salto).
 - **Temporizador**: botón de luna en «Reproduciendo» (15–90 min o al terminar esta canción,
   con fundido de ~10 s y pausa). El menú de macOS no lo ofrece (se deja anotado).
 - **Detalles técnicos**: pestaña «Detalles» en «Reproduciendo» (códec, salida, búfer,

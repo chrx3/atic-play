@@ -9,7 +9,7 @@
 //! keyring through `play_account::save_provider_secret` from a background thread.
 
 use std::fmt;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use play_provider::{MatchCache, Track, cache::Lookup};
 use serde::{Deserialize, Serialize};
@@ -387,6 +387,15 @@ impl PlayWatch {
         self.last_pos = Some(position);
     }
 
+    /// Silence skipping jumped the clock over `skipped` of song time: it was heard, not sought.
+    /// The caller diffs the engine counter per play and only feeds the delta.
+    pub fn add_skipped(&mut self, skipped: Duration) {
+        let secs = skipped.as_secs_f32();
+        if secs.is_finite() && secs > 0. {
+            self.heard_secs += secs;
+        }
+    }
+
     /// The song ended, was skipped or stopped: how many seconds counted.
     pub fn heard_secs(&self) -> u64 {
         self.heard_secs.max(0.) as u64
@@ -639,5 +648,23 @@ mod tests {
         watch.sounding(30.5);
         watch.sounding(31.0);
         assert_eq!(watch.heard_secs(), 1);
+    }
+
+    #[test]
+    fn skipped_silence_counts_as_heard_not_as_a_seek() {
+        use std::time::Duration;
+        let mut watch = PlayWatch::default();
+        watch.start();
+        // Half a second of audio, then the engine jumps over five seconds of silence.
+        watch.sounding(0.0);
+        watch.sounding(0.5);
+        watch.sounding(5.5);
+        assert_eq!(watch.heard_secs(), 0, "the jump alone is a seek");
+        watch.add_skipped(Duration::from_secs(5));
+        assert_eq!(watch.heard_secs(), 5);
+        // More audio keeps counting on top, and garbage never counts.
+        watch.sounding(6.0);
+        watch.add_skipped(Duration::ZERO);
+        assert_eq!(watch.heard_secs(), 6);
     }
 }
