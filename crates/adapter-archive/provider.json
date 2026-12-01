@@ -1,0 +1,15 @@
+{
+  "providerId": "archive",
+  "name": "Internet Archive",
+  "version": "0.1.0",
+  "apiVersion": "1.0",
+  "entry": { "command": "play-adapter-archive", "args": [] },
+  "capabilities": ["catalog", "stream"],
+  "permissions": {
+    "networkHosts": ["archive.org"],
+    "allowLocalFileAudio": false,
+    "allowBrowserOpen": false
+  },
+  "auth": { "kind": "none" },
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}

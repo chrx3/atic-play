@@ -14,7 +14,7 @@ members = [
     "crates/import",
     "crates/external",
     "crates/tidal",
-    "crates/adapter-radio",
+    "crates/adapter-jamendo",
     "crates/adapter-archive",
 ]
 
