@@ -224,7 +224,7 @@ pub(crate) fn number(value: &Value) -> Option<u64> {
     value.as_str()?.trim().parse().ok()
 }
 
-/// `"4:36"` or `"1:02:03"`.
+/// `"4:36"`, `"90:00"` or `"1:02:03"`: minutes run free in `m:ss`, as live recordings do.
 pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
     let text = text.trim();
     let parts: Vec<&str> = text.split(':').collect();
@@ -238,15 +238,21 @@ pub(crate) fn parse_duration(text: &str) -> Option<Duration> {
         }
         numbers.push(part.parse::<u64>().ok()?);
     }
-    let (hours, minutes, seconds) = match numbers.as_slice() {
-        [m, s] => (0, *m, *s),
-        [h, m, s] => (*h, *m, *s),
-        _ => return None,
-    };
-    if minutes > 59 || seconds > 59 {
-        return None;
+    match numbers.as_slice() {
+        [minutes, seconds] => {
+            if *seconds > 59 {
+                return None;
+            }
+            Some(Duration::from_secs(minutes * 60 + seconds))
+        }
+        [hours, minutes, seconds] => {
+            if *minutes > 59 || *seconds > 59 {
+                return None;
+            }
+            Some(Duration::from_secs(hours * 3600 + minutes * 60 + seconds))
+        }
+        _ => None,
     }
-    Some(Duration::from_secs(hours * 3600 + minutes * 60 + seconds))
 }
 
 fn year(text: &str) -> Option<u32> {
@@ -312,6 +318,10 @@ pub(crate) fn collect<'a>(root: &'a Value, key: &str) -> Vec<&'a Value> {
 }
 
 /// The page asks the visitor to sign in instead of showing content.
+///
+/// The sign-in button also shows up in places that say nothing about the session (the menus of
+/// an anonymous page, an upsell banner…), so callers only trust it when the shelf the list
+/// reads is missing too (see [`has_library_shelf`]).
 pub(crate) fn needs_sign_in(root: &Value) -> bool {
     fn walk(value: &Value, depth: usize) -> bool {
         if depth > MAX_DEPTH {
@@ -328,6 +338,22 @@ pub(crate) fn needs_sign_in(root: &Value) -> bool {
     }
 
     walk(root, 0)
+}
+
+/// True when the page holds the shelf a library list reads, even when it lists nothing.
+///
+/// A signed-in library that happens to be empty still answers with its (empty) shelf; a
+/// signed-out page answers with a sign-in prompt instead of any shelf. `itemSectionRenderer`
+/// is not a shelf: the signed-out prompt lives in one.
+pub(crate) fn has_library_shelf(root: &Value) -> bool {
+    [
+        "musicShelfRenderer",
+        "musicPlaylistShelfRenderer",
+        "musicCarouselShelfRenderer",
+        "gridRenderer",
+    ]
+    .iter()
+    .any(|key| !collect(root, key).is_empty())
 }
 
 /// Token of the next page, in either shape the API uses.
@@ -597,8 +623,7 @@ pub(crate) fn song_from_list_item(item: &Value) -> Option<Song> {
             at(item, &["playlistItemData", "videoId"])
                 .and_then(Value::as_str)
                 .map(str::to_string)
-        })
-        .or_else(|| find_video_id(item))?;
+        })?;
 
     let meta = meta_from_columns(columns.get(1..).unwrap_or(&[]), &fixed_columns(item));
     let mut duration = meta.duration;
@@ -644,8 +669,7 @@ fn song_from_queue_item(item: &Value) -> Option<Song> {
         .get("videoId")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .or_else(|| watch_id(&nav_of(item)))
-        .or_else(|| find_video_id(item))?;
+        .or_else(|| watch_id(&nav_of(item)))?;
 
     let mut byline = run_list(item.get("longBylineText"));
     if byline.is_empty() {
@@ -1563,6 +1587,13 @@ pub(crate) fn account(root: &Value) -> Option<Account> {
     })
 }
 
+/// True when the answer holds the account menu at all, even without a signed-in account in it.
+/// A menu without an account means the session is gone; an answer without the menu means the
+/// page changed shape and is a [`crate::Error::Parse`], not a session problem.
+pub(crate) fn has_account_menu(root: &Value) -> bool {
+    !collect(root, "multiPageMenuRenderer").is_empty()
+}
+
 /// The id of a playlist just created, without the `VL` prefix.
 pub(crate) fn created_playlist_id(root: &Value) -> Result<String> {
     let id = root
@@ -1752,7 +1783,9 @@ pub(crate) fn stream_from_player(
     let expires_in = streaming
         .get("expiresInSeconds")
         .and_then(number)
-        .unwrap_or(6 * 60 * 60);
+        .unwrap_or(6 * 60 * 60)
+        // An absurd expiry would cache a dead url almost forever: a day is plenty.
+        .min(24 * 60 * 60);
 
     Ok(Stream {
         url,

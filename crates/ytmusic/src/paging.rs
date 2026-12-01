@@ -41,7 +41,14 @@ pub(crate) fn collect_pages<T>(
         pages += 1;
 
         let page = extract(&answer);
-        if paging.detect_sign_in && page.is_empty() && parse::needs_sign_in(&answer) {
+        // An empty page only means "signed out" when it asks for a session *and* the shelf
+        // the list reads is missing: a library that happens to be empty still answers with
+        // its (empty) shelf, while stray sign-in buttons show up anywhere.
+        if paging.detect_sign_in
+            && page.is_empty()
+            && parse::needs_sign_in(&answer)
+            && !parse::has_library_shelf(&answer)
+        {
             return Err(Error::SignedOut);
         }
         for item in page {
@@ -253,6 +260,26 @@ mod tests {
             NO_LIMITS,
         );
         assert!(matches!(result, Err(Error::SignedOut)));
+    }
+
+    #[test]
+    fn an_empty_library_with_a_stray_sign_in_button_is_empty_not_signed_out() {
+        // The page asks to sign in somewhere in its chrome, but its shelf is there (just with
+        // no songs): the session is fine, the library is empty.
+        let page = fixture(include_str!("../tests/fixtures/library_empty.json"));
+        assert!(parse::needs_sign_in(&page), "the trap is really there");
+        assert!(parse::has_library_shelf(&page), "the empty shelf is there");
+        assert!(parse::songs_in_page(&page).is_empty());
+        let listing = collect_pages(
+            |_| Ok(page.clone()),
+            parse::songs_in_page,
+            |song| song.video_id.clone(),
+            parse::continuation,
+            NO_LIMITS,
+        )
+        .expect("an empty library is not a session problem");
+        assert!(listing.items.is_empty());
+        assert!(!listing.truncated);
     }
 
     #[test]

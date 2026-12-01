@@ -26,6 +26,7 @@ fn fixture(name: &str) -> Value {
         "library_artists" => include_str!("../tests/fixtures/library_artists.json"),
         "history" => include_str!("../tests/fixtures/history.json"),
         "library_signed_out" => include_str!("../tests/fixtures/library_signed_out.json"),
+        "library_empty" => include_str!("../tests/fixtures/library_empty.json"),
         "playlist_long_page1" => include_str!("../tests/fixtures/playlist_long_page1.json"),
         "playlist_long_page2" => include_str!("../tests/fixtures/playlist_long_page2.json"),
         "playlist_long_page3" => include_str!("../tests/fixtures/playlist_long_page3.json"),
@@ -46,8 +47,12 @@ fn duration_text_is_read_as_seconds() {
     assert_eq!(parse_duration("1:02:03"), Some(Duration::from_secs(3723)));
     assert_eq!(parse_duration("0:07"), Some(Duration::from_secs(7)));
     assert_eq!(parse_duration(" 2:54 "), Some(Duration::from_secs(174)));
+    assert_eq!(parse_duration("90:00"), Some(Duration::from_secs(5400)));
+    assert_eq!(parse_duration("123:45"), Some(Duration::from_secs(7425)));
     assert_eq!(parse_duration("1921"), None);
     assert_eq!(parse_duration("3:99"), None);
+    assert_eq!(parse_duration("1:02:99"), None);
+    assert_eq!(parse_duration("1:99:00"), None);
     assert_eq!(parse_duration("Daft Punk"), None);
     assert_eq!(parse_duration(""), None);
 }
@@ -340,6 +345,38 @@ fn entries_without_slot_ids_are_deduplicated_by_video() {
 }
 
 #[test]
+fn a_video_id_from_a_menu_is_not_the_song_of_the_row() {
+    // The only `videoId` in the subtree belongs to a preview/menu action: it must not be
+    // attributed to the row itself.
+    let item = json!({
+        "flexColumns": [
+            { "musicResponsiveListItemFlexColumnRenderer": {
+                "text": { "runs": [{ "text": "Song Without An Id" }] }
+            } },
+            { "musicResponsiveListItemFlexColumnRenderer": {
+                "text": { "runs": [{ "text": "Some Artist" }] }
+            } }
+        ],
+        "menu": { "menuRenderer": { "items": [
+            { "menuNavigationItemRenderer": {
+                "navigationEndpoint": { "watchEndpoint": { "videoId": "menuvideo00" } }
+            } }
+        ] } }
+    });
+    assert!(song_from_list_item(&item).is_none());
+
+    let queue = json!({
+        "title": { "runs": [{ "text": "Queued Song" }] },
+        "menu": { "menuRenderer": { "items": [
+            { "menuNavigationItemRenderer": {
+                "navigationEndpoint": { "watchEndpoint": { "videoId": "menuvideo00" } }
+            } }
+        ] } }
+    });
+    assert!(song_from_queue_item(&queue).is_none());
+}
+
+#[test]
 fn a_continuation_answer_without_a_shelf_still_yields_its_songs() {
     let answer = json!({ "onResponseReceivedActions": [{
         "appendContinuationItemsAction": { "continuationItems": [
@@ -568,6 +605,24 @@ fn content_length_can_come_from_the_url() {
     assert_eq!(stream.content_length, Some(123_456));
 }
 
+#[test]
+fn an_absurd_expiry_is_capped_at_a_day() {
+    let answer = json!({
+        "playabilityStatus": {"status": "OK"},
+        "streamingData": {
+            "expiresInSeconds": 999_999_999u64,
+            "adaptiveFormats": [
+                {"itag": 140, "mimeType": "audio/mp4", "bitrate": 137_000,
+                 "url": "https://example.com/audio?itag=140"}
+            ]
+        }
+    });
+    let stream = stream_from_player(&answer, "test-agent").expect("the format plays");
+    let ttl = stream.expires_at.saturating_duration_since(Instant::now());
+    assert!(ttl <= Duration::from_secs(24 * 60 * 60), "got {ttl:?}");
+    assert!(ttl > Duration::from_secs(23 * 60 * 60), "got {ttl:?}");
+}
+
 // --- account and library ---------------------------------------------------------------------
 
 #[test]
@@ -741,8 +796,41 @@ fn a_signed_out_library_page_asks_for_a_session() {
     let root = fixture("library_signed_out");
 
     assert!(needs_sign_in(&root));
+    assert!(!has_library_shelf(&root));
     assert!(songs_in_page(&root).is_empty());
     assert!(page_items(&root).is_empty());
+}
+
+#[test]
+fn an_empty_library_has_a_shelf_but_no_songs() {
+    // Its chrome carries a stray sign-in button, so the raw scan fires: only the missing shelf
+    // tells it apart from a signed-out page.
+    let root = fixture("library_empty");
+
+    assert!(needs_sign_in(&root));
+    assert!(has_library_shelf(&root));
+    assert!(songs_in_page(&root).is_empty());
+}
+
+#[test]
+fn a_library_page_has_a_shelf_but_a_bare_answer_does_not() {
+    assert!(has_library_shelf(&fixture("library_songs")));
+    assert!(has_library_shelf(&fixture("library_playlists")));
+    assert!(!has_library_shelf(&json!({})));
+}
+
+#[test]
+fn an_answer_without_the_account_menu_is_not_a_signed_out_session() {
+    assert!(has_account_menu(&fixture("account")));
+    assert!(!has_account_menu(&json!({})));
+    // A signed-out menu is still a menu, just without an account in it.
+    let signed_out = json!({
+        "actions": [
+            { "openPopupAction": { "popup": { "multiPageMenuRenderer": { "sections": [] } } } }
+        ]
+    });
+    assert!(has_account_menu(&signed_out));
+    assert!(account(&signed_out).is_none());
 }
 
 #[test]

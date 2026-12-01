@@ -150,7 +150,8 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
         // Nothing of the browser survives the window: the session only lives where we put it.
         .with_incognito(true)
         .with_navigation_handler(move |url| {
-            log::debug!("navigation: {url}");
+            // Only the host goes to the log: the path and the query can carry login codes.
+            log::debug!("navigation: {}", navigation_host(&url));
             if url.starts_with("https://") {
                 started_in_handler.set(true);
             }
@@ -330,6 +331,15 @@ fn session_in_webview(webview: &wry::WebView) -> Option<Session> {
         cookies: header,
         saved_at: SystemTime::now(),
     })
+}
+
+/// The host of a navigation url, for the logs: the path and the query can carry login codes.
+fn navigation_host(url: &str) -> &str {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
 /// `true` when the url is YouTube Music, where the session is complete.
@@ -520,5 +530,23 @@ mod logger {
     pub fn init() {
         let _ = log::set_logger(&LOGGER);
         log::set_max_level(level().to_level_filter());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_host_is_logged() {
+        assert_eq!(
+            navigation_host("https://music.youtube.com/watch?v=abc&code=secret-code"),
+            "music.youtube.com"
+        );
+        assert_eq!(
+            navigation_host("https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fsecret"),
+            "accounts.google.com"
+        );
+        assert_eq!(navigation_host("about:blank"), "about:blank");
     }
 }

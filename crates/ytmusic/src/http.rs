@@ -648,11 +648,61 @@ pub(crate) fn strip_anti_xssi(text: &str) -> &str {
 }
 
 /// Walks the JSON looking for the anonymous visitor id, a base64url string starting with `Cg`.
+///
+/// `sw.js_data` carries the id in a positional array next to the client version (see the
+/// `sw_js_data.json` fixture), so that shape is tried first: a blind sweep in key order could pick a
+/// stray `Cg…` string from elsewhere in the document just because its key sorts first.
 pub(crate) fn find_visitor_data(value: &Value) -> Option<String> {
+    find_in_known_shape(value, is_visitor_data, is_client_version)
+        .or_else(|| sweep(value, is_visitor_data))
+}
+
+/// Looks for the `WEB_REMIX` version, a string like `1.20260101.01.00`.
+///
+/// Like [`find_visitor_data`], the array that also holds the visitor id wins over the blind
+/// sweep.
+pub(crate) fn find_client_version(value: &Value) -> Option<String> {
+    find_in_known_shape(value, is_client_version, is_visitor_data)
+        .or_else(|| sweep(value, is_client_version))
+}
+
+/// The wanted string inside an array that also holds a companion of the known shape (the
+/// visitor id travels next to the client version in `sw.js_data`). Arrays keep the document
+/// order, so the first match there is the one the endpoint really sent.
+fn find_in_known_shape(
+    value: &Value,
+    wanted: fn(&str) -> bool,
+    companion: fn(&str) -> bool,
+) -> Option<String> {
     match value {
-        Value::String(text) => is_visitor_data(text).then(|| text.to_string()),
-        Value::Array(items) => items.iter().find_map(find_visitor_data),
-        Value::Object(map) => map.values().find_map(find_visitor_data),
+        Value::Array(items) => {
+            let has_companion = items
+                .iter()
+                .filter_map(|item| item.as_str())
+                .any(companion);
+            if has_companion
+                && let Some(found) = items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .find(|text| wanted(text))
+            {
+                return Some(found.to_string());
+            }
+            items.iter().find_map(|item| find_in_known_shape(item, wanted, companion))
+        }
+        Value::Object(map) => map
+            .values()
+            .find_map(|child| find_in_known_shape(child, wanted, companion)),
+        _ => None,
+    }
+}
+
+/// Every string of the document, in key order for objects, that has the wanted shape.
+fn sweep(value: &Value, wanted: fn(&str) -> bool) -> Option<String> {
+    match value {
+        Value::String(text) => wanted(text).then(|| text.to_string()),
+        Value::Array(items) => items.iter().find_map(|item| sweep(item, wanted)),
+        Value::Object(map) => map.values().find_map(|item| sweep(item, wanted)),
         _ => None,
     }
 }
@@ -665,16 +715,6 @@ fn is_visitor_data(text: &str) -> bool {
         && text
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'%' | b'='))
-}
-
-/// Looks for the `WEB_REMIX` version, a string like `1.20260101.01.00`.
-pub(crate) fn find_client_version(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => is_client_version(text).then(|| text.to_string()),
-        Value::Array(items) => items.iter().find_map(find_client_version),
-        Value::Object(map) => map.values().find_map(find_client_version),
-        _ => None,
-    }
 }
 
 fn is_client_version(text: &str) -> bool {
@@ -757,6 +797,25 @@ mod tests {
     #[test]
     fn the_web_client_version_is_found_in_sw_js_data() {
         let data = sw_js_data();
+        assert_eq!(
+            find_client_version(&data).as_deref(),
+            Some("1.20261104.00.00")
+        );
+    }
+
+    #[test]
+    fn a_stray_id_that_sorts_first_does_not_win() {
+        // In document order the real pair comes first, but its key sorts last: a blind sweep
+        // in key order would pick the stray strings.
+        let data = json!({
+            "z": ["CgtmYWtlLXZpc2l0b3ItaWQtb25seS1mb3ItdGVzdHM", "1.20261104.00.00"],
+            "a": "CgstcmF5LXRoaW5nLWVsc2V3aGVyZS1pbi10aGUtZG9jdW1lbnQ",
+            "m": "9.99999999.99.99"
+        });
+        assert_eq!(
+            find_visitor_data(&data).as_deref(),
+            Some("CgtmYWtlLXZpc2l0b3ItaWQtb25seS1mb3ItdGVzdHM")
+        );
         assert_eq!(
             find_client_version(&data).as_deref(),
             Some("1.20261104.00.00")

@@ -161,7 +161,9 @@ pub fn resolve_at(
         match try_candidate(hub, track, candidate, prefs, cache, now) {
             Ok(resolved) => return Ok(resolved),
             Err(error) => {
-                log::debug!("provider {} could not play {}: {error}", candidate.provider, track.id);
+                // The composite id can be a local file path: log the provider and the
+                // outcome, never the song.
+                log::debug!("provider {} could not play the song: {error}", candidate.provider);
                 first_error.get_or_insert(error);
             }
         }
@@ -222,6 +224,15 @@ fn try_candidate(
     Ok(Resolved { stream, provider: candidate.provider.clone(), native_id, matched })
 }
 
+/// The code the providers compare, whatever shape it arrived in: uppercased, without
+/// whitespace or hyphens (`"us-rc1-23-00001"` and `"USRC12300001"` are the same code).
+pub(crate) fn normalize_isrc(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .flat_map(|c| c.to_uppercase())
+        .collect()
+}
+
 /// The native id of `track` inside a provider that does not own it.
 fn find_in(
     provider: &dyn Provider,
@@ -249,16 +260,20 @@ fn find_in(
         }
     };
 
-    if let Some(isrc) = track.isrc.as_deref().filter(|isrc| !isrc.trim().is_empty()) {
-        if caps.isrc_lookup {
-            match provider.find_by_isrc(isrc) {
-                Ok(Some(found)) if !found.id.is_empty() => {
+    let isrc = track.isrc.as_deref().map(normalize_isrc).unwrap_or_default();
+    if !isrc.is_empty() && caps.isrc_lookup {
+        match provider.find_by_isrc(&isrc) {
+            Ok(Some(found)) if !found.id.is_empty() => {
+                // The same code does not always mean the same recording (a reissue or a
+                // remaster may reuse it): only an automatic match counts.
+                if matching::score(track, &found).verdict == matching::Verdict::Auto {
                     cache.matches().put_found(&track.id, target, &found.id, MatchKind::Isrc);
                     return Ok((found.id, MatchKind::Isrc));
                 }
-                Ok(_) => answered = true,
-                Err(error) => note(error, &mut first_error),
+                answered = true;
             }
+            Ok(_) => answered = true,
+            Err(error) => note(error, &mut first_error),
         }
     }
 
@@ -374,8 +389,8 @@ mod tests {
     fn plan_marks_the_owner() {
         let setup = two_providers();
         let candidates = plan(&source_track(), &setup.hub.entries(), &order(&["casa", "ytm"]));
-        assert_eq!(candidates[0].owner, false);
-        assert_eq!(candidates[1].owner, true);
+        assert!(!candidates[0].owner);
+        assert!(candidates[1].owner);
     }
 
     #[test]
@@ -643,6 +658,41 @@ mod tests {
         setup.get("casa").fail("isrc", ProviderError::Network("x".into()));
         let resolved = setup.resolve(&source_track(), &order(&["casa"]), &ResolveCache::new()).unwrap();
         assert_eq!(resolved.matched, MatchKind::Metadata);
+    }
+
+    #[test]
+    fn an_isrc_with_another_recording_behind_it_is_not_accepted() {
+        // The same code on another recording (a reissue that reused it): the match must not
+        // point at the wrong song, and the metadata search still runs.
+        let setup = Setup::new(vec![
+            FakeProvider::new("ytm", full_caps()),
+            FakeProvider::new("casa", full_caps())
+                .with_tracks(vec![with_isrc(track("s9", "Clocks", "Coldplay", 307), "GBAYE0000001")]),
+        ]);
+        let error = setup.resolve(&source_track(), &order(&["casa"]), &ResolveCache::new()).unwrap_err();
+        assert_eq!(error, ProviderError::NotFound);
+        assert_eq!(setup.get("casa").calls_starting_with("isrc"), ["isrc:GBAYE0000001"]);
+        assert!(setup.get("casa").calls_starting_with("stream").is_empty());
+    }
+
+    #[test]
+    fn an_isrc_in_another_shape_still_matches() {
+        let setup = two_providers();
+        let mut lower = source_track();
+        lower.isrc = Some("gbaye-0000001".into());
+        let resolved = setup.resolve(&lower, &order(&["casa"]), &ResolveCache::new()).unwrap();
+        assert_eq!(resolved.matched, MatchKind::Isrc);
+        assert_eq!(resolved.native_id, "s1");
+        assert_eq!(setup.get("casa").calls_starting_with("isrc"), ["isrc:GBAYE0000001"]);
+    }
+
+    #[test]
+    fn isrcs_are_compared_uppercased_without_separators() {
+        assert_eq!(normalize_isrc("GBAYE0000001"), "GBAYE0000001");
+        assert_eq!(normalize_isrc("gbaye-0000001"), "GBAYE0000001");
+        assert_eq!(normalize_isrc("  us-rc1-23-00001 "), "USRC12300001");
+        assert_eq!(normalize_isrc(""), "");
+        assert_eq!(normalize_isrc("  - "), "");
     }
 
     // ------------------------------------------------------------ resolve: versions

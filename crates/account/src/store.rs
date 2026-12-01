@@ -33,7 +33,7 @@ pub const SERVICE: &str = "atic-play";
 pub const USER: &str = "youtube-music";
 
 /// How many pieces we look for when we clean the leftovers of a broken session.
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(test, not(target_os = "macos")))]
 const MAX_PARTS: usize = 32;
 
 /// The version of the format of the session.
@@ -191,14 +191,6 @@ impl Store {
             bail!("the session has no cookies");
         }
 
-        // How many pieces the old session had, to clean the leftovers later.
-        let old_parts = self
-            .read_index()
-            .ok()
-            .flatten()
-            .map(|index| index.parts)
-            .unwrap_or(0);
-
         // The pieces first and the index at the end: if a piece fails we keep the old session.
         for (number, part) in parts.iter().enumerate() {
             self.entry(&self.part_user(number + 1))?
@@ -217,10 +209,18 @@ impl Store {
             .set_password(&record)
             .context("could not write the session in the keyring")?;
 
-        // The pieces that the old session had and this one does not are not needed anymore.
-        for number in parts.len() + 1..=old_parts.min(MAX_PARTS) {
-            let _ = self.entry(&self.part_user(number))?.delete_credential();
-        }
+        // The pieces the new session does not need anymore: the index may say fewer than the
+        // broken session left behind, so the whole tail is swept.
+        let mut delete = |piece: &str| {
+            self.entry(piece)?
+                .delete_credential()
+                .map(|()| true)
+                .or_else(|err| match err {
+                    KeyringError::NoEntry => Ok(false),
+                    err => Err(anyhow!("could not write the session in the keyring: {err}")),
+                })
+        };
+        sweep_pieces(parts.len() + 1, &self.user, &mut delete)?;
 
         Ok(())
     }
@@ -228,29 +228,24 @@ impl Store {
     /// Forgets the session in the keyring.
     #[cfg(not(target_os = "macos"))]
     fn clear_keyring(&self) -> anyhow::Result<()> {
-        let parts = self
-            .read_index()
-            .ok()
-            .flatten()
-            .map(|index| index.parts)
-            .unwrap_or(0);
-
         match self.entry(&self.user)?.delete_credential() {
             Ok(()) => {}
             Err(KeyringError::NoEntry) => {}
             Err(err) => return Err(anyhow!("could not forget the session: {err}")),
         }
 
-        // The pieces of the session, and the ones a broken session may have left behind.
-        for number in 1..=parts.clamp(1, MAX_PARTS) {
-            match self.entry(&self.part_user(number))?.delete_credential() {
-                Ok(()) => {}
-                Err(KeyringError::NoEntry) => {}
-                Err(err) => return Err(anyhow!("could not forget the session: {err}")),
-            }
-        }
-
-        Ok(())
+        // The pieces of the session, and the ones a broken session may have left behind: the
+        // index may be missing or damaged, so the whole range is swept.
+        let mut delete = |piece: &str| {
+            self.entry(piece)?
+                .delete_credential()
+                .map(|()| true)
+                .or_else(|err| match err {
+                    KeyringError::NoEntry => Ok(false),
+                    err => Err(anyhow!("could not forget the session: {err}")),
+                })
+        };
+        sweep_pieces(1, &self.user, &mut delete)
     }
 
     /// The index of the session: how many pieces it has and when it was saved.
@@ -283,6 +278,25 @@ impl Store {
         Entry::new(&self.service, user)
             .map_err(|err| anyhow!("the keyring of the system is not available: {err}"))
     }
+}
+
+/// Deletes the piece credentials from `start` up to [`MAX_PARTS`], tolerating the ones that
+/// are not there. `delete` removes one piece and tells whether something was there; any other
+/// failure aborts the sweep.
+///
+/// The whole range is always swept: when the index is missing or damaged, the pieces of a
+/// half-written session would otherwise stay behind as orphans. Splitting the range from the
+/// keyring itself lets the tests below run with a fake.
+#[cfg(any(test, not(target_os = "macos")))]
+fn sweep_pieces(
+    start: usize,
+    user: &str,
+    delete: &mut dyn FnMut(&str) -> anyhow::Result<bool>,
+) -> anyhow::Result<()> {
+    for number in start.max(1)..=MAX_PARTS {
+        delete(&format!("{user}#{number}"))?;
+    }
+    Ok(())
 }
 
 /// Seconds since the epoch; times before it become zero.
@@ -463,5 +477,78 @@ mod tests {
             "unexpected path: {}",
             path.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// A fake keyring: the pieces it holds, one piece that fails instead, and every deletion
+    /// it was asked for.
+    struct FakeKeyring {
+        pieces: HashSet<String>,
+        fail_on: Option<String>,
+        deleted: Vec<String>,
+    }
+
+    impl FakeKeyring {
+        fn new(held: &[usize], user: &str) -> Self {
+            Self {
+                pieces: held.iter().map(|n| format!("{user}#{n}")).collect(),
+                fail_on: None,
+                deleted: Vec::new(),
+            }
+        }
+
+        fn delete(&mut self, piece: &str) -> anyhow::Result<bool> {
+            self.deleted.push(piece.to_string());
+            if self.fail_on.as_deref() == Some(piece) {
+                anyhow::bail!("the keyring is locked");
+            }
+            Ok(self.pieces.remove(piece))
+        }
+    }
+
+    #[test]
+    fn the_sweep_deletes_the_whole_range_and_tolerates_missing_pieces() {
+        let user = "youtube-music-test-sweep";
+        let mut keyring = FakeKeyring::new(&[1, 2, MAX_PARTS], user);
+        let mut delete = |piece: &str| keyring.delete(piece);
+        sweep_pieces(1, user, &mut delete).expect("missing pieces are tolerated");
+
+        assert!(keyring.pieces.is_empty(), "even the last piece is gone");
+        let expected: Vec<String> = (1..=MAX_PARTS).map(|n| format!("{user}#{n}")).collect();
+        assert_eq!(keyring.deleted, expected);
+    }
+
+    #[test]
+    fn the_sweep_starts_where_the_new_session_ends() {
+        let user = "youtube-music-test-tail";
+        let mut keyring = FakeKeyring::new(&[3, MAX_PARTS], user);
+        let mut delete = |piece: &str| keyring.delete(piece);
+        sweep_pieces(3, user, &mut delete).expect("missing pieces are tolerated");
+
+        assert!(keyring.pieces.is_empty());
+        assert_eq!(keyring.deleted.len(), MAX_PARTS - 2);
+        assert!(keyring.deleted.iter().all(|piece| {
+            let number: usize = piece.rsplit('#').next().unwrap().parse().unwrap();
+            number >= 3
+        }));
+    }
+
+    #[test]
+    fn a_broken_keyring_aborts_the_sweep() {
+        let user = "youtube-music-test-broken";
+        let mut keyring = FakeKeyring::new(&[1, 2, 3, 4], user);
+        keyring.fail_on = Some(format!("{user}#3"));
+        let mut delete = |piece: &str| keyring.delete(piece);
+        let error = sweep_pieces(1, user, &mut delete).expect_err("the failure aborts");
+
+        assert!(error.to_string().contains("locked"));
+        assert!(!keyring.pieces.contains(&format!("{user}#1")));
+        assert!(!keyring.pieces.contains(&format!("{user}#2")));
+        assert!(keyring.pieces.contains(&format!("{user}#4")), "it stops at the failure");
     }
 }

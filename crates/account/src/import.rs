@@ -75,8 +75,8 @@ pub fn parse_cookie_import(text: &str) -> anyhow::Result<Session> {
     let kept = cookies::filter(&parsed);
     if kept.is_empty() {
         bail!(
-            "Ninguna de las cookies es de YouTube. Copia las cookies de music.youtube.com con la \
-             sesión iniciada"
+            "Esas cookies no son de music.youtube.com. Copia las cookies de \
+             music.youtube.com con la sesión iniciada"
         );
     }
     if !cookies::has_complete_session(&kept) {
@@ -103,7 +103,10 @@ fn missing_names(kept: &[Cookie]) -> Vec<&'static str> {
             .any(|cookie| cookie.name == name && !cookie.value.is_empty())
     };
     let mut missing = Vec::new();
-    if !has(cookies::ACCOUNT_COOKIE) && !has(cookies::ACCOUNT_COOKIE_SECURE) {
+    if !has(cookies::ACCOUNT_COOKIE)
+        && !has(cookies::ACCOUNT_COOKIE_SECURE)
+        && !has(cookies::ACCOUNT_COOKIE_SECURE_1)
+    {
         missing.push(cookies::ACCOUNT_COOKIE);
     }
     missing.extend(SESSION_CHECKS.into_iter().filter(|name| !has(name)));
@@ -336,7 +339,7 @@ mod tests {
     fn only_google_cookies_are_rejected_with_a_clear_message() {
         let json = r#"[{"domain": ".google.com", "name": "SAPISID", "value": "google-copy-secret"}]"#;
         let message = parse_cookie_import(json).unwrap_err().to_string();
-        assert!(message.contains("Ninguna de las cookies es de YouTube"));
+        assert!(message.contains("no son de music.youtube.com"), "unexpected: {message}");
         assert!(!message.contains("google-copy-secret"));
     }
 
@@ -350,6 +353,20 @@ mod tests {
         assert!(message.contains("APISID"));
         assert!(!message.contains("SAPISID,"), "SAPISID is there: {message}");
         assert!(!message.contains("secret"), "a value leaked: {message}");
+    }
+
+    #[test]
+    fn the_third_sapisid_cookie_also_proves_the_account() {
+        let header = HEADER.replace("SAPISID=sapisid-secret", "__Secure-1PAPISID=sapisid-secret");
+        let kept = cookie_header_of(&header);
+        assert!(kept.starts_with("__Secure-1PAPISID=sapisid-secret"), "got: {kept}");
+
+        // And it is no longer reported as missing.
+        let message = parse_cookie_import("__Secure-1PAPISID=s; SID=s")
+            .unwrap_err()
+            .to_string();
+        assert!(!message.contains("SAPISID"), "unexpected: {message}");
+        assert!(message.contains("HSID"), "unexpected: {message}");
     }
 
     #[test]

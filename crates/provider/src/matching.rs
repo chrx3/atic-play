@@ -237,6 +237,11 @@ fn classify(folded_piece: &str) -> Piece {
         return Piece::Tags(tags);
     }
 
+    // "Original Mix" names the plain song, not another version of it.
+    if has("original") && has("mix") {
+        return Piece::Noise;
+    }
+
     let first = words[0];
     let is_credit = matches!(first, "feat" | "ft" | "featuring" | "with" | "con" | "prod" | "produced");
     let is_extra = matches!(first, "from" | "bonus" | "deluxe");
@@ -521,6 +526,14 @@ mod tests {
         assert_eq!(tags("Song (Live) [Remastered]"), [VersionTag::Live, VersionTag::Remaster]);
         assert_eq!(tags("Song (Unplugged)"), [VersionTag::Live, VersionTag::Acoustic]);
         assert!(tags("Song (Original Mix)").is_empty());
+    }
+
+    #[test]
+    fn an_original_mix_is_the_plain_song() {
+        assert_eq!(normalize_title("Song (Original Mix)").base, "song");
+        assert_eq!(normalize_title("Song - Original Mix").base, "song");
+        let plain = song("Song", "Ana", 200);
+        assert_eq!(score(&plain, &song("Song (Original Mix)", "Ana", 200)).verdict, Verdict::Auto);
     }
 
     #[test]
