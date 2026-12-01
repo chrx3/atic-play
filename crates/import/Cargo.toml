@@ -1,0 +1,15 @@
+[package]
+name = "play-import"
+description = "Import playlists and library from Spotify, and ISRC lookups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+play-provider = { path = "../provider" }
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true

@@ -5152,6 +5152,42 @@ dependencies = [
 ]
 
 [[package]]
+name = "play-external"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "play-provider",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
+name = "play-import"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "play-provider",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
+name = "play-jellyfin"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "play-provider",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
+]
+
+[[package]]
 name = "play-local"
 version = "0.1.0"
 dependencies = [
@@ -5184,6 +5220,18 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "play-scrobble"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "play-provider",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "ureq",
 ]
 
 [[package]]

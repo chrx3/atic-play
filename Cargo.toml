@@ -9,6 +9,10 @@ members = [
     "crates/provider",
     "crates/local",
     "crates/subsonic",
+    "crates/jellyfin",
+    "crates/scrobble",
+    "crates/import",
+    "crates/external",
 ]
 
 [workspace.package]
