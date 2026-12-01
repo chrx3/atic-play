@@ -10,15 +10,19 @@
 mod fake;
 mod ytmusic;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use play_external::ExternalHost;
+use play_jellyfin::JellyfinProvider;
 use play_local::{LocalConfig, LocalLibrary};
 use play_provider::{
     Capabilities, Hub, Prefs, Provider, ProviderError, ProviderInfo, ProviderStatus, Track,
 };
 use play_subsonic::SubsonicProvider;
 
-use crate::sources::{self, GainChoice, KIND_LOCAL, KIND_SUBSONIC, SourceConfig, SourceSettings};
+use crate::sources::{
+    self, GainChoice, KIND_EXTERNAL, KIND_JELLYFIN, KIND_LOCAL, KIND_SUBSONIC, SourceConfig, SourceSettings,
+};
 
 pub use fake::FakeSource;
 #[cfg(test)]
@@ -78,12 +82,14 @@ pub fn anonymous_ytm(language: &str, region: &str) -> Arc<dyn Provider> {
 pub struct Built {
     pub provider: Arc<dyn Provider>,
     pub subsonic: Option<Arc<SubsonicProvider>>,
+    pub jellyfin: Option<Arc<JellyfinProvider>>,
+    pub external: Option<Arc<play_external::ExternalProvider>>,
     pub local: Option<Arc<LocalLibrary>>,
 }
 
 impl Built {
     fn plain(provider: Arc<dyn Provider>) -> Self {
-        Self { provider, subsonic: None, local: None }
+        Self { provider, subsonic: None, jellyfin: None, external: None, local: None }
     }
 }
 
@@ -119,9 +125,23 @@ impl Provider for UnusableSource {
     }
 }
 
-/// Makes the provider of a source from what is kept. Blocking: it reads the keyring (Subsonic) or
-/// the index file (local), so it runs on a background thread. A missing secret is a signed-out
-/// source, not an error; neither the secret nor the error text of the keyring is logged.
+/// The host of the external adapters, owned once per run. The adapters folder, their private
+/// data and the consent file all live next to the settings (see [`crate::settings`]).
+pub fn external_host() -> &'static ExternalHost {
+    static HOST: OnceLock<ExternalHost> = OnceLock::new();
+    HOST.get_or_init(|| {
+        ExternalHost::new(
+            &crate::settings::external_adapters_dir(),
+            &crate::settings::external_data_dir(),
+            &crate::settings::external_consent_path(),
+        )
+    })
+}
+
+/// Makes the provider of a source from what is kept. Blocking: it reads the keyring (Subsonic,
+/// Jellyfin) or the index file (local), or shakes hands with an adapter (external), so it runs on
+/// a background thread. A missing secret is a signed-out source, not an error; neither the secret
+/// nor the error text of the keyring is logged.
 pub fn build_source(config: &SourceConfig, gain: GainChoice) -> Built {
     match &config.settings {
         SourceSettings::Subsonic(kept) => {
@@ -143,6 +163,8 @@ pub fn build_source(config: &SourceConfig, gain: GainChoice) -> Built {
                     Built {
                         provider: provider.clone(),
                         subsonic: Some(provider),
+                        jellyfin: None,
+                        external: None,
                         local: None,
                     }
                 }
@@ -152,14 +174,119 @@ pub fn build_source(config: &SourceConfig, gain: GainChoice) -> Built {
                 }
             }
         }
+        SourceSettings::Jellyfin(kept) => {
+            let secret = match play_account::load_provider_secret(&config.id) {
+                Ok(Some(secret)) => secret,
+                Ok(None) => {
+                    log::info!("source {}: no secret saved yet", config.id);
+                    return unusable(config, KIND_JELLYFIN, ProviderStatus::SignedOut);
+                }
+                Err(_) => {
+                    log::warn!("source {}: the keyring could not be read", config.id);
+                    return unusable(config, KIND_JELLYFIN, ProviderStatus::Unavailable);
+                }
+            };
+            let jellyfin_config = sources::jellyfin_config(&config.id, kept, secret.expose());
+            match JellyfinProvider::new(&config.id, &config.name, jellyfin_config) {
+                Ok(provider) => {
+                    let provider = Arc::new(provider);
+                    Built {
+                        provider: provider.clone(),
+                        subsonic: None,
+                        jellyfin: Some(provider),
+                        external: None,
+                        local: None,
+                    }
+                }
+                Err(error) => {
+                    log::warn!("source {}: could not start ({error})", config.id);
+                    unusable(config, KIND_JELLYFIN, ProviderStatus::Unavailable)
+                }
+            }
+        }
+        SourceSettings::External(_) => build_external_source(config, external_host()),
         SourceSettings::Local(kept) => {
             let mut local = LocalConfig::new(kept.paths(), crate::settings::local_index_path(&config.id));
             local.provider_id = config.id.clone();
             local.name = config.name.clone();
             local.gain_mode = gain.local();
             let library = Arc::new(LocalLibrary::open(local));
-            Built { provider: library.clone(), subsonic: None, local: Some(library) }
+            Built { provider: library.clone(), subsonic: None, jellyfin: None, external: None, local: Some(library) }
         }
+    }
+}
+
+/// Makes the provider of an approved external adapter. Anything but an approval that covers the
+/// manifest and hash of right now is a source that cannot be used yet — never a start: the rule
+/// lives in [`sources::may_start_adapter`] and is tested there.
+pub fn build_external_source(config: &SourceConfig, host: &ExternalHost) -> Built {
+    let summary = external_summary_of(host, &config.id);
+    if !sources::may_start_adapter(&summary) {
+        if summary.hash_changed {
+            log::info!("source {}: the adapter changed since the approval", config.id);
+        }
+        let status = match sources::ExternalState::of(&summary) {
+            sources::ExternalState::Invalid(_) => ProviderStatus::Unavailable,
+            _ => ProviderStatus::SignedOut,
+        };
+        return unusable(config, KIND_EXTERNAL, status);
+    }
+    match host.activate(&config.id) {
+        Ok(provider) => Built {
+            provider: provider.clone(),
+            subsonic: None,
+            jellyfin: None,
+            external: Some(provider),
+            local: None,
+        },
+        Err(error) => {
+            // `activate` only runs an approved adapter; a stale approval is revoked there.
+            log::warn!("source {}: the adapter could not start ({})", config.id, error.log_detail());
+            let status = match error {
+                play_external::ExternalError::ConsentRequired | play_external::ExternalError::HashChanged => {
+                    ProviderStatus::SignedOut
+                }
+                _ => ProviderStatus::Unavailable,
+            };
+            unusable(config, KIND_EXTERNAL, status)
+        }
+    }
+}
+
+/// What the sheet knows about one adapter of the host, for [`sources::ExternalState`].
+pub fn external_summary_of(host: &ExternalHost, id: &str) -> sources::ExternalSummary {
+    let discovered = host.discover().into_iter().find(|adapter| adapter.manifest.provider_id == id);
+    let Some(discovered) = discovered else {
+        return sources::ExternalSummary {
+            id: id.to_string(),
+            problem: Some("el adaptador ya no está en la carpeta".to_string()),
+            ..sources::ExternalSummary::default()
+        };
+    };
+    let active = host.is_active(id);
+    let (running, disabled, crashed) = host
+        .active_provider(id)
+        .map(|provider| {
+            use play_external::SupervisorState;
+            match provider.supervisor_state() {
+                SupervisorState::Running => (true, false, false),
+                SupervisorState::Disabled => (false, true, false),
+                SupervisorState::Crashed => (false, false, true),
+                SupervisorState::Idle => (false, false, false),
+            }
+        })
+        .unwrap_or((false, false, false));
+    sources::ExternalSummary {
+        id: id.to_string(),
+        name: discovered.manifest.name.clone(),
+        version: discovered.manifest.version.clone(),
+        approved: discovered.approved,
+        active,
+        running,
+        disabled,
+        crashed,
+        hash_changed: discovered.hash_changed,
+        problem: discovered.problem,
     }
 }
 
@@ -634,6 +761,26 @@ mod tests {
         assert_eq!(first_with(&hub, |caps| caps.library), Err(ProviderError::Unsupported));
         assert!(account_provider(&hub).is_none());
         assert_eq!(hub.home("casa"), Err(ProviderError::Unsupported));
+    }
+
+    #[test]
+    fn a_jellyfin_source_builds_without_a_secret_as_signed_out() {
+        let config = SourceConfig {
+            id: "jelly-prueba".into(),
+            name: "Jelly".into(),
+            settings: SourceSettings::Jellyfin(sources::JellyfinSettings {
+                base_url: "https://jelly.example.org".into(),
+                username: "ana".into(),
+                ..sources::JellyfinSettings::default()
+            }),
+        };
+        // The keyring has no secret for this id in the tests: the source stays in the hub with
+        // no capabilities, so no page picks it.
+        let built = build_source(&config, GainChoice::Track);
+        let info = built.provider.info();
+        assert_eq!((info.id.as_str(), info.kind.as_str()), ("jelly-prueba", KIND_JELLYFIN));
+        assert!(!info.capabilities.catalog);
+        assert!(built.jellyfin.is_none() && built.subsonic.is_none());
     }
 
     #[test]
