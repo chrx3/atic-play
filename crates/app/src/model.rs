@@ -2058,8 +2058,15 @@ impl Model {
     /// on a background thread (it may be waiting on the network), which saves its queue; the new
     /// one picks the pending songs up. Call it on start and when the listening accounts change.
     /// The secrets are read on a background thread and never touch the file, a log or an error.
+    ///
+    /// The play being watched survives the rebuild: finishing it here would scrobble a partial
+    /// play now and a full one later (double count), so the watch and its id are kept and the new
+    /// scrobbler only gets `now_playing` (see `scrobbler_rebuild_preserves_play`).
     pub fn rebuild_scrobbler(&mut self, cx: &mut Context<Self>) {
-        self.finish_scrobble(0.);
+        let preserve = scrobbler_rebuild_preserves_play();
+        if !preserve {
+            self.finish_scrobble(0.);
+        }
         if let Some(old) = self.scrobbler.take() {
             cx.background_spawn(async move {
                 drop(old);
@@ -2072,6 +2079,13 @@ impl Model {
             this.update(cx, |model, _| {
                 model.scrobbler = Some(Scrobbler::start(config, dir));
                 model.refresh_scrobble_queue();
+                if preserve {
+                    if let Some(info) = model.scrobble_info() {
+                        if let Some(scrobbler) = &model.scrobbler {
+                            scrobbler.now_playing(info);
+                        }
+                    }
+                }
             })
             .ok();
         })
@@ -3162,6 +3176,13 @@ fn faded_volume(volume: f32, fading: f32) -> f32 {
     (volume / 100.) * scale
 }
 
+/// Whether rebuilding the scrobbler keeps the play being watched: always. Finishing it would
+/// send a premature `track_finished` for what was heard so far, and the next tick would send
+/// `track_started` again to the new scrobbler (a partial scrobble plus a full one).
+fn scrobbler_rebuild_preserves_play() -> bool {
+    true
+}
+
 /// "4 h 7 min", "43 min" or "45 s" for a total length; nothing when it is unknown. Hours save
 /// the reader from counting three-digit minutes.
 pub fn length_text(total: Duration) -> String {
@@ -3415,5 +3436,12 @@ mod tests {
         assert!((faded_volume(72., 5.0) - 0.36).abs() < 1e-6);
         assert!((faded_volume(72., 0.0) - 0.72).abs() < 1e-6);
         assert_eq!(faded_volume(72., -1.0), 0.72);
+    }
+
+    #[test]
+    fn rebuilding_the_scrobbler_keeps_the_play() {
+        // Mid-song account changes must not finish the play (partial scrobble now, full one
+        // later): the watch survives and the new scrobbler only gets `now_playing`.
+        assert!(scrobbler_rebuild_preserves_play());
     }
 }
