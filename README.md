@@ -37,7 +37,7 @@ crates y ningún código de otros reproductores.
 | `crates/account` (`play-account`) | Sesión de Google (almacén del sistema y ventana de login `atic-play-login`). |
 | `crates/provider` (`play-provider`) | Contrato de proveedor de música, `Hub` con ids compuestos (`proveedor:id`), resolución de audio con respaldo entre proveedores, emparejamiento por ISRC o metadatos y preferencias de calidad. |
 | `crates/subsonic` (`play-subsonic`) | Proveedor Subsonic / OpenSubsonic (Navidrome, Airsonic). |
-| `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas y suena desde el disco. |
+| `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas, suena desde el disco y puede vigilarlas (`LocalLibrary::watch`, con `notify`) para reescanear solas al cambiar. |
 | `crates/app` (`atic-play`) | La app GPUI: riel, páginas, cola, letra, panel de medios, ajustes. Hoy usa YouTube Music como único proveedor del `Hub`. |
 
 ## Requisitos
@@ -119,11 +119,14 @@ tocar el mouse:
 - `ATIC_PLAY_PLAY=1`: empieza a sonar al abrir uno de esos estados.
 - `ATIC_PLAY_THEME=light|dark` y `ATIC_PLAY_SIZE=<ancho>x<alto>`.
 - `ATIC_PLAY_SOURCE=fake` para datos de prueba; `ATIC_PLAY_ANONYMOUS=1` para no usar la sesión.
-- `ATIC_PLAY_LYRICS_DEMO=1|long|plain`: con `ATIC_PLAY_OPEN=lyrics`, la letra sale de una prueba y no
+- `ATIC_PLAY_LYRICS_DEMO=1|long|longtitle|plain`: con `ATIC_PLAY_OPEN=lyrics`, la letra sale de una prueba y no
   de LRCLIB, y un reloj simulado la reproduce en bucle (sin red y sin sonido): `1` es la fixture
   `sample.lrc` de `play-lyrics`, `long` una canción más larga (intro, estrofas, un renglón que se
-  parte y un tramo instrumental) y `plain` texto sin tiempos. `ATIC_PLAY_LYRICS_AT=<segundos>` elige
+  parte y un tramo instrumental), `longtitle` lo mismo con una canción de título, artista y álbum larguísimos y
+  una insignia de calidad (para ver cómo caben los textos) y `plain` texto sin tiempos. `ATIC_PLAY_LYRICS_AT=<segundos>` elige
   dónde empieza y `ATIC_PLAY_LYRICS_PAUSED=1` la deja en pausa.
+- `ATIC_PLAY_SEED_COLOR=#rrggbb`: el color del que sale el tema, sea cual sea la portada, para ver la app con
+  una portada verde, roja o azul (en claro y oscuro con `ATIC_PLAY_THEME`).
 - `ATIC_PLAY_SLOW=<factor>` (2 a 20): todas las animaciones van esas veces más lentas, para mirar los
   cuadros intermedios. `M3_REDUCED=1` fuerza «Reducir movimiento».
 - `ATIC_PLAY_DISPLAY=<n>|primary`: en qué monitor se abre la ventana (`n` desde 0, en el orden del

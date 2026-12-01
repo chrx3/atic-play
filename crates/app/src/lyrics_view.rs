@@ -203,15 +203,59 @@ pub fn dot_fill(progress: f32, dot: usize) -> f32 {
     (progress * 3. - dot as f32).clamp(0., 1.)
 }
 
-/// How far ahead of the clock the lyrics run (seconds). A line has to be lit when it is heard,
-/// but the clock counts what the device has taken, not what has come out of the speakers, it
-/// reaches the screen up to a tick late, and a line takes a moment to light up. Apple Music
-/// leads the voice by about this much too.
-pub const LEAD_SECS: f32 = 0.35;
+/// How far ahead of the clock the lyrics run by default (milliseconds). A line has to be lit when
+/// it is heard, but the clock counts what the device has taken, not what has come out of the
+/// speakers, it reaches the screen up to a tick late, and a line takes a moment to light up.
+/// Apple Music leads the voice by about this much too. Bluetooth adds 100 to 250 ms of its own,
+/// so the user can change it (`settings::lyrics_offset_ms`).
+pub const DEFAULT_OFFSET_MS: i32 = 350;
+/// The lowest and highest offset the user can ask for (milliseconds).
+pub const OFFSET_MIN_MS: i32 = -500;
+pub const OFFSET_MAX_MS: i32 = 1000;
+/// What one press of the nudge buttons (and one stop of the slider) moves the offset.
+pub const OFFSET_STEP_MS: i32 = 50;
 
-/// The position the lyrics follow for a position of the clock: a little ahead of it.
-pub fn lyrics_time(position: f32) -> f32 {
-    position + LEAD_SECS
+/// An offset as the settings or the slider may hand it over, made valid: a multiple of the step
+/// inside the range. Anything that is not a number is the default.
+pub fn sanitize_offset_ms(value: f64) -> i32 {
+    if !value.is_finite() {
+        return DEFAULT_OFFSET_MS;
+    }
+    let steps = (value / f64::from(OFFSET_STEP_MS)).round();
+    let ms = (steps * f64::from(OFFSET_STEP_MS)).clamp(f64::from(OFFSET_MIN_MS), f64::from(OFFSET_MAX_MS));
+    ms as i32
+}
+
+/// The offset after `steps` presses of the nudge buttons (negative goes earlier).
+pub fn nudge_offset_ms(current: i32, steps: i32) -> i32 {
+    sanitize_offset_ms(f64::from(current) + f64::from(steps) * f64::from(OFFSET_STEP_MS))
+}
+
+/// The offset in seconds, as the clock counts.
+pub fn offset_secs(offset_ms: i32) -> f32 {
+    offset_ms as f32 / 1000.
+}
+
+/// "+0,35 s": the offset as the user reads it, with the sign and a decimal comma.
+pub fn offset_text(offset_ms: i32) -> String {
+    let sign = match offset_ms {
+        0 => "",
+        ms if ms > 0 => "+",
+        _ => "\u{2212}",
+    };
+    format!("{sign}{:.2} s", offset_ms.abs() as f32 / 1000.).replace('.', ",")
+}
+
+/// The position the lyrics follow for a position of the clock: a little ahead of it, or behind.
+pub fn lyrics_time(position: f32, offset_ms: i32) -> f32 {
+    position + offset_secs(offset_ms)
+}
+
+/// The position the lyrics follow right now. While the user holds the seek bar it is the one
+/// under the mouse, as it is (the clock is not there yet, and carrying it between readings would
+/// only make the lines lag behind the hand); otherwise it is the song's, carried between readings.
+pub fn followed_position(carried: f32, dragged: Option<f32>, offset_ms: i32) -> f32 {
+    lyrics_time(dragged.unwrap_or(carried), offset_ms)
 }
 
 /// The song's position between two readings of the clock, which comes a bit more than ten times
@@ -234,6 +278,34 @@ pub fn breath(position: f32, dot: usize) -> f32 {
 
 /// Seconds of one breath.
 const BREATH_PERIOD: f32 = 2.4;
+
+/// How many times a second what the song's position paints (the fill of the words, the breath of
+/// the dots) is allowed to change. More than this is not seen: the fill moves a few percent of
+/// the brightness between two steps.
+pub const PAINT_HZ: f32 = 30.;
+
+/// A position in seconds, brought down to the last step of `hz` steps a second.
+pub fn quantize_time(position: f32, hz: f32) -> f32 {
+    (position * hz).floor() / hz
+}
+
+/// Seconds until the next step of `hz` steps a second, never less than a few milliseconds so a
+/// timer set from it always lands in the next step.
+pub fn until_next_step(position: f32, hz: f32) -> f32 {
+    let step = 1. / hz;
+    (step - (position - quantize_time(position, hz))).clamp(0.004, step)
+}
+
+/// Whether what the active row paints still changes by itself while the song plays: the words of
+/// a line until it is all lit, and the dots of a break for as long as it lasts. When it does not,
+/// the screen has no reason to draw again until something else happens.
+pub fn paints_by_itself(rows: &[Row], active: Option<usize>, position: f32) -> bool {
+    match active.and_then(|active| rows.get(active)) {
+        Some(row) if row.kind == Kind::Gap => true,
+        Some(row) => !row.words.is_empty() && row_progress(row, position) < 1.,
+        None => false,
+    }
+}
 
 // ------------------------------------------------------------------ type and layout
 
@@ -385,6 +457,50 @@ const SETTLE: f32 = 0.8;
 /// Seconds without scrolling after which the panel goes back to the song.
 pub const BROWSE_IDLE: f32 = 3.;
 
+/// A spring for jumps the eye cannot follow row by row: the lyrics are settled in about 0.2 s.
+pub const QUICK: Spring = Spring {
+    stiffness: 1100.,
+    damping_ratio: 1.,
+};
+/// Where a quick transition is over (and dropped): [`QUICK`] is within a fraction of a pixel.
+const QUICK_SETTLE: f32 = 0.35;
+/// The active row may move this many rows and still get the full transition (the spring and the
+/// stagger are made for the song going on, one row at a time).
+pub const FULL_TRAVEL_ROWS: usize = 2;
+/// Past this many rows the new place is taken at once: a trip that long is a blur, not a motion.
+pub const DIRECT_TRAVEL_ROWS: usize = 8;
+
+/// How a change of the active row gets there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Travel {
+    /// The calm spring with the rows below starting one after the other.
+    Full,
+    /// A short spring, all the rows together: for a few rows at once, or a hand on the seek bar,
+    /// which changes the row again before a calm spring would have gone anywhere.
+    Quick,
+    /// No trip.
+    Direct,
+}
+
+/// How to travel when the active row moves `rows_moved` rows. While `seeking` (the user holds the
+/// seek bar) it is never the calm one: the target changes every few frames and a spring that
+/// starts from rest each time would crawl behind the hand.
+pub fn travel_for(rows_moved: usize, seeking: bool) -> Travel {
+    if rows_moved > DIRECT_TRAVEL_ROWS {
+        Travel::Direct
+    } else if seeking || rows_moved > FULL_TRAVEL_ROWS {
+        Travel::Quick
+    } else {
+        Travel::Full
+    }
+}
+
+/// How many rows apart two active rows are (a missing one counts as the place before the first).
+pub fn rows_between(from: Option<usize>, to: Option<usize>) -> usize {
+    let place = |row: Option<usize>| row.map_or(0, |row| row + 1);
+    place(from).abs_diff(place(to))
+}
+
 /// How long row `index` waits before it starts moving, in seconds.
 pub fn stagger_delay(index: usize, anchor: usize) -> f32 {
     STAGGER * index.saturating_sub(anchor).min(STAGGER_STEPS) as f32
@@ -428,33 +544,60 @@ impl Shown {
     }
 }
 
+/// How a transition moves: its spring, whether the rows below wait their turn, and when it is
+/// over.
+#[derive(Clone, Copy, Debug)]
+struct Style {
+    spring: Spring,
+    stagger: bool,
+    settle: f32,
+}
+
+impl Style {
+    const FULL: Style = Style {
+        spring: CALM,
+        stagger: true,
+        settle: SETTLE,
+    };
+    const FULL_TOGETHER: Style = Style {
+        spring: CALM,
+        stagger: false,
+        settle: SETTLE,
+    };
+    const QUICK: Style = Style {
+        spring: QUICK,
+        stagger: false,
+        settle: QUICK_SETTLE,
+    };
+}
+
 #[derive(Clone, Debug)]
 struct Transition {
     started: f32,
     /// The row the stagger is counted from.
     anchor: usize,
-    stagger: bool,
+    style: Style,
     /// For every row, how far it was from where it now belongs when the transition began.
     residuals: Vec<Shown>,
 }
 
 impl Transition {
     fn left(&self, index: usize, now: f32) -> f32 {
-        let delay = if self.stagger {
+        let delay = if self.style.stagger {
             stagger_delay(index, self.anchor)
         } else {
             0.
         };
-        1. - progress(CALM, now - self.started, delay)
+        1. - progress(self.style.spring, now - self.started, delay)
     }
 
     fn is_over(&self, now: f32) -> bool {
-        let wait = if self.stagger {
+        let wait = if self.style.stagger {
             STAGGER * STAGGER_STEPS as f32
         } else {
             0.
         };
-        now - self.started >= wait + SETTLE
+        now - self.started >= wait + self.style.settle
     }
 }
 
@@ -477,6 +620,8 @@ pub struct Flow {
     viewport: f32,
     /// Whether the active row has been set once: the first one is a placement, not a change.
     placed: bool,
+    /// The user holds the seek bar: the rows follow the hand and take the quick way.
+    seeking: bool,
 }
 
 impl Flow {
@@ -490,7 +635,13 @@ impl Flow {
             anchor_y: 0.,
             viewport: 0.,
             placed: false,
+            seeking: false,
         }
+    }
+
+    /// Tells the flow whether the seek bar is being dragged.
+    pub fn set_seeking(&mut self, seeking: bool) {
+        self.seeking = seeking;
     }
 
     pub fn rows(&self) -> &[Row] {
@@ -578,7 +729,7 @@ impl Flow {
 
     /// Starts a transition that begins where the rows are now and ends at their new targets.
     /// `change` moves the state; whatever it leaves is where the rows are heading.
-    fn retarget(&mut self, now: f32, stagger: bool, change: impl FnOnce(&mut Self)) {
+    fn retarget(&mut self, now: f32, style: Style, change: impl FnOnce(&mut Self)) {
         let before: Vec<Shown> = (0..self.rows.len()).map(|index| self.shown(index, now)).collect();
         change(self);
         let residuals = before
@@ -589,13 +740,14 @@ impl Flow {
         self.transition = Some(Transition {
             started: now,
             anchor: self.anchor_row(),
-            stagger,
+            style,
             residuals,
         });
     }
 
     /// The row being sung changed (or was found for the first time). Returns whether it did.
-    /// With `animate` off, everything lands at once.
+    /// With `animate` off, everything lands at once; with it on, how far the row moved says how
+    /// (see [`travel_for`]).
     pub fn set_active(&mut self, active: Option<usize>, now: f32, animate: bool) -> bool {
         if self.placed && active == self.active {
             return false;
@@ -612,7 +764,14 @@ impl Flow {
             self.active = active;
             return true;
         }
-        self.retarget(now, true, |flow| flow.active = active);
+        match travel_for(rows_between(self.active, active), self.seeking) {
+            Travel::Direct => {
+                self.active = active;
+                self.transition = None;
+            }
+            Travel::Quick => self.retarget(now, Style::QUICK, |flow| flow.active = active),
+            Travel::Full => self.retarget(now, Style::FULL, |flow| flow.active = active),
+        }
         true
     }
 
@@ -640,7 +799,7 @@ impl Flow {
 
     fn retarget_with_mode(&mut self, now: f32, animate: bool, mode: Mode) {
         if animate {
-            self.retarget(now, false, |flow| flow.mode = mode);
+            self.retarget(now, Style::FULL_TOGETHER, |flow| flow.mode = mode);
         } else {
             self.mode = mode;
             self.transition = None;
@@ -674,11 +833,26 @@ impl Flow {
             return;
         }
         if animate {
-            self.retarget(now, true, |flow| flow.mode = Mode::Follow);
+            // Coming back from far away is a quick trip, the way it is for a jump of the song:
+            // a calm spring with a stagger would take the whole second to cross dozens of rows.
+            let style = match travel_for(self.rows_away(now), false) {
+                Travel::Full => Style::FULL,
+                Travel::Quick | Travel::Direct => Style::QUICK,
+            };
+            self.retarget(now, style, |flow| flow.mode = Mode::Follow);
         } else {
             self.mode = Mode::Follow;
             self.transition = None;
         }
+    }
+
+    /// How many rows (at the average pitch) the content is from where following the song would
+    /// have it.
+    fn rows_away(&self, now: f32) -> usize {
+        let here = self.shown(self.anchor_row_checked(), now).scroll;
+        let there = scroll_for(&self.metrics, self.anchor_row(), self.anchor_y);
+        let pitch = (self.metrics.credit_top / self.rows.len().max(1) as f32).max(1.);
+        ((here - there).abs() / pitch).round() as usize
     }
 
     /// Drops a transition that is over. Call it once per frame, before drawing.
@@ -887,11 +1061,111 @@ mod tests {
     fn the_lyrics_run_a_little_ahead_of_the_clock() {
         // Row 0 is the intro gap, row 1 the first line, which starts at 5 s.
         let rows = build_rows(&[line(5., "one"), line(10., "two")]);
+        let lead = offset_secs(DEFAULT_OFFSET_MS);
         // Just before the line starts by the clock, the lyrics already show it...
-        assert_eq!(active_row(&rows, lyrics_time(5. - LEAD_SECS + 0.01)), Some(1));
+        assert_eq!(active_row(&rows, lyrics_time(5. - lead + 0.01, DEFAULT_OFFSET_MS)), Some(1));
         // ...but not earlier than the lead.
-        assert_eq!(active_row(&rows, lyrics_time(5. - LEAD_SECS - 0.01)), Some(0));
-        assert!(LEAD_SECS > 0. && LEAD_SECS < 1.);
+        assert_eq!(active_row(&rows, lyrics_time(5. - lead - 0.01, DEFAULT_OFFSET_MS)), Some(0));
+        assert!(lead > 0. && lead < 1.);
+    }
+
+    #[test]
+    fn the_offset_is_made_valid_and_moves_in_steps() {
+        assert_eq!(sanitize_offset_ms(350.), 350);
+        // Between two steps it goes to the nearest one.
+        assert_eq!(sanitize_offset_ms(374.), 350);
+        assert_eq!(sanitize_offset_ms(376.), 400);
+        assert_eq!(sanitize_offset_ms(-26.), -50);
+        // Out of the range it stops at the ends; what is not a number is the default.
+        assert_eq!(sanitize_offset_ms(-9_000.), OFFSET_MIN_MS);
+        assert_eq!(sanitize_offset_ms(9_000.), OFFSET_MAX_MS);
+        assert_eq!(sanitize_offset_ms(f64::NAN), DEFAULT_OFFSET_MS);
+        assert_eq!(sanitize_offset_ms(f64::INFINITY), DEFAULT_OFFSET_MS);
+        // The default and the ends are themselves valid steps.
+        for ms in [DEFAULT_OFFSET_MS, OFFSET_MIN_MS, OFFSET_MAX_MS, 0] {
+            assert_eq!(sanitize_offset_ms(f64::from(ms)), ms);
+            assert_eq!(ms % OFFSET_STEP_MS, 0);
+        }
+    }
+
+    #[test]
+    fn the_nudge_buttons_move_one_step_and_stop_at_the_ends() {
+        assert_eq!(nudge_offset_ms(350, 1), 400);
+        assert_eq!(nudge_offset_ms(350, -1), 300);
+        assert_eq!(nudge_offset_ms(0, -1), -50);
+        assert_eq!(nudge_offset_ms(OFFSET_MAX_MS, 1), OFFSET_MAX_MS);
+        assert_eq!(nudge_offset_ms(OFFSET_MIN_MS, -1), OFFSET_MIN_MS);
+        assert_eq!(nudge_offset_ms(-450, -3), OFFSET_MIN_MS);
+        assert_eq!(nudge_offset_ms(350, 0), 350);
+    }
+
+    #[test]
+    fn the_offset_is_read_in_seconds_and_in_words() {
+        assert!((offset_secs(350) - 0.35).abs() < 1e-6);
+        assert!((offset_secs(-500) + 0.5).abs() < 1e-6);
+        assert_eq!(offset_secs(0), 0.);
+        assert_eq!(offset_text(350), "+0,35 s");
+        assert_eq!(offset_text(50), "+0,05 s");
+        assert_eq!(offset_text(1000), "+1,00 s");
+        assert_eq!(offset_text(0), "0,00 s");
+        assert_eq!(offset_text(-150), "\u{2212}0,15 s");
+        assert!((lyrics_time(10., -500) - 9.5).abs() < 1e-6);
+        assert!((lyrics_time(10., 0) - 10.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn held_on_the_seek_bar_the_lyrics_follow_the_hand() {
+        // The clock still says 10 s, the hand is at 95 s: the lyrics are at the hand (plus the
+        // offset), not at the clock.
+        assert!((followed_position(10., Some(95.), 350) - 95.35).abs() < 1e-4);
+        assert!((followed_position(10., None, 350) - 10.35).abs() < 1e-4);
+        assert!((followed_position(10., Some(0.), -500) + 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_travel_depends_on_how_far_the_active_row_moved() {
+        // The song going on: one row, the calm way.
+        assert_eq!(travel_for(1, false), Travel::Full);
+        assert_eq!(travel_for(FULL_TRAVEL_ROWS, false), Travel::Full);
+        // A few rows: quick, together.
+        assert_eq!(travel_for(FULL_TRAVEL_ROWS + 1, false), Travel::Quick);
+        assert_eq!(travel_for(DIRECT_TRAVEL_ROWS, false), Travel::Quick);
+        // A trip nobody can follow: no trip.
+        assert_eq!(travel_for(DIRECT_TRAVEL_ROWS + 1, false), Travel::Direct);
+        assert_eq!(travel_for(40, true), Travel::Direct);
+        // With a hand on the seek bar even one row is quick.
+        assert_eq!(travel_for(1, true), Travel::Quick);
+        assert_eq!(rows_between(Some(3), Some(7)), 4);
+        assert_eq!(rows_between(Some(7), Some(3)), 4);
+        assert_eq!(rows_between(None, Some(2)), 3);
+        assert_eq!(rows_between(Some(2), None), 3);
+        assert_eq!(rows_between(None, None), 0);
+    }
+
+    #[test]
+    fn what_paints_by_itself_is_the_active_line_until_it_is_lit_and_the_dots() {
+        let rows = build_rows(&[line(0., "one two three"), line(1., ""), line(11., "later")]);
+        // Rows: the line (0 to 1 s, the pause marks its end), the dots (1 to 11), the last line.
+        assert_eq!(rows[1].kind, Kind::Gap);
+        assert!(paints_by_itself(&rows, Some(0), 0.5), "the words are filling");
+        assert!(!paints_by_itself(&rows, Some(0), 1.5), "the line is all lit");
+        assert!(paints_by_itself(&rows, Some(1), 5.), "the dots breathe");
+        assert!(!paints_by_itself(&rows, None, 0.), "nothing sung yet");
+        assert!(!paints_by_itself(&rows, Some(99), 0.));
+    }
+
+    #[test]
+    fn the_paint_steps_are_a_thirtieth_of_a_second() {
+        assert_eq!(quantize_time(1.0, 30.), 1.0);
+        assert!((quantize_time(1.02, 30.) - 1. - 0.).abs() < 1e-5, "inside the step it stays");
+        assert!((quantize_time(1.04, 30.) - 31. / 30.).abs() < 1e-5);
+        let wait = until_next_step(1.02, 30.);
+        assert!(wait > 0.004 && wait <= 1. / 30.);
+        // A timer set for it lands in the next step.
+        assert!(quantize_time(1.02 + wait + 0.0005, 30.) > quantize_time(1.02, 30.));
+        // On the edge it waits a whole step (and never a zero that would spin).
+        assert!(until_next_step(1.0, 30.) > 0.03);
+        assert!(until_next_step(1. + 1. / 30. - 1e-6, 30.) >= 0.004);
     }
 
     #[test]
@@ -1125,6 +1399,95 @@ mod tests {
     }
 
     #[test]
+    fn a_jump_of_many_rows_is_placed_at_once() {
+        let mut flow = flow(40);
+        flow.set_active(Some(2), 0., true);
+        assert!(flow.set_active(Some(2 + DIRECT_TRAVEL_ROWS + 1), 1., true));
+        assert!(!flow.is_animating(), "no trip of twenty rows");
+        let row = 2 + DIRECT_TRAVEL_ROWS + 1;
+        let y = flow.metrics().tops[row] - flow.shown(row, 1.).scroll;
+        assert!((y - anchor_for(400.)).abs() < 1e-3);
+        assert_eq!(flow.shown(row, 1.).opacity, 1.);
+    }
+
+    #[test]
+    fn a_few_rows_go_together_with_the_quick_spring() {
+        let mut flow = flow(20);
+        flow.set_active(Some(2), 0., true);
+        flow.set_active(Some(2 + FULL_TRAVEL_ROWS + 2), 5., true);
+        assert!(flow.is_animating());
+        // No stagger: every row has covered the same share of its way at any moment.
+        let share = |index: usize, t: f32| {
+            let target = flow.metrics().tops[index] - flow.shown(index, 5. + 10.).scroll;
+            let start = flow.metrics().tops[index] - flow.shown(index, 5.).scroll;
+            let now = flow.metrics().tops[index] - flow.shown(index, t).scroll;
+            (start - now) / (start - target)
+        };
+        assert!((share(3, 5.05) - share(12, 5.05)).abs() < 1e-3);
+        assert!(share(3, 5.05) > 0.3, "already well on its way");
+        // And it is over in a fraction of what the calm spring takes.
+        flow.settle(5. + QUICK_SETTLE + 0.01);
+        assert!(!flow.is_animating());
+    }
+
+    #[test]
+    fn the_quick_spring_is_settled_in_a_fifth_of_a_second() {
+        assert!(progress(QUICK, 0.2, 0.) > 0.98);
+        assert!(progress(QUICK, 0.2, 0.) > progress(CALM, 0.2, 0.) + 0.3);
+        let mut last = 0.;
+        for step in 1..=50 {
+            let p = progress(QUICK, step as f32 * 0.01, 0.);
+            assert!(p >= last && p <= 1., "no overshoot");
+            last = p;
+        }
+    }
+
+    #[test]
+    fn with_a_hand_on_the_seek_bar_one_row_is_quick_too() {
+        let mut flow = flow(12);
+        flow.set_active(Some(2), 0., true);
+        flow.set_seeking(true);
+        flow.set_active(Some(3), 5., true);
+        flow.settle(5. + QUICK_SETTLE + 0.01);
+        assert!(!flow.is_animating(), "the calm spring would still be going");
+        let y = flow.metrics().tops[3] - flow.shown(3, 5.4).scroll;
+        assert!((y - anchor_for(400.)).abs() < 1e-3);
+        // Let go: a row at a time goes back to the calm way.
+        flow.set_seeking(false);
+        flow.set_active(Some(4), 6., true);
+        flow.settle(6. + QUICK_SETTLE + 0.01);
+        assert!(flow.is_animating(), "the calm spring is still going");
+    }
+
+    #[test]
+    fn a_fast_drag_keeps_the_rows_close_to_the_hand() {
+        // The hand crosses a row every four frames (about 15 rows a second, a hard drag). How far
+        // behind the hand is the row that the song is at, at the end of it?
+        let pitch = typ().line_height + typ().gap;
+        let lag = |seeking: bool| {
+            let mut flow = flow(60);
+            flow.set_active(Some(0), 0., true);
+            flow.set_seeking(seeking);
+            let mut now = 0.;
+            for frame in 1..=60usize {
+                now = frame as f32 * 0.016;
+                flow.settle(now);
+                flow.set_active(Some(frame / 4), now, true);
+            }
+            let y = flow.metrics().tops[15] - flow.shown(15, now).scroll;
+            // And it lands exactly where the hand stopped.
+            flow.settle(now + 1.5);
+            let end = flow.metrics().tops[15] - flow.shown(15, now + 1.5).scroll;
+            assert!((end - anchor_for(400.)).abs() < 1e-3);
+            (y - anchor_for(400.)).abs()
+        };
+        let (quick, calm) = (lag(true), lag(false));
+        assert!(quick < 2. * pitch, "{quick} px behind");
+        // The calm spring, restarted from rest every few frames, crawls.
+        assert!(calm > 2. * quick, "calm {calm} px, quick {quick} px");
+    }
+
+    #[test]
     fn without_animation_everything_lands_at_once() {
         let mut flow = flow(10);
         flow.set_active(Some(2), 0., false);
@@ -1223,6 +1586,28 @@ mod tests {
         flow.settle(16.5);
         assert_eq!(flow.shown(4, 16.5).opacity, 1.);
         assert!((flow.metrics().tops[4] - flow.shown(4, 16.5).scroll - anchor).abs() < 1e-3);
+    }
+
+    #[test]
+    fn coming_back_from_far_away_is_quick_and_from_close_is_calm() {
+        let mut flow = flow(60);
+        flow.set_active(Some(5), 0., true);
+        flow.scroll_by(0., 1., true);
+        flow.scroll_by(40. * 54., 3., true);
+        flow.resume_follow(10., true);
+        assert!(flow.is_animating());
+        flow.settle(10. + QUICK_SETTLE + 0.01);
+        assert!(!flow.is_animating(), "forty rows away: over in a fraction of a second");
+        let y = flow.metrics().tops[5] - flow.shown(5, 10.4).scroll;
+        assert!((y - anchor_for(400.)).abs() < 1e-3);
+
+        let mut flow = self::flow(60);
+        flow.set_active(Some(5), 0., true);
+        flow.scroll_by(0., 1., true);
+        flow.scroll_by(30., 3., true);
+        flow.resume_follow(10., true);
+        flow.settle(10. + QUICK_SETTLE + 0.01);
+        assert!(flow.is_animating(), "a row away: the calm way");
     }
 
     #[test]

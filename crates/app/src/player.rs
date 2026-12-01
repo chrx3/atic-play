@@ -18,7 +18,7 @@ use gpui::{
 };
 use gpui_m3::{
     Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
-    Shape, ShapeName, Slider, SliderSize, Theme, WavyProgress,
+    Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress,
     motion::{MotionSettings, animate_f32, clock, replay},
     theme::{
         alpha,
@@ -26,11 +26,17 @@ use gpui_m3::{
     },
 };
 
+// Declared here and not in `main.rs` while that file is being edited by someone else: move the
+// `mod ellipsis;` there when it is free (and use `crate::ellipsis`).
+#[path = "ellipsis.rs"]
+pub mod ellipsis;
+
 use crate::covers::CoverCache;
 use crate::icons::icon;
 use crate::lyrics_view::{
-    Flow, Kind, NEXT_OPACITY, Row, Type, active_row, anchor_for, breath, build_rows, dot_fill,
-    extrapolate, lyrics_time, row_progress, stack, word_fill,
+    Flow, Kind, NEXT_OPACITY, PAINT_HZ, Row, Type, active_row, anchor_for, breath, build_rows,
+    dot_fill, extrapolate, followed_position, paints_by_itself, quantize_time,
+    row_progress, stack, until_next_step, word_fill,
 };
 use crate::model::{Clock, LyricsState, Model, RepeatMode};
 use crate::motion::{CALM, CALM_SECS, CALM_SPLIT, calm_ease};
@@ -92,6 +98,10 @@ impl MiniPlayer {
 
 impl Render for MiniPlayer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // See `Page::render`: release the GPU texture of covers evicted since the last frame.
+        for image in self.covers.update(cx, |covers, _| covers.take_dropped()) {
+            let _ = window.drop_image(image);
+        }
         let s = *Theme::of(cx);
         let (track, playing, loading, volume, shuffle, repeat, dark, badge) = {
             let model = self.model.read(cx);
@@ -176,8 +186,7 @@ impl Render for MiniPlayer {
                         div()
                             .type_style(TITLE_MEDIUM)
                             .text_size(px(14.))
-                            .truncate()
-                            .child(title),
+                            .child(ellipsis::ellipsis(title)),
                     )
                     .child(
                         div()
@@ -186,12 +195,11 @@ impl Render for MiniPlayer {
                             .gap(px(6.))
                             .child(
                                 div()
-                                    .flex_1()
+                                    .flex_shrink()
                                     .min_w_0()
                                     .text_size(px(12.))
                                     .text_color(s.on_surface_variant)
-                                    .truncate()
-                                    .child(subtitle),
+                                    .child(ellipsis::ellipsis(subtitle)),
                             )
                             // A narrow bar keeps the room for the title and the controls.
                             .children(
@@ -512,6 +520,8 @@ struct LyricsScreen {
     last_frame: f32,
     /// Whether a task is waiting for the user to stop scrolling.
     watching: bool,
+    /// Whether a timer is already set to draw the next step of the words' fill.
+    ticking: bool,
 }
 
 impl LyricsScreen {
@@ -526,6 +536,7 @@ impl LyricsScreen {
             flash: None,
             last_frame: 0.,
             watching: false,
+            ticking: false,
         }
     }
 }
@@ -639,8 +650,9 @@ impl NowPlaying {
         cx.notify();
     }
 
-    /// A move of the seek bar: the position follows the mouse, but the engine only hears about
-    /// it every 100 ms, and the last value is always sent.
+    /// A move of the seek bar: the position follows the mouse (the bar and the lyrics both read
+    /// `seek_value`, which only [`Self::commit_seek`] clears), but the engine only hears about it
+    /// every 100 ms, and the last value is always sent.
     fn drag_seek(&mut self, value: f32, cx: &mut Context<Self>) {
         self.seek_value = Some(value);
         self.seek_generation += 1;
@@ -648,7 +660,6 @@ impl NowPlaying {
         let now = Instant::now();
         if now.duration_since(self.last_seek) >= SEEK_THROTTLE {
             self.last_seek = now;
-            self.seek_value = None;
             self.apply_seek(value, cx);
         }
         // Whatever the last move was, it reaches the engine a moment later.
@@ -924,7 +935,11 @@ impl NowPlaying {
         let text_w = (panel_w - 2. * LYRIC_PAD).round().max(120.);
         let typ = Type::for_width(text_w);
         let clock_secs = self.clock.read(cx).position.max(0.);
-        let position = lyrics_time(self.song_position(clock_secs, playing));
+        let offset_ms = self.model.read(cx).lyrics_offset_ms;
+        // Held on the seek bar, the lyrics follow the hand and not the clock, which hears about
+        // the seek at most ten times a second.
+        let dragged = self.seek_value.map(|value| value.max(0.));
+        let position = followed_position(self.song_position(clock_secs, playing), dragged, offset_ms);
 
         // The rows belong to one set of lyrics (told apart by the address of the shared `Arc`).
         let source = Arc::as_ptr(lyrics) as usize;
@@ -965,6 +980,7 @@ impl NowPlaying {
         }
 
         let active = active_row(screen.flow.rows(), position);
+        screen.flow.set_seeking(dragged.is_some());
         screen.flow.set_active(active, now, !reduced);
         if screen.flow.browse_due(now) {
             screen.flow.resume_follow(now, !reduced);
@@ -976,7 +992,17 @@ impl NowPlaying {
 
         let visible = screen.flow.visible(now, typ.line_height * 2.);
         let credit_y = screen.flow.credit_y(now);
-        let animating = screen.flow.is_animating() || screen.flash.is_some() || (playing && !reduced);
+        // A transition or a flash needs a frame after frame. The fill of the words and the
+        // breath of the dots only need a step now and then, and nothing at all once the line is
+        // all lit or the song is paused.
+        let moving = screen.flow.is_animating() || screen.flash.is_some();
+        let tick_in = (!moving
+            && playing
+            && !reduced
+            && paints_by_itself(screen.flow.rows(), active, position))
+        .then(|| until_next_step(position, PAINT_HZ));
+        // What the song's position paints changes in steps of 1/30 s, which is as fast as it is seen.
+        let paint_position = quantize_time(position, PAINT_HZ);
         let LyricsScreen {
             flow, focus, flash, ..
         } = screen;
@@ -990,7 +1016,7 @@ impl NowPlaying {
             let height = heights[index];
             if row.kind == Kind::Gap {
                 let is_active = active == Some(index);
-                let fill = row_progress(row, position);
+                let fill = row_progress(row, paint_position);
                 let slot = typ.size * 0.7;
                 let mut dots = div()
                     .absolute()
@@ -1004,7 +1030,7 @@ impl NowPlaying {
                     // They breathe while the song plays (the breath comes from the position, so
                     // it stops with it) and fill up as the silence goes by.
                     let breathing = if is_active && !reduced {
-                        breath(position, dot)
+                        breath(paint_position, dot)
                     } else {
                         0.
                     };
@@ -1040,7 +1066,7 @@ impl NowPlaying {
             // row's own, which is what it grows to. When the row is still dim, both are one.
             let unsung = shown.opacity.min(NEXT_OPACITY);
             let text: AnyElement = if sung {
-                let progress = row_progress(row, position);
+                let progress = row_progress(row, paint_position);
                 let highlights = row
                     .words
                     .iter()
@@ -1141,9 +1167,12 @@ impl NowPlaying {
             );
         }
 
-        // Something is still moving, or the song plays and the words fill in: the next frame.
-        if animating {
+        if moving {
             window.request_animation_frame();
+        }
+
+        if let Some(wait) = tick_in {
+            self.draw_again_in(wait, cx);
         }
 
         div()
@@ -1158,10 +1187,37 @@ impl NowPlaying {
             .children(children)
             .into_any_element()
     }
+
+    /// Draws the lyrics again in `wait` seconds (one timer at a time).
+    fn draw_again_in(&mut self, wait: f32, cx: &mut Context<Self>) {
+        let Some(screen) = self.screen.as_mut() else {
+            return;
+        };
+        if screen.ticking {
+            return;
+        }
+        screen.ticking = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs_f32(wait))
+                .await;
+            this.update(cx, |view, cx| {
+                if let Some(screen) = view.screen.as_mut() {
+                    screen.ticking = false;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
 }
 
 impl Render for NowPlaying {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.covers.update(cx, |covers, _| covers.take_dropped()) {
+            let _ = window.drop_image(image);
+        }
         let s = *Theme::of(cx);
         let (track, playing, loading, volume, shuffle, repeat, dark, queue, badge) = {
             let model = self.model.read(cx);
@@ -1213,7 +1269,7 @@ impl Render for NowPlaying {
         let backdrop = Shape::new(ShapeName::Cookie12)
             .size(px(206.))
             .color(alpha(s.tertiary_container, 0.7));
-        let backdrop = if playing {
+        let backdrop = if playing && !MotionSettings::get(cx).reduced {
             backdrop.spin(70.)
         } else {
             backdrop
@@ -1228,23 +1284,41 @@ impl Render for NowPlaying {
             .child(backdrop)
             .child(div().absolute().child(artwork));
 
+        // One line each, cut with an ellipsis at the edge of the column (see `ellipsis`): `min_w_0`
+        // all the way up, since a flex child never shrinks below its content otherwise, and the
+        // heart and the badge keep their size, so a long title or a long "artist · album" never
+        // reaches the lyrics.
         let title_block = div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w_0()
             .pt(px(10.))
-            .child(div().type_emphasized(HEADLINE_SMALL).child(title))
+            .child(
+                div()
+                    .id("now-title")
+                    .w_full()
+                    .min_w_0()
+                    .type_emphasized(HEADLINE_SMALL)
+                    .tooltip(Tooltip::text(title.clone()))
+                    .child(ellipsis::ellipsis(title)),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_x(px(8.))
-                    .gap_y(px(4.))
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(8.))
                     .child(
                         div()
+                            .id("now-subtitle")
+                            .flex_shrink()
+                            .min_w_0()
                             .type_style(BODY_MEDIUM)
                             .text_color(s.on_surface_variant)
-                            .child(subtitle),
+                            .tooltip(Tooltip::text(subtitle.clone()))
+                            .child(ellipsis::ellipsis(subtitle)),
                     )
                     .children(
                         badge
@@ -1258,14 +1332,18 @@ impl Render for NowPlaying {
             .flex()
             .items_start()
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(title_block))
-            .child(crate::library::heart(
-                &model,
-                track.as_ref(),
-                "now-like",
-                40.,
-                cx,
-            ));
+            .w_full()
+            .min_w_0()
+            .child(div().flex_1().min_w_0().overflow_hidden().child(title_block))
+            .child(
+                div().flex_none().child(crate::library::heart(
+                    &model,
+                    track.as_ref(),
+                    "now-like",
+                    40.,
+                    cx,
+                )),
+            );
 
         let seek = div()
             .id("now-seek-box")
@@ -1403,13 +1481,56 @@ impl Render for NowPlaying {
         let change = replay("now-tab", self.tab_generation, CALM_SECS, window, cx);
         let (_, arrive) = split_transition(change);
 
+        // On the lyrics tab, the two small buttons that move the lyrics earlier or later (the
+        // delay of Bluetooth headphones, for one): the toast says where they are.
+        let offset_ms = self.model.read(cx).lyrics_offset_ms;
+        let nudge = (now_tab == 1).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    IconButton::new("lyrics-later", icon("minus"))
+                        .size(px(32.))
+                        .tooltip("Atrasar la letra 0,05 s")
+                        .on_click(crate::model::click(&model, |model, cx| {
+                            model.nudge_lyrics_offset(-1, cx)
+                        })),
+                )
+                // The toast sits under the sheet, so the value is also shown right here.
+                .child(
+                    div()
+                        .w(px(52.))
+                        .text_center()
+                        .font(tabular(FontWeight::NORMAL))
+                        .text_size(px(12.))
+                        .text_color(s.on_surface_variant)
+                        .child(crate::lyrics_view::offset_text(offset_ms)),
+                )
+                .child(
+                    IconButton::new("lyrics-earlier", "plus")
+                        .size(px(32.))
+                        .tooltip("Adelantar la letra 0,05 s")
+                        .on_click(crate::model::click(&model, |model, cx| {
+                            model.nudge_lyrics_offset(1, cx)
+                        })),
+                )
+        });
+
         let right = div()
             .flex()
             .flex_col()
             .flex_1()
-            .min_w(px(340.))
+            .min_w_0()
             .gap(px(12.))
-            .child(tabs)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(tabs))
+                    .children(nudge),
+            )
             .child(
                 div()
                     .relative()

@@ -605,19 +605,17 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
                         .child(
                             div()
                                 .type_emphasized(TITLE_MEDIUM)
-                                .truncate()
-                                .child(info.name.clone()),
+                                .child(crate::player::ellipsis::ellipsis(info.name.clone())),
                         )
                         .child(
                             div()
                                 .type_style(BODY_MEDIUM)
                                 .text_color(s.on_surface_variant)
-                                .truncate()
-                                .child(
+                                .child(crate::player::ellipsis::ellipsis(
                                     info.handle
                                         .clone()
                                         .unwrap_or_else(|| "YouTube Music".into()),
-                                ),
+                                )),
                         ),
                 )
                 .into_any_element()

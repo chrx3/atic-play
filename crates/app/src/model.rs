@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Hsla, SharedString, hsla};
-use gpui_m3::{TextFieldEvent,Scheme, SchemeVariant, animate_scheme};
+use gpui_m3::{TextFieldEvent,Scheme, animate_scheme};
 use play_provider::{
     AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, Card, Hub, MatchKind, PlaylistCard, Prefs,
     ProviderError, ProviderInfo, ResolveCache, Resolved, SearchResults, Shelf, StreamFormat,
@@ -20,6 +20,9 @@ use play_provider::{
 use crate::audio::Engine;
 use crate::covers::CoverCache;
 use crate::dev;
+use crate::lyrics_view;
+#[path = "tint.rs"]
+mod tint;
 use crate::providers;
 use crate::queue;
 use crate::scope::{self, Merged, Part, SearchScope};
@@ -389,11 +392,15 @@ pub struct Model {
     lyrics_cache: HashMap<String, Option<Arc<play_lyrics::Lyrics>>>,
     /// Which tab of the "Reproduciendo" sheet is up: 0 Ahora, 1 Letra.
     pub now_tab: usize,
+    /// How far ahead of the clock the lyrics run, in milliseconds (see `lyrics_view`).
+    pub lyrics_offset_ms: i32,
 
     pub queue_open: bool,
     pub now_open: bool,
     pub toast: Option<(SharedString, u64)>,
     pub dark: bool,
+    /// Development (`ATIC_PLAY_LYRICS_DEMO=longtitle`): the song has very long texts and a badge.
+    demo_long_texts: bool,
     seed: Hsla,
     random_state: u64,
     /// The volume before muting, to give it back.
@@ -465,10 +472,12 @@ impl Model {
             lyrics_generation: 0,
             lyrics_cache: HashMap::new(),
             now_tab: 0,
+            lyrics_offset_ms: settings::lyrics_offset_ms(),
             queue_open: false,
             now_open: false,
             toast: None,
             dark,
+            demo_long_texts: false,
             seed: hsla(0.62, 0.55, 0.5, 1.),
             random_state: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -532,8 +541,10 @@ impl Model {
         model
     }
 
+    /// The colours of the app: the hue of the cover (or of `ATIC_PLAY_SEED_COLOR`), calmed (see
+    /// `tint`).
     pub fn scheme(&self) -> Scheme {
-        Scheme::from_seed_variant(self.seed, self.dark, SchemeVariant::TonalSpot, 0.)
+        tint::scheme(dev::seed_color().unwrap_or(self.seed), self.dark)
     }
 
     pub fn apply_theme(&self, cx: &mut App) {
@@ -544,6 +555,30 @@ impl Model {
         self.dark = dark;
         self.apply_theme(cx);
         cx.notify();
+    }
+
+    /// Sets how far ahead of the clock the lyrics run (made valid and saved). The lyrics follow
+    /// it on the next frame. Returns whether it changed.
+    pub fn set_lyrics_offset_ms(&mut self, offset_ms: i32, cx: &mut Context<Self>) -> bool {
+        let offset_ms = lyrics_view::sanitize_offset_ms(f64::from(offset_ms));
+        if offset_ms == self.lyrics_offset_ms {
+            return false;
+        }
+        self.lyrics_offset_ms = offset_ms;
+        settings::save_lyrics_offset_ms(
+            (offset_ms != lyrics_view::DEFAULT_OFFSET_MS).then_some(offset_ms),
+        );
+        cx.notify();
+        true
+    }
+
+    /// The nudge buttons of the lyrics tab: `steps` of 50 ms, with a short message of the result.
+    pub fn nudge_lyrics_offset(&mut self, steps: i32, cx: &mut Context<Self>) {
+        let target = lyrics_view::nudge_offset_ms(self.lyrics_offset_ms, steps);
+        self.set_lyrics_offset_ms(target, cx);
+        // Also at the ends of the range, so the press always answers.
+        let text = format!("Letra {}", lyrics_view::offset_text(self.lyrics_offset_ms));
+        self.say(text, cx);
     }
 
     /// A short message at the bottom of the window.
@@ -1435,7 +1470,7 @@ impl Model {
             dev::LyricsDemo::Sample => play_lyrics::Lyrics::Synced(play_lyrics::parse_lrc(
                 include_str!("../../lyrics/tests/fixtures/sample.lrc"),
             )),
-            dev::LyricsDemo::Long => {
+            dev::LyricsDemo::Long | dev::LyricsDemo::LongTitle => {
                 play_lyrics::Lyrics::Synced(play_lyrics::parse_lrc(include_str!("demo-lyrics.lrc")))
             }
             dev::LyricsDemo::Plain => play_lyrics::Lyrics::Plain(
@@ -1453,6 +1488,15 @@ impl Model {
                 .map_or(10., |line| line.start.as_secs_f32() + 6.),
             _ => 30.,
         };
+        if demo == dev::LyricsDemo::LongTitle {
+            self.demo_long_texts = true;
+            if let Some(track) = self.current.as_mut() {
+                make_texts_long(track);
+            }
+            for track in &mut self.queue {
+                make_texts_long(track);
+            }
+        }
         self.lyrics_generation += 1;
         self.lyrics = LyricsState::Ready(Arc::new(lyrics));
         self.playing = !dev::lyrics_demo_paused();
@@ -1617,6 +1661,9 @@ impl Model {
                 let mut queue = std::mem::take(&mut model.queue);
                 let queued: Vec<String> = queue.iter().map(|track| track.id.clone()).collect();
                 queue.extend(radio.into_iter().filter(|track| !queued.contains(&track.id)));
+                if model.demo_long_texts {
+                    queue.iter_mut().for_each(make_texts_long);
+                }
                 model.seed_queue = current.into_iter().chain(queue.iter().cloned()).collect();
                 model.queue = queue;
                 model.session_dirty = true;
@@ -2165,6 +2212,13 @@ impl Model {
 
     /// The quality badge of the song that is playing, when the source and the format are known.
     pub fn quality_badge(&self) -> Option<crate::badge::QualityBadge> {
+        if self.demo_long_texts {
+            return Some(crate::badge::QualityBadge {
+                text: "AAC 131".into(),
+                lossless: false,
+                tooltip: "Sonando desde el catálogo de prueba".into(),
+            });
+        }
         crate::badge::quality_badge(self.now_source.as_ref(), self.audio.current_format().as_ref())
     }
 
@@ -2180,6 +2234,13 @@ impl Model {
             .and_then(|id| self.hub.by_id(&id).map(|provider| provider.info().name))
             .unwrap_or_default()
     }
+}
+
+/// Development (`ATIC_PLAY_LYRICS_DEMO=longtitle`): very long texts, to see where they do not fit.
+fn make_texts_long(track: &mut Track) {
+    track.title = "Una canción con un título larguísimo que no cabe en una sola línea de ningún modo".into();
+    track.artist = "Kidd Voodoo, Macha Y El Bloque Depresivo".into();
+    track.album = Some("VOLVER A COMENZAR (Edición extendida de aniversario)".into());
 }
 
 /// "4 h 7 min", "43 min" or "45 s" for a total length; nothing when it is unknown. Hours save

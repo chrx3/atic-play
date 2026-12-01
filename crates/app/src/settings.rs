@@ -21,6 +21,7 @@ use play_provider::{MatchCache, Prefs, Track, ids};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::lyrics_view;
 use crate::sources::{self, GainChoice, SourceConfig};
 
 /// The provider every id saved before the app had providers belongs to.
@@ -242,6 +243,38 @@ impl BrowsePrefs {
     }
 }
 
+/// How the app lives in the macOS menu bar. Read field by field, like [`OutputPrefs`]: a
+/// missing or damaged field keeps its default (both on).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuBarPrefs {
+    /// Show the status item with the quick controls.
+    pub show_icon: bool,
+    /// Closing the window hides it and the music keeps playing; off, closing the window quits.
+    pub keep_playing_on_close: bool,
+}
+
+impl Default for MenuBarPrefs {
+    fn default() -> Self {
+        Self { show_icon: true, keep_playing_on_close: true }
+    }
+}
+
+impl MenuBarPrefs {
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        let flag = |key: &str| object.get(key).and_then(serde_json::Value::as_bool);
+        let defaults = Self::default();
+        Self {
+            show_icon: flag("show_icon").unwrap_or(defaults.show_icon),
+            keep_playing_on_close: flag("keep_playing_on_close")
+                .unwrap_or(defaults.keep_playing_on_close),
+        }
+    }
+}
+
 /// Everything the file holds. Every field is optional so an old file still reads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -266,6 +299,10 @@ pub struct Settings {
     pub output: OutputPrefs,
     /// Which source the Biblioteca and the search look at.
     pub browse: BrowsePrefs,
+    /// The status item in the macOS menu bar and what closing the window does.
+    pub menu_bar: MenuBarPrefs,
+    /// How far ahead of the clock the lyrics run, in milliseconds; `None` is the default.
+    pub lyrics_offset_ms: Option<i32>,
 }
 
 impl Settings {
@@ -287,6 +324,9 @@ impl Settings {
             .map(Listening::sanitized)
             .filter(|session| !session.is_empty());
         self.sources = sources::clean(self.sources);
+        self.lyrics_offset_ms = self
+            .lyrics_offset_ms
+            .map(|ms| lyrics_view::sanitize_offset_ms(f64::from(ms)));
         self
     }
 
@@ -327,6 +367,14 @@ impl Settings {
             replay_gain: section(&map, "replay_gain").unwrap_or_default(),
             output: map.get("output").map_or_else(OutputPrefs::default, OutputPrefs::from_value),
             browse: map.get("browse").map_or_else(BrowsePrefs::default, BrowsePrefs::from_value),
+            menu_bar: map
+                .get("menu_bar")
+                .map_or_else(MenuBarPrefs::default, MenuBarPrefs::from_value),
+            // Any number is read and made valid; anything else is the default.
+            lyrics_offset_ms: map
+                .get("lyrics_offset_ms")
+                .and_then(serde_json::Value::as_f64)
+                .map(lyrics_view::sanitize_offset_ms),
         })
     }
 }
@@ -518,6 +566,19 @@ pub fn save_output(output: &OutputPrefs) {
     update(|settings| settings.output = output.clone());
 }
 
+/// How far ahead of the clock the lyrics run, in milliseconds (the default when nothing was chosen).
+pub fn lyrics_offset_ms() -> i32 {
+    get().lyrics_offset_ms.unwrap_or(lyrics_view::DEFAULT_OFFSET_MS)
+}
+
+/// `None` goes back to the default.
+pub fn save_lyrics_offset_ms(offset_ms: Option<i32>) {
+    if get().lyrics_offset_ms == offset_ms {
+        return;
+    }
+    update(|settings| settings.lyrics_offset_ms = offset_ms);
+}
+
 /// The source the Biblioteca and the search were left on.
 pub fn browse() -> BrowsePrefs {
     get().browse
@@ -528,6 +589,21 @@ pub fn save_browse(browse: &BrowsePrefs) {
         return;
     }
     update(|settings| settings.browse = browse.clone());
+}
+
+/// The menu bar preferences. Read on every tick, so it only copies this small section.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn menu_bar() -> MenuBarPrefs {
+    let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.get_or_insert_with(read).menu_bar
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn save_menu_bar(prefs: MenuBarPrefs) {
+    if menu_bar() == prefs {
+        return;
+    }
+    update(|settings| settings.menu_bar = prefs);
 }
 
 /// Where a local library keeps the index of its last scan: `<data dir>/atic-play/local-<id>.json`
@@ -643,6 +719,21 @@ mod tests {
         let path = path();
         assert_eq!(path.file_name().unwrap(), "settings.json");
         assert_eq!(path.parent().unwrap().file_name().unwrap(), "atic-play");
+    }
+
+    #[test]
+    fn the_lyrics_offset_is_read_tolerantly_and_made_valid() {
+        let offset = |json: &str| Settings::parse(json).unwrap().sanitized().lyrics_offset_ms;
+        assert_eq!(offset(r#"{}"#), None, "nothing chosen is the default");
+        assert_eq!(offset(r#"{"lyrics_offset_ms": 200}"#), Some(200));
+        assert_eq!(offset(r#"{"lyrics_offset_ms": 213.4}"#), Some(200), "to the nearest step");
+        assert_eq!(offset(r#"{"lyrics_offset_ms": 99999}"#), Some(lyrics_view::OFFSET_MAX_MS));
+        assert_eq!(offset(r#"{"lyrics_offset_ms": -99999}"#), Some(lyrics_view::OFFSET_MIN_MS));
+        assert_eq!(offset(r#"{"lyrics_offset_ms": "fast"}"#), None, "not a number");
+        assert_eq!(offset(r#"{"lyrics_offset_ms": null}"#), None);
+        // A damaged value does not take the rest of the file with it.
+        let parsed = Settings::parse(r#"{"volume": 40, "lyrics_offset_ms": [1]}"#).unwrap();
+        assert_eq!(parsed.volume, Some(40.));
     }
 
     #[test]

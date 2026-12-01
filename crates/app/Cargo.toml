@@ -56,8 +56,14 @@ windows = { version = "0.62", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSApplication", "NSImage", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSProcessInfo", "NSString"] }
+# The menu bar item (tray.rs) adds the status item, its menu and the button that shows the icon.
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "NSAccessibility", "NSApplication", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem",
+    "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView", "NSWorkspace",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSGeometry", "NSProcessInfo", "NSString"] }
+# The NSWindow behind a GPUI window, to put it away without closing it (already used on Windows).
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 # `FakeProvider` for the tests of the hub and the playback path.

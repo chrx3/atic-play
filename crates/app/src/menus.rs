@@ -30,12 +30,20 @@ actions!(menus, [
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &CloseWindow, cx| {
-        let Some(window) = cx.active_window() else {
-            return;
-        };
-        window
-            .update(cx, |_, window, _| window.remove_window())
-            .ok();
+        // The action runs while its window is being updated, so the window is touched afterwards.
+        cx.defer(|cx| {
+            let Some(window) = cx.active_window() else {
+                return;
+            };
+            // The same decision as the red button: hide the window, or close it and quit.
+            window
+                .update(cx, |_, window, cx| {
+                    if crate::tray::request_close(window, cx) {
+                        window.remove_window();
+                    }
+                })
+                .ok();
+        });
     });
     cx.on_action(|_: &MinimizeWindow, cx| {
         let Some(window) = cx.active_window() else {

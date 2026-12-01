@@ -10,8 +10,8 @@ use gpui::{
     WindowAppearance, div, prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
-    Button, ChoiceRow, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, Switch, TextArea,
-    TextField, Theme,
+    Button, ChoiceRow, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, SliderSize,
+    Slider, Switch, TextArea, TextField, Theme,
     theme::{
         type_scale::{LABEL_MEDIUM, TypeScaleExt},
     },
@@ -19,6 +19,7 @@ use gpui_m3::{
 
 use crate::icons::icon;
 use crate::library::{LibTab, Support};
+use crate::lyrics_view;
 use crate::model::{Load, Model};
 use crate::output;
 use crate::settings;
@@ -622,7 +623,9 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                         .child(motion),
                 )
                 .child(sources_row(model))
+                .child(lyrics_block(model, cx))
                 .child(audio_block(model, cx))
+                .children(menu_bar_block(model, cx))
                 .child(
                     div()
                         .flex()
@@ -688,6 +691,119 @@ fn sources_row(model: &Entity<Model>) -> AnyElement {
                 .on_click(move |_, _, cx| model.update(cx, |model, cx| model.open_sources(cx))),
         )
         .into_any_element()
+}
+
+/// "Letra": how far ahead of the clock the lyrics run. Bluetooth headphones add their own delay,
+/// so the lines may need to come a bit sooner than the speakers of the laptop ask for.
+fn lyrics_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let offset = model.read(cx).lyrics_offset_ms;
+    let slider = Slider::new(
+        "lyrics-offset",
+        offset as f32,
+        lyrics_view::OFFSET_MIN_MS as f32..=lyrics_view::OFFSET_MAX_MS as f32,
+    )
+    .step(lyrics_view::OFFSET_STEP_MS as f32)
+    .size(SliderSize::S)
+    .width(px(260.))
+    .on_change({
+        let model = model.clone();
+        move |value, _, cx| {
+            let offset_ms = lyrics_view::sanitize_offset_ms(f64::from(value));
+            model.update(cx, |model, cx| {
+                model.set_lyrics_offset_ms(offset_ms, cx);
+            });
+        }
+    });
+    let reset = Button::new("lyrics-offset-reset", "Restablecer")
+        .tonal()
+        .disabled(offset == lyrics_view::DEFAULT_OFFSET_MS)
+        .on_click({
+            let model = model.clone();
+            move |_, _, cx| {
+                model.update(cx, |model, cx| {
+                    model.set_lyrics_offset_ms(lyrics_view::DEFAULT_OFFSET_MS, cx);
+                });
+            }
+        });
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Letra"))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(div().text_size(px(13.)).text_color(s.on_surface).child("Ajuste de la letra"))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(s.on_surface_variant)
+                        .child(lyrics_view::offset_text(offset)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(slider)
+                .child(reset),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(s.on_surface_variant)
+                .child("Con auriculares Bluetooth suele servir un valor más alto: la letra llega antes que el sonido."),
+        )
+        .into_any_element()
+}
+
+/// "Barra de menú" (macOS): the item with the quick controls, and what closing the window does.
+#[cfg(target_os = "macos")]
+fn menu_bar_block(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
+    let s = *Theme::of(cx);
+    let prefs = settings::menu_bar();
+    // The dialog is built from the saved setting: notify so the switch paints its state.
+    let toggle = |id: &'static str, on: bool, change: fn(&mut settings::MenuBarPrefs, bool)| {
+        let model = model.clone();
+        Switch::new(id, on).on_toggle(move |on, _, cx| {
+            let mut prefs = settings::menu_bar();
+            change(&mut prefs, on);
+            settings::save_menu_bar(prefs);
+            model.update(cx, |_, cx| cx.notify());
+        })
+    };
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Barra de menú"))
+            .child(pref_row(
+                &s,
+                "Mostrar Atic Play en la barra de menú",
+                "Pausa, cambia de canción y vuelve a la ventana.",
+                toggle("menubar-icon", prefs.show_icon, |prefs, on| prefs.show_icon = on),
+            ))
+            .child(pref_row(
+                &s,
+                "Al cerrar la ventana, seguir sonando",
+                "Sin esto, cerrar la ventana sale de la app.",
+                toggle("menubar-keep", prefs.keep_playing_on_close, |prefs, on| {
+                    prefs.keep_playing_on_close = on
+                }),
+            ))
+            .into_any_element(),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn menu_bar_block(_model: &Entity<Model>, _cx: &mut App) -> Option<AnyElement> {
+    None
 }
 
 /// "Audio": the quality, the data saver, the volume and what to do when a source fails. Every

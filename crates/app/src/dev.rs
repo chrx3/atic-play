@@ -75,18 +75,21 @@ pub enum LyricsDemo {
     Sample,
     /// A longer song of our own: a long intro, stanzas, a wrapped line and an instrumental break.
     Long,
+    /// Like [`LyricsDemo::Long`], on a song whose title, artist and album are very long, with a
+    /// quality badge: for looking at how long texts fit.
+    LongTitle,
     /// Text without times.
     Plain,
 }
 
-/// `ATIC_PLAY_LYRICS_DEMO=1|long|plain`: the lyrics of the "lyrics" state come from here and not
+/// `ATIC_PLAY_LYRICS_DEMO=1|long|longtitle|plain`: the lyrics of the "lyrics" state come from here and not
 /// from LRCLIB, and a simulated clock plays them (looping), so the lyrics screen can be reviewed
 /// and captured offline. It is meant for `ATIC_PLAY_OPEN=lyrics`.
 pub fn lyrics_demo() -> Option<LyricsDemo> {
     let value = std::env::var("ATIC_PLAY_LYRICS_DEMO").ok()?;
     let demo = parse_lyrics_demo(&value);
     if demo.is_none() && !value.trim().is_empty() && value.trim() != "0" {
-        log::warn!("ATIC_PLAY_LYRICS_DEMO «{}» is not 1, long or plain", value.trim());
+        log::warn!("ATIC_PLAY_LYRICS_DEMO «{}» is not 1, long, longtitle or plain", value.trim());
     }
     demo
 }
@@ -96,9 +99,32 @@ pub fn parse_lyrics_demo(value: &str) -> Option<LyricsDemo> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "sample" => Some(LyricsDemo::Sample),
         "long" => Some(LyricsDemo::Long),
+        "longtitle" => Some(LyricsDemo::LongTitle),
         "plain" => Some(LyricsDemo::Plain),
         _ => None,
     }
+}
+
+/// `ATIC_PLAY_SEED_COLOR=#rrggbb`: the colour the theme is made from, whatever the cover says, to
+/// see how the app looks with a green, a red or a blue cover.
+pub fn seed_color() -> Option<gpui::Hsla> {
+    let value = std::env::var("ATIC_PLAY_SEED_COLOR").ok()?;
+    let parsed = parse_seed_color(&value);
+    if parsed.is_none() {
+        log::warn!("ATIC_PLAY_SEED_COLOR «{}» is not #rrggbb", value.trim());
+    }
+    parsed
+}
+
+/// One `ATIC_PLAY_SEED_COLOR` value: `#rrggbb` (the `#` is optional).
+pub fn parse_seed_color(value: &str) -> Option<gpui::Hsla> {
+    let hex = value.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return None;
+    }
+    u32::from_str_radix(hex, 16)
+        .ok()
+        .map(|rgb| gpui::rgb(rgb).into())
 }
 
 /// `ATIC_PLAY_LYRICS_AT=<seconds>`: where the demo starts. Zero when it is missing.
@@ -411,9 +437,23 @@ mod tests {
         assert_eq!(parse_lyrics_demo("1"), Some(LyricsDemo::Sample));
         assert_eq!(parse_lyrics_demo(" Long "), Some(LyricsDemo::Long));
         assert_eq!(parse_lyrics_demo("plain"), Some(LyricsDemo::Plain));
+        assert_eq!(parse_lyrics_demo("LongTitle"), Some(LyricsDemo::LongTitle));
         assert_eq!(parse_lyrics_demo("0"), None);
         assert_eq!(parse_lyrics_demo(""), None);
         assert_eq!(parse_lyrics_demo("karaoke"), None);
+    }
+
+    #[test]
+    fn the_seed_color_is_a_hex_triplet() {
+        let green = parse_seed_color("#3aa656").unwrap();
+        let rgba = gpui::Rgba::from(green);
+        assert!((rgba.g - 0xa6 as f32 / 255.).abs() < 0.01 && rgba.r < rgba.g);
+        assert_eq!(parse_seed_color(" 3AA656 "), parse_seed_color("#3aa656"));
+        assert_eq!(parse_seed_color("#3aa65"), None);
+        assert_eq!(parse_seed_color("#3aa6566"), None);
+        assert_eq!(parse_seed_color("#zzzzzz"), None);
+        assert_eq!(parse_seed_color("verde"), None);
+        assert_eq!(parse_seed_color(""), None);
     }
 
     #[test]

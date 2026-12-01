@@ -68,6 +68,7 @@ mod settings;
 mod shortcuts;
 mod sources;
 mod sources_ui;
+mod tray;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -148,6 +149,9 @@ pub struct Shell {
     toggle_origin: Rc<Cell<Point<Pixels>>>,
     /// The system media panel (Windows).
     media: MediaControls,
+    /// The item in the macOS menu bar, with the quick controls.
+    #[cfg(target_os = "macos")]
+    tray: tray::Tray,
     /// Last window bounds seen while drawing; the ticker saves them once they stop moving.
     bounds_seen: Rc<Cell<Option<[f32; 4]>>>,
     /// Whether the window is maximized/zoomed while those bounds were seen.
@@ -185,6 +189,8 @@ impl Shell {
             now,
             toggle_origin: Rc::new(Cell::new(point(px(40.), px(600.)))),
             media: MediaControls::new(),
+            #[cfg(target_os = "macos")]
+            tray: tray::Tray::new(),
             bounds_seen: Rc::default(),
             bounds_maximized: Rc::default(),
             bounds_saved: None,
@@ -312,6 +318,8 @@ impl Shell {
         }
         now.artwork = self.covers.read(cx).artwork(now.thumbnail.as_deref());
         self.media.update(&now);
+        #[cfg(target_os = "macos")]
+        self.tick_tray(&now, cx);
 
         // The volume: written once it settled, not on every pixel of the drag.
         let volume = self.model.read(cx).volume;
@@ -342,6 +350,48 @@ impl Shell {
         } else {
             self.bounds_stable = 0;
         }
+    }
+
+    /// The menu bar item: runs what was pressed in its menu, then shows what plays. It goes on
+    /// while the window is hidden, which is when the item is the way to the app.
+    #[cfg(target_os = "macos")]
+    fn tick_tray(&mut self, now: &Now, cx: &mut Context<Self>) {
+        use tray::TrayCommand;
+
+        for command in self.tray.drain() {
+            match command {
+                TrayCommand::TogglePlay => self.model.update(cx, |model, cx| model.toggle_play(cx)),
+                TrayCommand::Next => self.model.update(cx, |model, cx| model.next(cx)),
+                TrayCommand::Previous => self.model.update(cx, |model, cx| model.previous(cx)),
+                TrayCommand::ToggleLike => {
+                    self.model.update(cx, |model, cx| model.toggle_like_current(cx));
+                }
+                TrayCommand::Show => tray::show_window(cx),
+                TrayCommand::Preferences => {
+                    tray::show_window(cx);
+                    self.model.update(cx, |model, cx| model.open_preferences(cx));
+                }
+                TrayCommand::Quit => cx.quit(),
+            }
+        }
+
+        let (can_like, liked) = {
+            let model = self.model.read(cx);
+            match model.current.as_ref() {
+                Some(track) => (
+                    model.write_support(&track.id) == library::Support::Yes,
+                    model.is_liked(&track.id),
+                ),
+                None => (false, false),
+            }
+        };
+        let state = tray::TrayState::of(
+            self.model.read(cx).current.as_ref(),
+            now.playing,
+            can_like,
+            liked,
+        );
+        self.tray.sync(settings::menu_bar().show_icon, &state);
     }
 
     /// Connects the system media panel to the window, once it exists.
@@ -1042,8 +1092,11 @@ fn main() {
         true => log::info!("settings: {}", settings::path().display()),
         false => log::info!("settings: none yet at {}", settings::path().display()),
     }
-    Application::new()
-        .with_assets(AppAssets)
+    let application = Application::new().with_assets(AppAssets);
+    // A click on the Dock icon (or opening the app again) brings the hidden window back.
+    #[cfg(target_os = "macos")]
+    application.on_reopen(tray::show_window);
+    application
         .run(|cx: &mut App| {
             gpui_m3::init(cx);
             // Windows' "Animation effects" is the app's motion switch; M3_REDUCED=1 forces it on.
@@ -1138,6 +1191,9 @@ fn main() {
                         }
                         let dark = model.read(cx).dark;
                         Theme::set_scheme(model.read(cx).scheme(), dark, cx);
+                        // The red button hides the window instead of cutting the music.
+                        #[cfg(target_os = "macos")]
+                        tray::guard_close(window, &model, cx);
                         let shell = cx.new(|cx| Shell::new(model, cx));
                         // The media panel belongs to the window: it is attached as soon as there is
                         // one, and from then on the media keys and the panel drive the app.
@@ -1174,7 +1230,8 @@ fn main() {
                 })
                 .expect("la ventana se cerró al abrirse");
 
-            // One window: when it closes there is nothing left to show, so the app goes with it.
+            // One window: when it really closes (the red button only hides it while the app is
+            // meant to stay) there is nothing left to show, so the app goes with it.
             cx.on_window_closed(|cx| {
                 if cx.windows().is_empty() {
                     cx.quit();

@@ -150,6 +150,7 @@ const ICONS: &[(&str, &str)] = &[
             r#"<circle cx="12" cy="8.5" r="3.8" /><path d="M4.5 20.2a7.5 7.5 0 0 1 15 0" />"#
         ),
     ),
+    ("minus", stroke!(r#"<path d="M5 12h14" />"#)),
     (
         "heart",
         stroke!(
