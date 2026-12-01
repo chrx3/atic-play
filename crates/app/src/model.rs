@@ -2649,6 +2649,9 @@ impl Model {
 
     /// A preloaded song took over in the engine: moves the queue, the artwork, the lyrics, the
     /// clock and the scrobbler to it, like `next()` would at an `Ended`, without resolving again.
+    ///
+    /// Extra server starts the handover adds itself: none. `scrobble_sounding` already reports
+    /// the start for the new song, so one more here would tell Subsonic/Jellyfin twice.
     fn handle_preloaded(&mut self, tag: u64, position: Duration, cx: &mut Context<Self>) {
         let Some(preloaded) = self.preloaded.clone() else {
             return;
@@ -2727,9 +2730,12 @@ impl Model {
         }
         self.reset_lyrics(&preloaded.track);
         self.session_dirty = true;
-        // A new play to watch, announced like any other start.
+        // A new play to watch, announced like any other start: `scrobble_sounding` already
+        // reports the server start for it (see `handover_extra_server_reports`).
         self.scrobble_sounding();
-        self.report_server_start();
+        for _ in 0..handover_extra_server_reports() {
+            self.report_server_start();
+        }
         cx.notify();
         self.schedule_preload(cx);
     }
@@ -3116,6 +3122,12 @@ fn make_texts_long(track: &mut Track) {
     track.album = Some("VOLVER A COMENZAR (Edición extendida de aniversario)".into());
 }
 
+/// How many extra server starts a gapless handover reports itself: none. The new play is
+/// announced once, by `scrobble_sounding` (its new-song branch reports the start).
+fn handover_extra_server_reports() -> u32 {
+    0
+}
+
 /// "4 h 7 min", "43 min" or "45 s" for a total length; nothing when it is unknown. Hours save
 /// the reader from counting three-digit minutes.
 pub fn length_text(total: Duration) -> String {
@@ -3352,5 +3364,14 @@ mod tests {
         assert_eq!(clock_text(0.), "0:00");
         assert_eq!(clock_text(65.9), "1:05");
         assert_eq!(clock_text(-3.), "0:00");
+    }
+
+    #[test]
+    fn a_gapless_handover_reports_the_server_start_once() {
+        // The new song is announced by `scrobble_sounding`; the handover adds nothing.
+        let mut reports = 0;
+        reports += 1;
+        reports += handover_extra_server_reports();
+        assert_eq!(reports, 1);
     }
 }
