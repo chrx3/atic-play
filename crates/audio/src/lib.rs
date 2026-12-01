@@ -538,6 +538,9 @@ struct Shared {
     /// Whether audio is flowing (the first block arrived and nothing paused, stopped or failed
     /// since): the callback only counts an underrun while this holds.
     audible: AtomicBool,
+    /// Milliseconds of song time skipped so far by silence skipping, ever increasing: the app
+    /// diffs it per play, so what was heard counts even though the clock jumped over it.
+    skipped_ms: AtomicU64,
     /// Milliseconds since the engine started when the queue was last reset (load, seek,
     /// handover): the callback ignores short takes before half a second after it.
     last_reset_ms: AtomicU64,
@@ -587,6 +590,7 @@ impl Shared {
             http_retries: AtomicU64::new(0),
             limiter_engaged: AtomicBool::new(false),
             audible: AtomicBool::new(false),
+            skipped_ms: AtomicU64::new(0),
             last_reset_ms: AtomicU64::new(0),
         }
     }
@@ -841,6 +845,12 @@ impl Shared {
         self.track_changes.lock().unwrap_or_else(|err| err.into_inner()).pop_front()
     }
 
+    /// Forgets handovers waiting to be picked up: a new track (or no track) makes them stale.
+    /// Only the app's tag filter saved it from applying one to the wrong song.
+    fn clear_track_changes(&self) {
+        self.track_changes.lock().unwrap_or_else(|err| err.into_inner()).clear();
+    }
+
     /// Playback speed: 0.5..=2.0, 1.0 is normal. Out-of-range values are clamped.
     fn speed(&self) -> f32 {
         f32::from_bits(self.speed.load(Ordering::Relaxed))
@@ -993,13 +1003,23 @@ impl Shared {
     }
 
     /// Jumps the clock forward by `skip` (skipped silence starts playing): the position keeps
-    /// counting song time while the duration stays the full length.
+    /// counting song time while the duration stays the full length. Every skipped stretch is
+    /// also added to the monotonic counter the app diffs per play (see [`Shared::skipped_secs`]).
     fn advance_clock(&self, skip: Duration) {
         if skip.is_zero() {
             return;
         }
+        self.skipped_ms.fetch_add(skip.as_millis() as u64, Ordering::Relaxed);
         let now = self.now();
         self.clock.lock().unwrap_or_else(|err| err.into_inner()).advance(skip, now);
+    }
+
+    /// Song time skipped so far by silence skipping, ever increasing. The app snapshots it when
+    /// a play starts and adds the delta while the song sounds, so skipped silence counts as heard
+    /// instead of looking like a seek. Monotonic on purpose: plays come and go, the counter does
+    /// not need a reset.
+    fn skipped_secs(&self) -> Duration {
+        Duration::from_millis(self.skipped_ms.load(Ordering::Relaxed))
     }
 
     fn set_is_stream(&self, is_stream: bool) {
@@ -1299,6 +1319,12 @@ impl Player {
         self.shared.set_volume(volume);
     }
 
+    /// Song time skipped so far by silence skipping, ever increasing (see
+    /// [`Shared::skipped_secs`]). The app diffs it per play.
+    pub fn skipped_secs(&self) -> Duration {
+        self.shared.skipped_secs()
+    }
+
     /// Current position, interpolated so it moves smoothly between audio callbacks.
     pub fn position(&self) -> Duration {
         self.shared.position()
@@ -1523,6 +1549,20 @@ mod tests {
         // One second of audio plus two skipped: the lyrics stay on the song.
         let position = shared.position().as_secs_f64();
         assert!((position - 3.0).abs() < 0.05, "{position}");
+    }
+
+    #[test]
+    fn skipped_silence_is_counted_for_the_listeners() {
+        let shared = Shared::new(48_000.0);
+        assert_eq!(shared.skipped_secs(), Duration::ZERO);
+        shared.set_clock_running(true);
+        shared.render(48_000);
+        shared.advance_clock(Duration::from_secs(2));
+        shared.advance_clock(Duration::from_millis(500));
+        assert_eq!(shared.skipped_secs(), Duration::from_millis(2500));
+        // A zero skip counts nothing and never moves anything.
+        shared.advance_clock(Duration::ZERO);
+        assert_eq!(shared.skipped_secs(), Duration::from_millis(2500));
     }
 
     #[test]

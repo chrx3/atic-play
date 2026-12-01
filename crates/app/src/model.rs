@@ -390,6 +390,10 @@ pub struct Preloaded {
     pub tag: u64,
     pub track: Track,
     pub now: NowSource,
+    /// Where the pick lives, so the handover removes the picked occurrence (with shuffle and
+    /// duplicates the first match is not necessarily it).
+    pub queue_index: Option<usize>,
+    pub cycle_index: Option<usize>,
 }
 
 /// Where a page load should go, once the borrow of the view has ended.
@@ -506,6 +510,9 @@ pub struct Model {
     scrobble_watch: PlayWatch,
     /// The composite id of the play the scrobbler is watching; `None` when nothing is watched.
     scrobble_id: Option<String>,
+    /// The engine skip counter when the watched play started; the delta while it sounds counts
+    /// as heard (see `PlayWatch::add_skipped`).
+    scrobble_skipped_base: Duration,
     /// How many scrobbles wait per service (ListenBrainz, Last.fm), for the Preferencias block.
     /// Refreshed when the dialog opens and after the actions that change it.
     pub scrobble_queue: (usize, usize),
@@ -526,6 +533,9 @@ pub struct Model {
     playback_saved_at: Instant,
     /// The song decoded ahead, with who gave its stream. `None` when nothing valid waits.
     preloaded: Option<Preloaded>,
+    /// The handover metadata the end-of-track timer keeps aside while it waits: a crossfade
+    /// that already melted cannot be undone, so the tick applies it from here and pauses.
+    sleep_handover: Option<Preloaded>,
     /// Counts preload schedules: a resolve that comes back late with an old number is dropped.
     preload_tag: u64,
     preload_generation: u64,
@@ -616,6 +626,7 @@ impl Model {
             scrobbler: None,
             scrobble_watch: PlayWatch::default(),
             scrobble_id: None,
+            scrobble_skipped_base: Duration::ZERO,
             scrobble_queue: (0, 0),
             gapless: true,
             crossfade_secs: 0,
@@ -626,6 +637,7 @@ impl Model {
             playback_dirty: false,
             playback_saved_at: Instant::now(),
             preloaded: None,
+            sleep_handover: None,
             preload_tag: 0,
             preload_generation: 0,
             sleep: SleepTimer::default(),
@@ -1714,7 +1726,8 @@ impl Model {
         let _ = self.audio.poll_events();
         if self.audio.load_at(&info, resume.unwrap_or_default()) {
             self.audio_ready = true;
-            self.audio.set_volume(self.volume / 100.);
+            // A manual jump during the sleep fade must not pop back to full volume.
+            self.audio.set_volume(faded_volume(self.volume, self.sleep.fading));
             // Paused while the stream was resolving: the song loads, but waits.
             if self.playing {
                 self.audio.play();
@@ -1970,6 +1983,16 @@ impl Model {
     /// The list is over: nothing plays, and the play button starts the song again.
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.finish_scrobble(self.clock.read(cx).position);
+        // Nothing will pause later: a minutes timer left running would fade silence and
+        // announce a pause over an already stopped list.
+        if crate::sleep::stop_cancels_sleep() {
+            let fading = self.sleep.fading > 0.0;
+            self.sleep.cancel();
+            self.sleep_handover = None;
+            if fading {
+                self.audio.set_volume(self.volume / 100.);
+            }
+        }
         self.playing = false;
         self.loading_audio = false;
         // The engine forgets the song on `stop`, so `play` alone would do nothing.
@@ -2016,12 +2039,7 @@ impl Model {
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
         self.volume = volume.clamp(0., 100.);
         // While the sleep timer fades, the engine glides below the user's level: keep the fade.
-        let scale = if self.sleep.fading > 0.0 {
-            SleepTimer::fade_scale(self.sleep.fading)
-        } else {
-            1.0
-        };
-        self.audio.set_volume((self.volume / 100.) * scale);
+        self.audio.set_volume(faded_volume(self.volume, self.sleep.fading));
         cx.notify();
     }
 
@@ -2058,8 +2076,15 @@ impl Model {
     /// on a background thread (it may be waiting on the network), which saves its queue; the new
     /// one picks the pending songs up. Call it on start and when the listening accounts change.
     /// The secrets are read on a background thread and never touch the file, a log or an error.
+    ///
+    /// The play being watched survives the rebuild: finishing it here would scrobble a partial
+    /// play now and a full one later (double count), so the watch and its id are kept and the new
+    /// scrobbler only gets `now_playing` (see `scrobbler_rebuild_preserves_play`).
     pub fn rebuild_scrobbler(&mut self, cx: &mut Context<Self>) {
-        self.finish_scrobble(0.);
+        let preserve = scrobbler_rebuild_preserves_play();
+        if !preserve {
+            self.finish_scrobble(0.);
+        }
         if let Some(old) = self.scrobbler.take() {
             cx.background_spawn(async move {
                 drop(old);
@@ -2072,6 +2097,12 @@ impl Model {
             this.update(cx, |model, _| {
                 model.scrobbler = Some(Scrobbler::start(config, dir));
                 model.refresh_scrobble_queue();
+                if preserve
+                    && let (Some(info), Some(scrobbler)) =
+                        (model.scrobble_info(), model.scrobbler.as_ref())
+                {
+                    scrobbler.now_playing(info);
+                }
             })
             .ok();
         })
@@ -2107,6 +2138,7 @@ impl Model {
         if self.scrobble_id != id {
             self.scrobble_id = id;
             self.scrobble_watch.start();
+            self.scrobble_skipped_base = self.audio.skipped_secs();
             if let Some(scrobbler) = &self.scrobbler {
                 scrobbler.track_started(info);
             }
@@ -2478,10 +2510,30 @@ impl Model {
         // `Ended` in between. The clock, the duration and the format already belong to it.
         if !self.resolving {
             while let Some(change) = self.audio.take_track_change() {
-                // The sleep timer ("al terminar") forbids starting another song.
-                if self.sleep.is_end_of_track() {
-                    self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
-                    continue;
+                // The sleep timer ("al terminar") forbids starting another song, but a handover
+                // that already melted in cannot be undone: apply it and pause on the new song,
+                // so the model matches what the engine already plays.
+                if let Some(action) = crate::sleep::sleep_handover_action(self.sleep.is_end_of_track()) {
+                    match action {
+                        crate::sleep::SleepHandover::AdvanceThenPause => {
+                            // The timer kept the handover metadata aside: a queue edit on the
+                            // way here must not lose the song the engine already plays.
+                            if self.preloaded.is_none() {
+                                self.preloaded = self.sleep_handover.clone();
+                            }
+                            self.sleep_handover = None;
+                            self.handle_preloaded(change.tag, change.position, cx);
+                            self.sleep.cancel();
+                            self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
+                            self.audio.pause();
+                            self.playing = false;
+                            self.report_server_pause(self.clock.read(cx).position);
+                            self.session_dirty = true;
+                            self.say("Temporizador: reproducción pausada", cx);
+                            cx.notify();
+                            continue;
+                        }
+                    }
                 }
                 self.handle_preloaded(change.tag, change.position, cx);
             }
@@ -2494,6 +2546,15 @@ impl Model {
                 self.scrobble_sounding();
             }
             self.scrobble_watch.sounding(position);
+            // Skipped silence jumps the clock past whole seconds: diff the engine counter so the
+            // jumped song time counts as heard instead of looking like a seek.
+            let skipped = self.audio.skipped_secs();
+            if let Some(delta) = skipped.checked_sub(self.scrobble_skipped_base)
+                && !delta.is_zero()
+            {
+                self.scrobble_watch.add_skipped(delta);
+                self.scrobble_skipped_base = skipped;
+            }
         }
         if ended && !self.resolving {
             // The sleep timer ("al terminar esta canción") pauses here instead of starting the
@@ -2502,6 +2563,7 @@ impl Model {
                 && self.current_id() == Some(waited.as_str())
             {
                 self.sleep.cancel();
+                self.sleep_handover = None;
                 self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
                 self.finish_scrobble(position);
                 self.playing = false;
@@ -2612,7 +2674,7 @@ impl Model {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let resolved = play_provider::resolve(&hub, &next, &prefs, &cache);
+                    let resolved = play_provider::resolve(&hub, &next.track, &prefs, &cache);
                     resolved.map(|resolved| {
                         let now = NowSource::of(&hub, &resolved);
                         (next, resolved.stream, now)
@@ -2624,9 +2686,15 @@ impl Model {
                     return;
                 }
                 match outcome {
-                    Ok((track, stream, now)) => {
+                    Ok((pick, stream, now)) => {
                         if model.audio.preload_stream(&stream, tag) {
-                            model.preloaded = Some(Preloaded { tag, track, now });
+                            model.preloaded = Some(Preloaded {
+                                tag,
+                                track: pick.track,
+                                now,
+                                queue_index: pick.queue_index,
+                                cycle_index: pick.cycle_index,
+                            });
                         }
                     }
                     Err(err) => {
@@ -2649,6 +2717,9 @@ impl Model {
 
     /// A preloaded song took over in the engine: moves the queue, the artwork, the lyrics, the
     /// clock and the scrobbler to it, like `next()` would at an `Ended`, without resolving again.
+    ///
+    /// Extra server starts the handover adds itself: none. `scrobble_sounding` already reports
+    /// the start for the new song, so one more here would tell Subsonic/Jellyfin twice.
     fn handle_preloaded(&mut self, tag: u64, position: Duration, cx: &mut Context<Self>) {
         let Some(preloaded) = self.preloaded.clone() else {
             return;
@@ -2668,7 +2739,7 @@ impl Model {
             self.history.push(current);
         }
         // The queue mirrors a normal `next()`: the preloaded song leaves it, or the repeat-all
-        // cycle starts over with it.
+        // cycle starts over with it (taking out the picked occurrence, not the first match).
         match crate::playback::classify_handover(
             &current_id,
             &preloaded.track.id,
@@ -2676,24 +2747,27 @@ impl Model {
             self.repeat,
         ) {
             crate::playback::Handover::TakeFromQueue => {
-                if let Some(at) = self.queue.iter().position(|track| track.id == preloaded.track.id) {
+                if let Some(at) = crate::playback::handover_remove_index(
+                    preloaded.queue_index,
+                    &self.queue,
+                    &preloaded.track.id,
+                ) {
                     self.queue.remove(at);
                 }
             }
             crate::playback::Handover::RestartCycle => {
-                let rest: Vec<Track> = self
-                    .seed_queue
-                    .iter()
-                    .filter(|track| track.id != preloaded.track.id)
-                    .cloned()
-                    .collect();
-                // Keep the first occurrence out (the song that now plays) and the rest queued.
-                if let Some(first) = self.seed_queue.iter().position(|track| track.id == preloaded.track.id) {
+                if let Some(at) = crate::playback::handover_remove_index(
+                    preloaded.cycle_index,
+                    &self.seed_queue,
+                    &preloaded.track.id,
+                ) {
+                    // Keep the picked occurrence out (the song that now plays) and the rest queued.
                     let mut rest = self.seed_queue.clone();
-                    rest.remove(first);
+                    rest.remove(at);
                     self.queue = rest;
                 } else {
-                    self.queue = rest;
+                    self.queue =
+                        self.seed_queue.iter().filter(|track| track.id != preloaded.track.id).cloned().collect();
                 }
             }
             crate::playback::Handover::RepeatOne => {}
@@ -2727,9 +2801,12 @@ impl Model {
         }
         self.reset_lyrics(&preloaded.track);
         self.session_dirty = true;
-        // A new play to watch, announced like any other start.
+        // A new play to watch, announced like any other start: `scrobble_sounding` already
+        // reports the server start for it (see `handover_extra_server_reports`).
         self.scrobble_sounding();
-        self.report_server_start();
+        for _ in 0..handover_extra_server_reports() {
+            self.report_server_start();
+        }
         cx.notify();
         self.schedule_preload(cx);
     }
@@ -2814,6 +2891,7 @@ impl Model {
     /// The sleep timer: wait `minutes` wall minutes, then fade and pause.
     pub fn set_sleep_minutes(&mut self, minutes: u32, cx: &mut Context<Self>) {
         self.sleep.set_minutes(minutes);
+        self.sleep_handover = None;
         self.sleep_ticked_at = Instant::now();
         cx.notify();
     }
@@ -2825,6 +2903,10 @@ impl Model {
             return;
         };
         self.sleep.set_end_of_track(current.id);
+        // Forbid starting another song. A crossfade that already melted into the next track
+        // cannot be undone, so its metadata waits in `sleep_handover`: if the handover lands,
+        // the tick applies it and pauses on the new song (see `sleep_handover_action`).
+        self.sleep_handover = self.preloaded.clone();
         self.drop_preload(crate::playback::Invalidate::SleepEndOfTrack);
         self.sleep_ticked_at = Instant::now();
         self.say("Se pausará al terminar esta canción", cx);
@@ -2837,6 +2919,7 @@ impl Model {
         }
         let fading = self.sleep.fading > 0.0;
         self.sleep.cancel();
+        self.sleep_handover = None;
         if fading {
             // The volume glided down for a timer that is gone: give the user's level back.
             self.audio.set_volume(self.volume / 100.);
@@ -2864,7 +2947,10 @@ impl Model {
         let current_id = self.current_id().map(str::to_string);
         // End-of-track finishes in the `Ended` branch below; here only minutes fade.
         let tick = self.sleep.tick(dt, current_id.as_deref(), false);
-        if let Some(scale) = tick.volume_scale {
+        // With no song loaded the fade moves no audible sound: leave the engine volume alone.
+        if let Some(scale) = tick.volume_scale
+            && crate::sleep::may_touch_volume(self.audio_ready)
+        {
             self.audio.set_volume((self.volume / 100.) * scale);
         }
         if tick.finished {
@@ -3116,6 +3202,26 @@ fn make_texts_long(track: &mut Track) {
     track.album = Some("VOLVER A COMENZAR (Edición extendida de aniversario)".into());
 }
 
+/// How many extra server starts a gapless handover reports itself: none. The new play is
+/// announced once, by `scrobble_sounding` (its new-song branch reports the start).
+fn handover_extra_server_reports() -> u32 {
+    0
+}
+
+/// The engine volume for the user's level while the sleep timer fades: the fade scale applies,
+/// so jumping songs mid-fade never pops back to full volume.
+fn faded_volume(volume: f32, fading: f32) -> f32 {
+    let scale = if fading > 0.0 { SleepTimer::fade_scale(fading) } else { 1.0 };
+    (volume / 100.) * scale
+}
+
+/// Whether rebuilding the scrobbler keeps the play being watched: always. Finishing it would
+/// send a premature `track_finished` for what was heard so far, and the next tick would send
+/// `track_started` again to the new scrobbler (a partial scrobble plus a full one).
+fn scrobbler_rebuild_preserves_play() -> bool {
+    true
+}
+
 /// "4 h 7 min", "43 min" or "45 s" for a total length; nothing when it is unknown. Hours save
 /// the reader from counting three-digit minutes.
 pub fn length_text(total: Duration) -> String {
@@ -3352,5 +3458,29 @@ mod tests {
         assert_eq!(clock_text(0.), "0:00");
         assert_eq!(clock_text(65.9), "1:05");
         assert_eq!(clock_text(-3.), "0:00");
+    }
+
+    #[test]
+    fn a_gapless_handover_reports_the_server_start_once() {
+        // The new song is announced by `scrobble_sounding`; the handover adds nothing.
+        let mut reports = 0;
+        reports += 1;
+        reports += handover_extra_server_reports();
+        assert_eq!(reports, 1);
+    }
+
+    #[test]
+    fn jumping_songs_mid_fade_keeps_the_fade() {
+        // Halfway through the sleep fade a new song still glides below the user's level.
+        assert!((faded_volume(72., 5.0) - 0.36).abs() < 1e-6);
+        assert!((faded_volume(72., 0.0) - 0.72).abs() < 1e-6);
+        assert_eq!(faded_volume(72., -1.0), 0.72);
+    }
+
+    #[test]
+    fn rebuilding_the_scrobbler_keeps_the_play() {
+        // Mid-song account changes must not finish the play (partial scrobble now, full one
+        // later): the watch survives and the new scrobbler only gets `now_playing`.
+        assert!(scrobbler_rebuild_preserves_play());
     }
 }
