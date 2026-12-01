@@ -49,6 +49,7 @@ mod badge;
 mod covers;
 mod dev;
 mod dialogs;
+mod ellipsis;
 mod icons;
 mod library;
 mod logging;

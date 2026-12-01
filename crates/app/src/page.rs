@@ -357,7 +357,7 @@ impl Page {
                                 s.on_surface_variant
                             }),
                     )
-                    .child(div().flex_1().min_w_0().child(crate::player::ellipsis::ellipsis(text)))
+                    .child(div().flex_1().min_w_0().child(crate::ellipsis::ellipsis(text)))
                     .on_click(move |_, _, cx| {
                         // Choosing a suggestion fills the field and searches it right away.
                         search.update(cx, |search, cx| {
@@ -695,13 +695,13 @@ impl Page {
                 div()
                     .text_size(px(14.))
                     .font_weight(FontWeight(500.))
-                    .child(crate::player::ellipsis::ellipsis(title)),
+                    .child(crate::ellipsis::ellipsis(title)),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(s.on_surface_variant)
-                    .child(crate::player::ellipsis::ellipsis(subtitle)),
+                    .child(crate::ellipsis::ellipsis(subtitle)),
             );
         if let Some(state) = &state {
             tile = interactive(tile, state, true, false);

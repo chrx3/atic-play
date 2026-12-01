@@ -26,12 +26,8 @@ use gpui_m3::{
     },
 };
 
-// Declared here and not in `main.rs` while that file is being edited by someone else: move the
-// `mod ellipsis;` there when it is free (and use `crate::ellipsis`).
-#[path = "ellipsis.rs"]
-pub mod ellipsis;
-
 use crate::covers::CoverCache;
+use crate::ellipsis;
 use crate::icons::icon;
 use crate::lyrics_view::{
     Flow, Kind, NEXT_OPACITY, PAINT_HZ, Row, Type, active_row, anchor_for, breath, build_rows,

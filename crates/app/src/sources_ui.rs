@@ -1166,7 +1166,7 @@ fn source_card(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child(crate::player::ellipsis::ellipsis(row.name.clone())))
+                .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child(crate::ellipsis::ellipsis(row.name.clone())))
                 .child(
                     div()
                         .flex()
@@ -1307,7 +1307,7 @@ fn source_card(
                             .min_w_0()
                             .type_style(BODY_MEDIUM)
                             .text_color(s.on_surface)
-                            .child(crate::player::ellipsis::ellipsis(sources::short_path(folder, 70))),
+                            .child(crate::ellipsis::ellipsis(sources::short_path(folder, 70))),
                     )
                     .child(
                         IconButton::new(eid(format!("source-folder-{id}-{index}")), "trash")
