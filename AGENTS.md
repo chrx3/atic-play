@@ -14,8 +14,10 @@ Atic Play es un reproductor de música de escritorio en Rust puro, con
 | `crates/account` (`play-account`) | Sesión de Google (llavero o archivo privado) y la ventana de login `atic-play-login` |
 | `crates/provider` (`play-provider`) | El contrato de proveedor de música (`Provider`), el `Hub` con ids compuestos `proveedor:id`, la resolución diferida de audio (`resolve`), emparejamiento entre proveedores, calidad y preferencias |
 | `crates/subsonic` (`play-subsonic`) | Proveedor Subsonic / OpenSubsonic (Navidrome, Airsonic) |
+| `crates/jellyfin` (`play-jellyfin`) | Proveedor Jellyfin: tu música del servidor, con portadas y letras |
+| `crates/external` (`play-external`) | Adaptadores externos: programas de terceros que traen música de otros servicios (ver `docs/EXTERNAL_PROVIDERS.md`) |
 | `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas y suena desde el disco |
-| `crates/app` (`atic-play`) | La app GPUI. Habla con un `Hub` de proveedores (`src/providers/`: YouTube Music `ytm`, el catálogo de prueba `fake` y las fuentes del usuario, que arma `providers::build_source`). Las fuentes (servidores Subsonic, carpetas) se administran en `src/sources_ui.rs` y su lógica pura está en `src/sources.rs` |
+| `crates/app` (`atic-play`) | La app GPUI. Habla con un `Hub` de proveedores (`src/providers/`: YouTube Music `ytm`, el catálogo de prueba `fake` y las fuentes del usuario, que arma `providers::build_source`). Las fuentes (servidores Subsonic y Jellyfin, adaptadores externos, carpetas) se administran en `src/sources_ui.rs` y su lógica pura está en `src/sources.rs` |
 
 La API pública de cada `lib.rs` es el contrato entre crates: no cambies nombres
 ni campos sin avisar en tu informe final.
