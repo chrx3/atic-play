@@ -1,0 +1,73 @@
+{
+ "Name": "Binaerpilot",
+ "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+ "Id": "9ebcc113abb3ee375dbf1d68c9576ed5",
+ "Etag": "2b29e89582d45d327e6ea755be469533",
+ "DateCreated": "2019-11-28T06:06:54.0000000Z",
+ "DateLastMediaAdded": "0001-01-01T00:00:00.0000000Z",
+ "CanDelete": false,
+ "CanDownload": false,
+ "SortName": "binaerpilot",
+ "ExternalUrls": [
+  {
+   "Name": "MusicBrainz Artist",
+   "Url": "https://musicbrainz.org/artist/9c6bddde-6228-4d9f-ad0d-03f6fcb19e13"
+  }
+ ],
+ "Path": "/media/Music/Binaerpilot",
+ "EnableMediaSourceDisplay": true,
+ "ChannelId": null,
+ "Taglines": [],
+ "Genres": [
+  "Electronic"
+ ],
+ "CumulativeRunTimeTicks": 6000000000,
+ "RunTimeTicks": 6000000000,
+ "PlayAccess": "Full",
+ "RemoteTrailers": [],
+ "ProviderIds": {
+  "MusicBrainzArtist": "9c6bddde-6228-4d9f-ad0d-03f6fcb19e13"
+ },
+ "IsFolder": true,
+ "ParentId": "e39f9aab6ddebd2843db37eeb6505fe0",
+ "Type": "MusicArtist",
+ "People": [],
+ "Studios": [],
+ "GenreItems": [
+  {
+   "Name": "Electronic",
+   "Id": "6ca4fc40460773bb0ac0cd7c74ca4807"
+  }
+ ],
+ "LocalTrailerCount": 0,
+ "UserData": {
+  "PlaybackPositionTicks": 0,
+  "PlayCount": 0,
+  "IsFavorite": true,
+  "Played": false,
+  "Key": "Artist-Musicbrainz-9c6bddde-6228-4d9f-ad0d-03f6fcb19e13",
+  "ItemId": "9ebcc113abb3ee375dbf1d68c9576ed5"
+ },
+ "RecursiveItemCount": 3,
+ "ChildCount": 3,
+ "SpecialFeatureCount": 0,
+ "DisplayPreferencesId": "184fdd0115d1192d2c763ca9df5e4ccc",
+ "Tags": [],
+ "PrimaryImageAspectRatio": 1,
+ "ImageTags": {
+  "Primary": "ac570184d1dceb91f6c47de54126557a"
+ },
+ "LocationType": "FileSystem",
+ "MediaType": "Unknown",
+ "LockedFields": [],
+ "TrailerCount": 0,
+ "MovieCount": 0,
+ "SeriesCount": 0,
+ "ProgramCount": 0,
+ "EpisodeCount": 0,
+ "SongCount": 3,
+ "AlbumCount": 0,
+ "ArtistCount": 0,
+ "MusicVideoCount": 0,
+ "LockData": false
+}

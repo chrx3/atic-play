@@ -1,0 +1,81 @@
+{
+ "Items": [
+  {
+   "Name": "Bend",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "a794b7c125d436df8dc2d870ad7b7e1e",
+   "HasLyrics": false,
+   "Container": "mp3",
+   "PremiereDate": "2006-01-01T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "a794b7c125d436df8dc2d870ad7b7e1e",
+     "Container": "mp3",
+     "Size": 6429605,
+     "Name": "01_binaerpilot_-_bend",
+     "IsRemote": false,
+     "RunTimeTicks": 2675461220,
+     "SupportsDirectStream": true,
+     "SupportsDirectPlay": true,
+     "Bitrate": 192254,
+     "MediaStreams": [
+      {
+       "Codec": "mp3",
+       "BitRate": 192000,
+       "Channels": 2,
+       "SampleRate": 44100,
+       "IsDefault": false,
+       "Type": "Audio",
+       "Index": 0
+      }
+     ]
+    }
+   ],
+   "ChannelId": null,
+   "RunTimeTicks": 2675461220,
+   "ProductionYear": 2006,
+   "IndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Audio",
+   "ParentBackdropItemId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+   "ParentBackdropImageTags": [
+    "025c78bd3f77fd7a91b7c5ce59c606b9"
+   ],
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 25,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-01T21:02:16.1807342Z",
+    "Played": true,
+    "Key": "a794b7c1-25d4-36df-8dc2-d870ad7b7e1e",
+    "ItemId": "a794b7c125d436df8dc2d870ad7b7e1e"
+   },
+   "Artists": [
+    "Binaerpilot"
+   ],
+   "ArtistItems": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "Album": "You Can't Stop Da Funk",
+   "AlbumId": "f21ea9ece4e6e26ec26ebfb81b82ad78",
+   "AlbumPrimaryImageTag": "95b159065964e1210d8c39d255920ebc",
+   "AlbumArtist": "Binaerpilot",
+   "AlbumArtists": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Audio",
+   "NormalizationGain": -6.6000004
+  }
+ ],
+ "TotalRecordCount": 1,
+ "StartIndex": 0
+}

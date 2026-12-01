@@ -1,0 +1,158 @@
+{
+ "Items": [
+  {
+   "Name": "Thunderdays",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "933e3a903b3ea327b4acfbeb46445b92",
+   "HasLyrics": false,
+   "Container": "mp3",
+   "PremiereDate": "0001-01-01T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "933e3a903b3ea327b4acfbeb46445b92",
+     "Container": "mp3",
+     "Size": 3405951,
+     "Name": "01_binaerpilot_-_thunderdays",
+     "IsRemote": false,
+     "RunTimeTicks": 1416881630,
+     "SupportsDirectStream": true,
+     "SupportsDirectPlay": true,
+     "Bitrate": 192306,
+     "MediaStreams": [
+      {
+       "Codec": "mp3",
+       "BitRate": 192000,
+       "Channels": 2,
+       "SampleRate": 44100,
+       "IsDefault": false,
+       "Type": "Audio",
+       "Index": 0
+      }
+     ]
+    }
+   ],
+   "ChannelId": null,
+   "RunTimeTicks": 1416881630,
+   "IndexNumber": 1,
+   "ProviderIds": {},
+   "IsFolder": false,
+   "Type": "Audio",
+   "ParentBackdropItemId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+   "ParentBackdropImageTags": [
+    "025c78bd3f77fd7a91b7c5ce59c606b9"
+   ],
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 15,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-01T21:05:44.3957086Z",
+    "Played": true,
+    "Key": "933e3a90-3b3e-a327-b4ac-fbeb46445b92",
+    "ItemId": "933e3a903b3ea327b4acfbeb46445b92"
+   },
+   "Artists": [
+    "Binaerpilot"
+   ],
+   "ArtistItems": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "Album": "Promo",
+   "AlbumId": "920673748d7c8a4aa03144614f1f947f",
+   "AlbumPrimaryImageTag": "dcdaa02d4c5425aa20d7dbd3dc0df5fc",
+   "AlbumArtist": "Binaerpilot",
+   "AlbumArtists": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Audio",
+   "NormalizationGain": -8.7,
+   "AlbumNormalizationGain": -8.1
+  },
+  {
+   "Name": "Cornered! (Promo Edit)",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "3f5cc1daea4e59e9204d939ba3e5345e",
+   "HasLyrics": false,
+   "Container": "mp3",
+   "PremiereDate": "0001-01-01T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "3f5cc1daea4e59e9204d939ba3e5345e",
+     "Container": "mp3",
+     "Size": 4125791,
+     "Name": "04_binaerpilot_-_cornered_promo",
+     "IsRemote": false,
+     "RunTimeTicks": 1716506120,
+     "SupportsDirectStream": true,
+     "SupportsDirectPlay": true,
+     "Bitrate": 192287,
+     "MediaStreams": [
+      {
+       "Codec": "mp3",
+       "BitRate": 192000,
+       "Channels": 2,
+       "SampleRate": 44100,
+       "IsDefault": false,
+       "Type": "Audio",
+       "Index": 0
+      }
+     ]
+    }
+   ],
+   "ChannelId": null,
+   "RunTimeTicks": 1716506120,
+   "IndexNumber": 4,
+   "ProviderIds": {},
+   "IsFolder": false,
+   "Type": "Audio",
+   "ParentBackdropItemId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+   "ParentBackdropImageTags": [
+    "025c78bd3f77fd7a91b7c5ce59c606b9"
+   ],
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 11,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-01T19:41:22.8440794Z",
+    "Played": true,
+    "Key": "3f5cc1da-ea4e-59e9-204d-939ba3e5345e",
+    "ItemId": "3f5cc1daea4e59e9204d939ba3e5345e"
+   },
+   "Artists": [
+    "Binaerpilot"
+   ],
+   "ArtistItems": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "Album": "Promo",
+   "AlbumId": "920673748d7c8a4aa03144614f1f947f",
+   "AlbumPrimaryImageTag": "dcdaa02d4c5425aa20d7dbd3dc0df5fc",
+   "AlbumArtist": "Binaerpilot",
+   "AlbumArtists": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Audio",
+   "NormalizationGain": -7.5,
+   "AlbumNormalizationGain": -8.1
+  }
+ ],
+ "TotalRecordCount": 2,
+ "StartIndex": 0
+}

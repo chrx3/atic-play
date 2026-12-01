@@ -1,0 +1,78 @@
+{
+ "Name": "You Can't Stop Da Funk",
+ "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+ "Id": "f21ea9ece4e6e26ec26ebfb81b82ad78",
+ "Etag": "058a30eddcd5dc22d5f0a9a39ab33905",
+ "DateCreated": "2019-11-28T06:06:54.0000000Z",
+ "DateLastMediaAdded": "0001-01-01T00:00:00.0000000Z",
+ "CanDelete": false,
+ "CanDownload": false,
+ "SortName": "you cant stop da funk",
+ "PremiereDate": "2006-01-01T00:00:00.0000000Z",
+ "ExternalUrls": [
+  {
+   "Name": "MusicBrainz Album",
+   "Url": "https://musicbrainz.org/release/5f5d9747-63ca-48da-9978-10e7d2285374"
+  },
+  {
+   "Name": "MusicBrainz Release Group",
+   "Url": "https://musicbrainz.org/release-group/c7242baf-bd79-363c-a780-f713547faf9e"
+  }
+ ],
+ "Path": "/media/Music/Binaerpilot/You Can't Stop Da Funk",
+ "EnableMediaSourceDisplay": true,
+ "ChannelId": null,
+ "Taglines": [],
+ "Genres": [
+  "Electronic"
+ ],
+ "CumulativeRunTimeTicks": 2400000000,
+ "RunTimeTicks": 2400000000,
+ "PlayAccess": "Full",
+ "ProductionYear": 2006,
+ "RemoteTrailers": [],
+ "ProviderIds": {
+  "MusicBrainzAlbum": "5f5d9747-63ca-48da-9978-10e7d2285374",
+  "MusicBrainzReleaseGroup": "c7242baf-bd79-363c-a780-f713547faf9e"
+ },
+ "IsFolder": true,
+ "ParentId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+ "Type": "MusicAlbum",
+ "People": [],
+ "Studios": [],
+ "GenreItems": [
+  {
+   "Name": "Electronic",
+   "Id": "6ca4fc40460773bb0ac0cd7c74ca4807"
+  }
+ ],
+ "ParentBackdropItemId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+ "ParentBackdropImageTags": [
+  "025c78bd3f77fd7a91b7c5ce59c606b9"
+ ],
+ "LocalTrailerCount": 0,
+ "UserData": {
+  "PlaybackPositionTicks": 0,
+  "PlayCount": 0,
+  "IsFavorite": true,
+  "Played": false,
+  "Key": "MusicAlbum-MusicBrainzReleaseGroup-c7242baf-bd79-363c-a780-f713547faf9e",
+  "ItemId": "f21ea9ece4e6e26ec26ebfb81b82ad78"
+ },
+ "RecursiveItemCount": 1,
+ "ChildCount": 1,
+ "SpecialFeatureCount": 0,
+ "DisplayPreferencesId": "f13d7f51d4f1f8b6fcd620855eb88c1e",
+ "Tags": [],
+ "PrimaryImageAspectRatio": 1,
+ "Artists": [],
+ "ArtistItems": [],
+ "AlbumArtists": [],
+ "ImageTags": {
+  "Primary": "95b159065964e1210d8c39d255920ebc"
+ },
+ "LocationType": "FileSystem",
+ "MediaType": "Unknown",
+ "LockedFields": [],
+ "LockData": false
+}

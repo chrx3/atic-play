@@ -1,0 +1,49 @@
+{
+ "Items": [
+  {
+   "Name": "Binaerpilot",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "d970eee82134b487f1df37d753fab1f9",
+   "ChannelId": null,
+   "RunTimeTicks": 5400000000,
+   "IsFolder": true,
+   "Type": "Playlist",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 0,
+    "IsFavorite": false,
+    "Played": false,
+    "Key": "d970eee8-2134-b487-f1df-37d753fab1f9",
+    "ItemId": "d970eee82134b487f1df37d753fab1f9"
+   },
+   "ChildCount": 16,
+   "ImageTags": {
+    "Primary": "6b4a2f39fa9296635ea9103632808bed"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Audio"
+  },
+  {
+   "Name": "Ff",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "b6aecfb0ead55094258621b132e79adc",
+   "ChannelId": null,
+   "RunTimeTicks": 0,
+   "IsFolder": true,
+   "Type": "Playlist",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 0,
+    "IsFavorite": false,
+    "Played": false,
+    "Key": "b6aecfb0-ead5-5094-2586-21b132e79adc",
+    "ItemId": "b6aecfb0ead55094258621b132e79adc"
+   },
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Audio"
+  }
+ ],
+ "TotalRecordCount": 2,
+ "StartIndex": 0
+}

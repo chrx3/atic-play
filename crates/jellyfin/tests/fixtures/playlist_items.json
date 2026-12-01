@@ -1,0 +1,315 @@
+{
+ "Items": [
+  {
+   "Name": "Thunderdays",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "933e3a903b3ea327b4acfbeb46445b92",
+   "PlaylistItemId": "933e3a903b3ea327b4acfbeb46445b92",
+   "HasLyrics": false,
+   "Container": "mp3",
+   "PremiereDate": "0001-01-01T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "933e3a903b3ea327b4acfbeb46445b92",
+     "Container": "mp3",
+     "Size": 3405951,
+     "Name": "01_binaerpilot_-_thunderdays",
+     "IsRemote": false,
+     "RunTimeTicks": 1416881630,
+     "SupportsDirectStream": true,
+     "SupportsDirectPlay": true,
+     "Bitrate": 192306,
+     "MediaStreams": [
+      {
+       "Codec": "mp3",
+       "BitRate": 192000,
+       "Channels": 2,
+       "SampleRate": 44100,
+       "IsDefault": false,
+       "Type": "Audio",
+       "Index": 0
+      }
+     ]
+    }
+   ],
+   "ChannelId": null,
+   "RunTimeTicks": 1416881630,
+   "IndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Audio",
+   "ParentBackdropItemId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+   "ParentBackdropImageTags": [
+    "025c78bd3f77fd7a91b7c5ce59c606b9"
+   ],
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 15,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-01T21:05:44.3957086Z",
+    "Played": true,
+    "Key": "933e3a90-3b3e-a327-b4ac-fbeb46445b92",
+    "ItemId": "933e3a903b3ea327b4acfbeb46445b92"
+   },
+   "Artists": [
+    "Binaerpilot"
+   ],
+   "ArtistItems": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "Album": "Promo",
+   "AlbumId": "920673748d7c8a4aa03144614f1f947f",
+   "AlbumPrimaryImageTag": "dcdaa02d4c5425aa20d7dbd3dc0df5fc",
+   "AlbumArtist": "Binaerpilot",
+   "AlbumArtists": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Audio",
+   "NormalizationGain": -8.7,
+   "AlbumNormalizationGain": -8.1
+  },
+  {
+   "Name": "Cornered! (Promo Edit)",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "3f5cc1daea4e59e9204d939ba3e5345e",
+   "PlaylistItemId": "3f5cc1daea4e59e9204d939ba3e5345e",
+   "HasLyrics": false,
+   "Container": "mp3",
+   "PremiereDate": "0001-01-01T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "3f5cc1daea4e59e9204d939ba3e5345e",
+     "Container": "mp3",
+     "Size": 4125791,
+     "Name": "04_binaerpilot_-_cornered_promo",
+     "IsRemote": false,
+     "RunTimeTicks": 1716506120,
+     "SupportsDirectStream": true,
+     "SupportsDirectPlay": true,
+     "Bitrate": 192287,
+     "MediaStreams": [
+      {
+       "Codec": "mp3",
+       "BitRate": 192000,
+       "Channels": 2,
+       "SampleRate": 44100,
+       "IsDefault": false,
+       "Type": "Audio",
+       "Index": 0
+      }
+     ]
+    }
+   ],
+   "ChannelId": null,
+   "RunTimeTicks": 1716506120,
+   "IndexNumber": 4,
+   "IsFolder": false,
+   "Type": "Audio",
+   "ParentBackdropItemId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+   "ParentBackdropImageTags": [
+    "025c78bd3f77fd7a91b7c5ce59c606b9"
+   ],
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 11,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-01T19:41:22.8440794Z",
+    "Played": true,
+    "Key": "3f5cc1da-ea4e-59e9-204d-939ba3e5345e",
+    "ItemId": "3f5cc1daea4e59e9204d939ba3e5345e"
+   },
+   "Artists": [
+    "Binaerpilot"
+   ],
+   "ArtistItems": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "Album": "Promo",
+   "AlbumId": "920673748d7c8a4aa03144614f1f947f",
+   "AlbumPrimaryImageTag": "dcdaa02d4c5425aa20d7dbd3dc0df5fc",
+   "AlbumArtist": "Binaerpilot",
+   "AlbumArtists": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Audio",
+   "NormalizationGain": -7.5,
+   "AlbumNormalizationGain": -8.1
+  },
+  {
+   "Name": "Bend",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "a794b7c125d436df8dc2d870ad7b7e1e",
+   "PlaylistItemId": "a794b7c125d436df8dc2d870ad7b7e1e",
+   "HasLyrics": false,
+   "Container": "mp3",
+   "PremiereDate": "2006-01-01T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "a794b7c125d436df8dc2d870ad7b7e1e",
+     "Container": "mp3",
+     "Size": 6429605,
+     "Name": "01_binaerpilot_-_bend",
+     "IsRemote": false,
+     "RunTimeTicks": 2675461220,
+     "SupportsDirectStream": true,
+     "SupportsDirectPlay": true,
+     "Bitrate": 192254,
+     "MediaStreams": [
+      {
+       "Codec": "mp3",
+       "BitRate": 192000,
+       "Channels": 2,
+       "SampleRate": 44100,
+       "IsDefault": false,
+       "Type": "Audio",
+       "Index": 0
+      }
+     ]
+    }
+   ],
+   "ChannelId": null,
+   "RunTimeTicks": 2675461220,
+   "ProductionYear": 2006,
+   "IndexNumber": 1,
+   "IsFolder": false,
+   "Type": "Audio",
+   "ParentBackdropItemId": "9ebcc113abb3ee375dbf1d68c9576ed5",
+   "ParentBackdropImageTags": [
+    "025c78bd3f77fd7a91b7c5ce59c606b9"
+   ],
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 25,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-01T21:02:16.1807342Z",
+    "Played": true,
+    "Key": "a794b7c1-25d4-36df-8dc2-d870ad7b7e1e",
+    "ItemId": "a794b7c125d436df8dc2d870ad7b7e1e"
+   },
+   "Artists": [
+    "Binaerpilot"
+   ],
+   "ArtistItems": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "Album": "You Can't Stop Da Funk",
+   "AlbumId": "f21ea9ece4e6e26ec26ebfb81b82ad78",
+   "AlbumPrimaryImageTag": "95b159065964e1210d8c39d255920ebc",
+   "AlbumArtist": "Binaerpilot",
+   "AlbumArtists": [
+    {
+     "Name": "Binaerpilot",
+     "Id": "9ebcc113abb3ee375dbf1d68c9576ed5"
+    }
+   ],
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Audio",
+   "NormalizationGain": -6.6000004
+  },
+  {
+   "Name": "Jellyfin",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "90b750a2cec4eb338c0dab3b40b8bb13",
+   "PlaylistItemId": "90b750a2cec4eb338c0dab3b40b8bb13",
+   "HasLyrics": false,
+   "Container": "flac",
+   "PremiereDate": "2024-01-01T00:00:00.0000000Z",
+   "MediaSources": [
+    {
+     "Protocol": "File",
+     "Id": "90b750a2cec4eb338c0dab3b40b8bb13",
+     "Container": "flac",
+     "Size": 17494001,
+     "Name": "Jellyfin",
+     "IsRemote": false,
+     "RunTimeTicks": 1830508539,
+     "SupportsDirectStream": true,
+     "SupportsDirectPlay": true,
+     "Bitrate": 764552,
+     "MediaStreams": [
+      {
+       "Codec": "flac",
+       "BitRate": 764552,
+       "BitDepth": 16,
+       "Channels": 2,
+       "SampleRate": 48000,
+       "IsDefault": false,
+       "Type": "Audio",
+       "Index": 0
+      },
+      {
+       "Codec": "png",
+       "IsDefault": false,
+       "Type": "EmbeddedImage",
+       "Index": 1
+      }
+     ]
+    }
+   ],
+   "ChannelId": null,
+   "RunTimeTicks": 1830508539,
+   "ProductionYear": 2024,
+   "IndexNumber": 10,
+   "IsFolder": false,
+   "Type": "Audio",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 55,
+    "IsFavorite": false,
+    "LastPlayedDate": "2026-12-01T21:04:16.7517683Z",
+    "Played": true,
+    "Key": "90b750a2-cec4-eb33-8c0d-ab3b40b8bb13",
+    "ItemId": "90b750a2cec4eb338c0dab3b40b8bb13"
+   },
+   "Artists": [
+    "Leap Fidei"
+   ],
+   "ArtistItems": [
+    {
+     "Name": "Leap Fidei",
+     "Id": "78e6763b3d9b58c349a58ce5eb7877c1"
+    }
+   ],
+   "Album": "Nemesis",
+   "AlbumId": "f7e6d83954e06a0d46724a6068fa21ff",
+   "AlbumPrimaryImageTag": "45ff5f4520bf2b3e9e7410e4c8766cb1",
+   "AlbumArtist": "Leap Fidei",
+   "AlbumArtists": [
+    {
+     "Name": "Leap Fidei",
+     "Id": "78e6763b3d9b58c349a58ce5eb7877c1"
+    }
+   ],
+   "ImageTags": {
+    "Primary": "e6ee40d5a27e25e143eebbe5b9bb489f"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Audio",
+   "NormalizationGain": -4.3999996
+  }
+ ],
+ "TotalRecordCount": 4,
+ "StartIndex": 0
+}

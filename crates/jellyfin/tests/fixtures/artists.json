@@ -1,0 +1,70 @@
+{
+ "Items": [
+  {
+   "Name": "Binaerpilot",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "9ebcc113abb3ee375dbf1d68c9576ed5",
+   "ChannelId": null,
+   "RunTimeTicks": 6000000000,
+   "IsFolder": true,
+   "Type": "MusicArtist",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 0,
+    "IsFavorite": true,
+    "Played": false,
+    "Key": "Artist-Binaerpilot",
+    "ItemId": "9ebcc113abb3ee375dbf1d68c9576ed5"
+   },
+   "ImageTags": {
+    "Primary": "ac570184d1dceb91f6c47de54126557a"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Unknown"
+  },
+  {
+   "Name": "Joshua Boniface",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "6330eeddf969d120c0c4c054770f0ee0",
+   "ChannelId": null,
+   "RunTimeTicks": 3254508839,
+   "IsFolder": true,
+   "Type": "MusicArtist",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 0,
+    "IsFavorite": false,
+    "Played": false,
+    "Key": "Artist-Joshua Boniface",
+    "ItemId": "6330eeddf969d120c0c4c054770f0ee0"
+   },
+   "ImageTags": {},
+   "LocationType": "FileSystem",
+   "MediaType": "Unknown"
+  },
+  {
+   "Name": "Leap Fidei",
+   "ServerId": "f0b3381645f04afb9a0e392e74b6a1b0",
+   "Id": "78e6763b3d9b58c349a58ce5eb7877c1",
+   "ChannelId": null,
+   "RunTimeTicks": 1830508539,
+   "IsFolder": true,
+   "Type": "MusicArtist",
+   "UserData": {
+    "PlaybackPositionTicks": 0,
+    "PlayCount": 0,
+    "IsFavorite": true,
+    "Played": false,
+    "Key": "Artist-Leap Fidei",
+    "ItemId": "78e6763b3d9b58c349a58ce5eb7877c1"
+   },
+   "ImageTags": {
+    "Primary": "9d23a06a81f0004b69b76dfa96c51a58"
+   },
+   "LocationType": "FileSystem",
+   "MediaType": "Unknown"
+  }
+ ],
+ "TotalRecordCount": 3,
+ "StartIndex": 0
+}
