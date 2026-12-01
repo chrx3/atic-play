@@ -13,3 +13,10 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+# sha256 of the adapter executable (consent) — already in the lock.
+sha2 = "0.10"
+hex = "0.4"
+
+[[bin]]
+name = "play-external-demo-adapter"
+path = "src/bin/demo_adapter.rs"
