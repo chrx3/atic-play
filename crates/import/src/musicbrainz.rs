@@ -314,7 +314,7 @@ fn recording_of(value: &serde_json::Value) -> Option<Recording> {
         .map(|list| {
             list.iter()
                 .filter_map(|isrc| isrc.as_str())
-                .map(|isrc| normalize_isrc(isrc))
+                .map(normalize_isrc)
                 .filter(|isrc| !isrc.is_empty())
                 .collect()
         })
