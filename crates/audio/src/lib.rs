@@ -14,16 +14,31 @@
 //!
 //! None of the public methods block: the work happens on those threads and the results come back
 //! as [`Event`]s.
+//!
+//! # When things go wrong
+//!
+//! * An error is reported as [`Event::Error`] **followed by** the [`Event::State`] it causes
+//!   (`Idle`), in that order, so the app can tell why the state changed. The engine keeps the
+//!   track: [`Player::play`] or [`Player::seek`] start it again from where it stopped (or from the
+//!   requested position), and [`Player::resume_position`] says where that was.
+//! * When the signed URL of the stream stops working (HTTP 401, 403 or 410) the error text is
+//!   [`SOURCE_EXPIRED_MESSAGE`]; [`is_source_expired`] recognises it. The app can then resolve a
+//!   new URL and call [`Player::load_at`] with [`Player::resume_position`].
+//! * If the output device goes away (headphones unplugged) or the system default changes, the
+//!   engine opens the new default device and carries on from the same position. With no device at
+//!   all it reports an error and tries again every couple of seconds.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::HostTrait;
 
 mod decode;
+mod device;
 mod dsp;
+mod engine;
 mod http;
 mod position;
 mod queue;
@@ -37,13 +52,24 @@ use queue::Queue;
 /// How long the engine waits for the first audio of a track before it gives up.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The text of the [`Event::Error`] sent when the URL of the stream is no longer valid (it
+/// expired or was revoked). The app answers by asking for a fresh URL.
+pub const SOURCE_EXPIRED_MESSAGE: &str =
+    "el enlace de la canción expiró o ya no es válido (HTTP 401, 403 o 410)";
+
+/// Whether an [`Event::Error`] message says the URL of the stream expired.
+pub fn is_source_expired(message: &str) -> bool {
+    message.contains(SOURCE_EXPIRED_MESSAGE)
+}
+
 /// What to play. Mirrors the fields of `play_ytmusic::Stream` that matter here.
 #[derive(Clone, Debug)]
 pub struct Source {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub content_length: Option<u64>,
-    /// Extra gain in dB (volume normalization). 0 = none.
+    /// Extra gain in dB (volume normalization). 0 = none. The engine never amplifies: anything
+    /// above `dsp::MAX_NORMALIZATION_GAIN_DB` (0 dB) is treated as 0 dB.
     pub gain_db: f32,
 }
 
@@ -63,6 +89,8 @@ pub enum Event {
     State(State),
     /// The total length, as soon as the decoder knows it.
     Duration(Duration),
+    /// Something went wrong and playback stopped. The `State` change it causes comes right after
+    /// it. See [`is_source_expired`] for the one failure the app can fix by itself.
     Error(String),
 }
 
@@ -75,7 +103,8 @@ pub struct Player {
 
 /// What the app asks the engine to do.
 enum Command {
-    Load(Source),
+    /// A new track, starting at the given position.
+    Load(Source, Duration),
     Play,
     Pause,
     Stop,
@@ -102,6 +131,10 @@ struct Shared {
     gain: AtomicU32,
     /// A seek the decoder still has to apply.
     seek: Mutex<Option<(u64, Duration)>>,
+    /// Where the last error interrupted the track, for a later restart.
+    resume_at: Mutex<Option<Duration>>,
+    /// What the output stream said when it failed. The engine rebuilds the stream.
+    device_error: Mutex<Option<String>>,
     /// Milliseconds since the engine started when the last data arrived.
     progress: AtomicU32,
 }
@@ -118,6 +151,8 @@ impl Shared {
             gain_db: AtomicU32::new(0.0f32.to_bits()),
             gain: AtomicU32::new(1.0f32.to_bits()),
             seek: Mutex::new(None),
+            resume_at: Mutex::new(None),
+            device_error: Mutex::new(None),
             progress: AtomicU32::new(0),
         }
     }
@@ -136,7 +171,7 @@ impl Shared {
         }
         let next = state::next(*current, state::Change::AudioStarted);
         *current = next;
-        drop(current);
+        // The event goes out while the state is locked, so events and states keep their order.
         self.push_event(Event::State(next));
     }
 
@@ -164,7 +199,6 @@ impl Shared {
             return;
         }
         *current = state;
-        drop(current);
         self.push_event(Event::State(state));
     }
 
@@ -173,16 +207,51 @@ impl Shared {
     }
 
     /// Reports a failure and stops playing.
+    ///
+    /// The app gets `Event::Error` first and the `Event::State` it causes right after. Both are
+    /// queued while the state is locked, so no other thread can slip an event in between.
     fn report_error(&self, message: String) {
         log::warn!("motor de audio: {message}");
+        // Where the track was interrupted, so it can be started again from there.
+        *self.resume_at.lock().unwrap_or_else(|err| err.into_inner()) = Some(self.position());
         // Whatever was decoded belongs to a track that will not play: drop it, and stop the
         // clock where it is. Otherwise the queue would keep sounding and then report `Ended`,
         // which the app would read as "the song is over" and start the next one.
         self.queue.reset();
         self.seek_clock(Duration::ZERO);
         self.set_clock_running(false);
+        let mut current = self.state.lock().unwrap_or_else(|err| err.into_inner());
         self.push_event(Event::Error(message));
-        self.set_state(state::next(self.state(), state::Change::Failed));
+        let next = state::next(*current, state::Change::Failed);
+        if *current != next {
+            *current = next;
+            self.push_event(Event::State(next));
+        }
+    }
+
+    /// Where the last error interrupted the track.
+    fn resume_at(&self) -> Option<Duration> {
+        *self.resume_at.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn clear_resume_at(&self) {
+        *self.resume_at.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+
+    /// The output stream failed (the device was unplugged, say). Called from cpal's thread.
+    fn device_failed(&self, message: String) {
+        *self.device_error.lock().unwrap_or_else(|err| err.into_inner()) = Some(message);
+    }
+
+    fn take_device_error(&self) -> Option<String> {
+        self.device_error.lock().unwrap_or_else(|err| err.into_inner()).take()
+    }
+
+    /// The output device runs at `rate` now: the queue and the clock follow it.
+    fn set_rate(&self, rate: u32) {
+        self.queue.set_capacity(rate as usize * 10);
+        let now = self.now();
+        self.clock.lock().unwrap_or_else(|err| err.into_inner()).set_rate(rate as f64, now);
     }
 
     /// The gain the callback should ramp towards.
@@ -203,7 +272,7 @@ impl Shared {
     fn refresh_gain(&self) {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let gain_db = f32::from_bits(self.gain_db.load(Ordering::Relaxed));
-        let gain = volume * dsp::db_to_gain(gain_db);
+        let gain = volume * dsp::normalization_gain(gain_db);
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
     }
 
@@ -245,15 +314,21 @@ impl Player {
     pub fn new() -> Result<Self> {
         let host = cpal::default_host();
         let device = host.default_output_device().context("no hay un dispositivo de salida de audio")?;
-        let config = pick_config(&device)?;
+        let config = device::pick_config(&device)?;
+        let format = engine::Format { rate: config.sample_rate().0, channels: config.channels() as usize };
 
-        let shared = Arc::new(Shared::new(config.sample_rate().0 as f64));
+        let shared = Arc::new(Shared::new(format.rate as f64));
         let (commands, receiver) = mpsc::channel();
         let engine_shared = Arc::clone(&shared);
 
         std::thread::Builder::new()
             .name("atic-audio-engine".into())
-            .spawn(move || engine_loop(receiver, device, config, engine_shared))
+            .spawn(move || {
+                // The stream lives on this thread: some platforms do not let it move.
+                let (output, failure) = device::DeviceOutput::open(device, config, Arc::clone(&engine_shared));
+                let engine = engine::Engine::new(engine_shared, output, format, failure);
+                engine::run(engine, receiver);
+            })
             .context("no se pudo iniciar el motor de audio")?;
 
         Ok(Player { shared, commands })
@@ -261,7 +336,13 @@ impl Player {
 
     /// Stops what is playing and starts `source`.
     pub fn load(&self, source: Source) {
-        let _ = self.commands.send(Command::Load(source));
+        self.load_at(source, Duration::ZERO);
+    }
+
+    /// Like [`Player::load`], but starts `start` into the track. It is how the app carries on
+    /// after an expired URL: ask for a new one, then load it at [`Player::resume_position`].
+    pub fn load_at(&self, source: Source, start: Duration) {
+        let _ = self.commands.send(Command::Load(source, start));
     }
 
     pub fn play(&self) {
@@ -294,193 +375,15 @@ impl Player {
         self.shared.state()
     }
 
+    /// Where the last error interrupted the track (the position is reset to zero when it
+    /// happens). `None` when nothing failed since the last `load` or `stop`.
+    pub fn resume_position(&self) -> Option<Duration> {
+        self.shared.resume_at()
+    }
+
     pub fn poll_events(&self) -> Vec<Event> {
         let mut events = self.shared.events.lock().unwrap_or_else(|err| err.into_inner());
         std::mem::take(&mut *events)
-    }
-}
-
-/// Picks a configuration the engine can work with: f32 samples, at most two channels.
-fn pick_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig> {
-    let default = device
-        .default_output_config()
-        .context("el dispositivo de audio no tiene una configuración de salida")?;
-    if default.sample_format() == cpal::SampleFormat::F32 {
-        return Ok(default);
-    }
-
-    let mut fallback = None;
-    let ranges = device.supported_output_configs().context("no se pudieron ver los formatos del dispositivo")?;
-    for range in ranges {
-        if range.sample_format() != cpal::SampleFormat::F32 || range.channels() > 2 {
-            continue;
-        }
-        let rate = range.max_sample_rate().min(cpal::SampleRate(48_000));
-        let Some(config) = range.try_with_sample_rate(rate) else { continue };
-        if range.channels() == 2 {
-            return Ok(config);
-        }
-        fallback.get_or_insert(config);
-    }
-    fallback.ok_or_else(|| {
-        anyhow::anyhow!(
-            "el dispositivo de audio no ofrece una salida de 32 bits en coma flotante (y el motor la necesita)"
-        )
-    })
-}
-
-/// Builds the output stream and the callback that feeds it.
-fn build_stream(
-    device: &cpal::Device,
-    config: &cpal::SupportedStreamConfig,
-    shared: &Arc<Shared>,
-) -> Result<cpal::Stream> {
-    let channels = config.channels() as usize;
-    let rate = config.sample_rate().0 as f32;
-
-    let data_shared = Arc::clone(shared);
-    let error_shared = Arc::clone(shared);
-    let mut ramp = dsp::Ramp::fixed(0.0);
-
-    let stream = device
-        .build_output_stream::<f32, _, _>(
-            &config.config(),
-            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                let frames = out.len() / channels.max(1);
-                out.fill(0.0);
-
-                // Take whatever the decoder has ready.
-                let (samples, count) = data_shared.queue.take(frames);
-                if count > 0 {
-                    let wanted = count * channels;
-                    out[..wanted].copy_from_slice(&samples[..wanted]);
-                }
-
-                // Apply the volume with a short ramp so there are no clicks.
-                let target = data_shared.target_gain();
-                ramp.set_target(target, rate, 15.0);
-                for sample in out.iter_mut() {
-                    *sample *= ramp.next();
-                }
-
-                // Only the frames with audio move the position: while the track is loading (or
-                // stalled) the callback keeps running with nothing to play, and counting those
-                // frames would put the clock ahead of the sound.
-                data_shared.render(count as u64);
-            },
-            move |err| {
-                error_shared.report_error(format!("el dispositivo de audio falló: {err}"));
-            },
-            None,
-        )
-        .context("no se pudo abrir el dispositivo de audio")?;
-
-    Ok(stream)
-}
-
-/// The engine's main loop: it owns the device and reacts to what the app asks for.
-fn engine_loop(
-    commands: mpsc::Receiver<Command>,
-    device: cpal::Device,
-    config: cpal::SupportedStreamConfig,
-    shared: Arc<Shared>,
-) {
-    let channels = config.channels() as usize;
-    let rate = config.sample_rate().0;
-
-    let stream = match build_stream(&device, &config, &shared) {
-        Ok(stream) => stream,
-        Err(err) => {
-            shared.report_error(format!("{err:#}"));
-            return;
-        }
-    };
-
-    let mut decoder: Option<decode::DecoderHandle> = None;
-    let mut running = false;
-
-    loop {
-        // Did the song finish? Only a track that was playing can end: an error also empties the
-        // queue, and that must not start the next song.
-        if running && shared.state() == State::Playing && shared.queue.is_drained() {
-            shared.set_state(state::next(shared.state(), state::Change::Ended));
-            shared.set_clock_running(false);
-            running = false;
-        }
-
-        // Is the load stuck? The engine must never stay in `Loading` silently.
-        if shared.state() == State::Loading && shared.since_progress() > LOAD_TIMEOUT {
-            if let Some(mut handle) = decoder.take() {
-                handle.stop();
-            }
-            shared.report_error("la carga se tardó demasiado: no llegó el audio a tiempo".into());
-        }
-
-        match commands.recv_timeout(Duration::from_millis(50)) {
-            Ok(Command::Load(source)) => {
-                if let Some(mut handle) = decoder.take() {
-                    handle.stop();
-                }
-                shared.set_gain_db(source.gain_db);
-                let epoch = shared.queue.reset();
-                shared.seek_clock(Duration::ZERO);
-                shared.set_clock_running(false);
-                shared.set_state(State::Loading);
-                shared.note_progress();
-
-                match decode::spawn(shared.clone(), source, epoch, rate, channels) {
-                    Ok(handle) => decoder = Some(handle),
-                    Err(err) => {
-                        shared.report_error(err);
-                        continue;
-                    }
-                }
-
-                let _ = stream.play();
-                shared.set_clock_running(true);
-                running = true;
-            }
-            Ok(Command::Play) => {
-                if decoder.is_some() {
-                    let _ = stream.play();
-                    shared.set_clock_running(true);
-                    running = true;
-                    // While the track is loading the decoder says when the audio arrives.
-                    shared.set_state(state::next(shared.state(), state::Change::Play));
-                }
-            }
-            Ok(Command::Pause) => {
-                let _ = stream.pause();
-                shared.set_clock_running(false);
-                shared.set_state(state::next(shared.state(), state::Change::Pause));
-                running = false;
-            }
-            Ok(Command::Stop) => {
-                if let Some(mut handle) = decoder.take() {
-                    handle.stop();
-                }
-                shared.queue.reset();
-                shared.set_clock_running(false);
-                shared.seek_clock(Duration::ZERO);
-                shared.set_state(State::Idle);
-                running = false;
-                let _ = stream.pause();
-            }
-            Ok(Command::Seek(to)) => {
-                if decoder.is_none() {
-                    continue;
-                }
-                let epoch = shared.queue.reset();
-                shared.request_seek(epoch, to);
-                shared.seek_clock(to);
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    if let Some(mut handle) = decoder.take() {
-        handle.stop();
     }
 }
 

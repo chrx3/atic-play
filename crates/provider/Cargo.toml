@@ -1,0 +1,17 @@
+[package]
+name = "play-provider"
+description = "Music provider abstraction: neutral types, quality, matching and stream resolution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Exposes `testing::FakeProvider` to other crates' tests.
+testing = []
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true

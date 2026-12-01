@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::{
     Account, Album, AlbumPage, AlbumRef, Artist, ArtistPage, ArtistRef, Error, Item, Playlist,
-    Result, SearchResults, Shelf, Song, Stream, Thumbnail,
+    PlaylistTrack, Result, SearchResults, Shelf, Song, Stream, Thumbnail,
 };
 
 const PAGE_ALBUM: &str = "MUSIC_PAGE_TYPE_ALBUM";
@@ -1324,9 +1324,214 @@ pub(crate) fn artist_page(root: &Value, browse_id: &str) -> Result<ArtistPage> {
     })
 }
 
-/// The tracks of a playlist page. The playlist header is not part of the public API.
-pub(crate) fn playlist_songs(root: &Value) -> Vec<Song> {
-    songs_in_page(root)
+/// What the top of a playlist page says about the playlist.
+#[derive(Debug, PartialEq)]
+pub(crate) struct PlaylistHeader {
+    pub(crate) title: String,
+    pub(crate) author: Option<String>,
+    pub(crate) track_count: Option<u32>,
+    pub(crate) thumbnails: Vec<Thumbnail>,
+}
+
+pub(crate) fn playlist_header(root: &Value) -> Option<PlaylistHeader> {
+    let header = first_header(
+        root,
+        &["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"],
+    )?;
+    let title = text(header.get("title"))?;
+    let subtitle = run_list(header.get("subtitle"));
+
+    // The owner is the avatar-stack text of the newer header, the strapline of older ones, or
+    // the segment after the type word of the subtitle ("Playlist • Owner • 2026").
+    let author = at(
+        header,
+        &["facepile", "avatarStackViewModel", "text", "content"],
+    )
+    .and_then(Value::as_str)
+    .map(|name| name.trim().to_string())
+    .filter(|name| !name.is_empty())
+    .or_else(|| {
+        let strapline = join_runs(&run_list(header.get("straplineTextOne")));
+        (!strapline.is_empty()).then_some(strapline)
+    })
+    .or_else(|| {
+        // A bare year is the date segment of the subtitle, not a person.
+        playlist_author(&subtitle).filter(|name| !name.chars().all(|c| c.is_ascii_digit()))
+    });
+
+    let mut track_count = track_count_from_runs(&run_list(header.get("secondSubtitle")));
+    if track_count.is_none() {
+        track_count = track_count_from_runs(&subtitle);
+    }
+
+    Some(PlaylistHeader {
+        title,
+        author,
+        track_count,
+        thumbnails: thumbnails(header),
+    })
+}
+
+/// Words that follow the number in "10 pistas", in the languages the app is likely to ask for.
+const TRACK_WORDS: &[&str] = &[
+    "pista",
+    "pistas",
+    "canción",
+    "canciones",
+    "track",
+    "tracks",
+    "song",
+    "songs",
+    "titre",
+    "titres",
+    "pistes",
+    "chanson",
+    "chansons",
+    "brano",
+    "brani",
+    "canzone",
+    "canzoni",
+    "faixa",
+    "faixas",
+    "música",
+    "músicas",
+    "titel",
+    "lieder",
+];
+
+/// The number of the run that reads like "205 pistas". `None` when the header is in a language
+/// we do not know: the count is a best effort, not something to depend on.
+fn track_count_from_runs(runs: &[Run]) -> Option<u32> {
+    runs.iter().find_map(|run| {
+        let lowered = run.text.trim().to_lowercase();
+        let number_end = lowered.find(|c: char| {
+            !(c.is_ascii_digit() || matches!(c, '.' | ',' | ' ' | '\u{a0}' | '\u{202f}'))
+        })?;
+        let digits: String = lowered[..number_end]
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        let word = lowered[number_end..].trim();
+        if digits.is_empty() || !TRACK_WORDS.contains(&word) {
+            return None;
+        }
+        digits.parse().ok()
+    })
+}
+
+/// Songs of one page of a playlist (the first page or a continuation), in order, each with the
+/// id that identifies its slot in the list.
+///
+/// Only the playlist shelf counts on a first page: the related sections below it hold
+/// recommendations that are not part of the playlist. A playlist can list the same video twice,
+/// so entries are told apart by their slot id when they have one.
+pub(crate) fn playlist_tracks(root: &Value) -> Vec<PlaylistTrack> {
+    fn add(out: &mut Vec<PlaylistTrack>, seen: &mut HashSet<String>, item: &Value) {
+        let Some(song) = song_from_list_item(item) else {
+            return;
+        };
+        let set_video_id = at(item, &["playlistItemData", "playlistSetVideoId"])
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        let key = set_video_id
+            .clone()
+            .unwrap_or_else(|| song.video_id.clone());
+        if seen.insert(key) {
+            out.push(PlaylistTrack { song, set_video_id });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for key in ["musicPlaylistShelfRenderer", "musicShelfRenderer"] {
+        for shelf in collect(root, key) {
+            let Some(entries) = shelf.get("contents").and_then(Value::as_array) else {
+                continue;
+            };
+            for entry in entries {
+                if let Some(item) = entry.get("musicResponsiveListItemRenderer") {
+                    add(&mut out, &mut seen, item);
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // A continuation answer has no shelf around its items.
+    for item in collect(root, "musicResponsiveListItemRenderer") {
+        add(&mut out, &mut seen, item);
+    }
+    out
+}
+
+/// Token for the next page of a playlist's tracks.
+///
+/// The page also carries a section-level continuation that loads related carousels, not tracks;
+/// following it would fill the list with recommendations, so only the shelf's own token counts.
+pub(crate) fn playlist_continuation(root: &Value) -> Option<String> {
+    let shelf = collect(root, "musicPlaylistShelfRenderer")
+        .into_iter()
+        .next();
+    let scope = shelf.unwrap_or(root);
+
+    for item in collect(scope, "continuationItemRenderer") {
+        if let Some(token) = at(
+            item,
+            &["continuationEndpoint", "continuationCommand", "token"],
+        )
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+        {
+            return Some(token.to_string());
+        }
+    }
+
+    // Older shape: the token sits next to the shelf contents.
+    let mut legacy = collect(root, "musicPlaylistShelfContinuation");
+    legacy.extend(shelf);
+    for node in legacy {
+        for next in collect(node, "nextContinuationData") {
+            if let Some(token) = next
+                .get("continuation")
+                .and_then(Value::as_str)
+                .filter(|token| !token.is_empty())
+            {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The audio playlist (`OLAK5uy…`) behind an album page, which is what library calls refer to
+/// instead of the `MPREb_…` browse id. Looked up inside the album's own header: the page also
+/// lists other albums whose ids must not be picked up.
+pub(crate) fn album_audio_playlist_id(root: &Value) -> Option<String> {
+    fn find(value: &Value, depth: usize) -> Option<String> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        match value {
+            Value::Object(map) => map
+                .get("playlistId")
+                .and_then(Value::as_str)
+                .filter(|id| id.starts_with("OLAK5uy"))
+                .map(str::to_string)
+                .or_else(|| map.values().find_map(|child| find(child, depth + 1))),
+            Value::Array(items) => items.iter().find_map(|child| find(child, depth + 1)),
+            _ => None,
+        }
+    }
+
+    let header = first_header(
+        root,
+        &["musicResponsiveHeaderRenderer", "musicDetailHeaderRenderer"],
+    )?;
+    find(header, 0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1376,7 +1581,7 @@ pub(crate) fn playlist_edit_status(root: &Value) -> Result<()> {
         && status != "STATUS_SUCCEEDED"
     {
         return Err(Error::Network(format!(
-            "browse/edit_playlist answered {status}"
+            "the playlist edit answered {status}"
         )));
     }
     Ok(())

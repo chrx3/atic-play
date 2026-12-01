@@ -3,7 +3,6 @@
 //! Everything is blocking (`ureq`): call it from a background thread, never from the UI thread.
 //! The public types below are the contract the app codes against; keep their names and fields.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +10,9 @@ use serde_json::{Map, Value};
 
 mod auth;
 mod http;
+mod paging;
 mod parse;
+mod retry;
 
 /// Errors the app can tell apart.
 #[derive(Debug, thiserror::Error)]
@@ -25,6 +26,18 @@ pub enum Error {
     /// The call needed an account: there are no cookies, or they expired.
     #[error("the YouTube Music session is not signed in, or its cookies expired")]
     SignedOut,
+    /// The request (or its answer) did not arrive in time, even after retrying reads.
+    #[error("the request to YouTube Music timed out: {0}")]
+    Timeout(String),
+    /// HTTP 429. `retry_after` is the server's wait, when it gave one in whole seconds.
+    #[error("YouTube Music is limiting requests right now; try again in a moment")]
+    RateLimited { retry_after: Option<Duration> },
+    /// An anonymous request was refused (HTTP 401/403): the network address is blocked, or
+    /// YouTube wants a bot check. Signing in would not fix it, so this is not [`Error::SignedOut`].
+    #[error(
+        "YouTube Music refused the request ({0}); the network may be blocked or asking for a check"
+    )]
+    Blocked(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -60,6 +73,39 @@ pub struct Song {
     pub duration: Option<Duration>,
     pub thumbnails: Vec<Thumbnail>,
     pub explicit: bool,
+}
+
+/// A song as it appears in a playlist, with the id of its slot in that list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaylistTrack {
+    pub song: Song,
+    /// Identifies this entry inside the playlist (the same video can be listed twice); the id
+    /// [`Client::remove_from_playlist`] needs. `None` when the page did not carry one.
+    pub set_video_id: Option<String>,
+}
+
+/// A playlist page: its header and its tracks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaylistDetail {
+    /// Without the `VL` prefix.
+    pub id: String,
+    pub title: String,
+    pub author: Option<String>,
+    /// The track count the header states ("205 pistas"). Best effort: `None` when the header is
+    /// in a language the parser does not know; `tracks.len()` is what was actually read.
+    pub track_count: Option<u32>,
+    pub thumbnails: Vec<Thumbnail>,
+    pub tracks: Vec<PlaylistTrack>,
+    /// True when the list was cut short (item or page limit, or a continuation that repeated).
+    pub truncated: bool,
+}
+
+/// What a paged call read, and whether it stopped before the end of the list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listing<T> {
+    pub items: Vec<T>,
+    /// True when the list has more than `items` holds.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -154,8 +200,11 @@ pub struct Client {
     http: Arc<http::Http>,
 }
 
-/// How many items the library lists are allowed to page through.
-const LIBRARY_LIMIT: usize = 500;
+/// How many items one library list or playlist is allowed to page through.
+const LIBRARY_LIMIT: usize = 5000;
+
+/// Defensive cap on the pages of one list, whatever the item count says.
+const MAX_PAGES: usize = 200;
 
 impl Client {
     /// `language` like `"es"`, `region` like `"CL"`.
@@ -201,14 +250,24 @@ impl Client {
 
     /// The songs marked "me gusta", newest first.
     pub fn liked_songs(&self) -> Result<Vec<Song>> {
-        self.paged_library("FEmusic_liked_videos", parse::songs_in_page, |song| {
+        Ok(self.liked_songs_listing()?.items)
+    }
+
+    /// Like [`Client::liked_songs`], also telling whether the list was cut at the limit.
+    pub fn liked_songs_listing(&self) -> Result<Listing<Song>> {
+        self.library_listing("FEmusic_liked_videos", parse::songs_in_page, |song| {
             song.video_id.clone()
         })
     }
 
     /// The playlists saved in the account's library.
     pub fn library_playlists(&self) -> Result<Vec<Playlist>> {
-        self.paged_library(
+        Ok(self.library_playlists_listing()?.items)
+    }
+
+    /// Like [`Client::library_playlists`], also telling whether the list was cut at the limit.
+    pub fn library_playlists_listing(&self) -> Result<Listing<Playlist>> {
+        self.library_listing(
             "FEmusic_liked_playlists",
             parse::playlists_in_page,
             |playlist| playlist.id.clone(),
@@ -217,7 +276,12 @@ impl Client {
 
     /// The albums saved in the account's library.
     pub fn library_albums(&self) -> Result<Vec<Album>> {
-        self.paged_library("FEmusic_liked_albums", parse::albums_in_page, |album| {
+        Ok(self.library_albums_listing()?.items)
+    }
+
+    /// Like [`Client::library_albums`], also telling whether the list was cut at the limit.
+    pub fn library_albums_listing(&self) -> Result<Listing<Album>> {
+        self.library_listing("FEmusic_liked_albums", parse::albums_in_page, |album| {
             album.browse_id.clone()
         })
     }
@@ -228,26 +292,39 @@ impl Client {
     /// (`FEmusic_library_corpus_track_artists` is the one `WEB_REMIX` uses today); the first one
     /// that answers with artists wins, so a renamed page does not empty the tab.
     pub fn library_artists(&self) -> Result<Vec<Artist>> {
+        Ok(self.library_artists_listing()?.items)
+    }
+
+    /// Like [`Client::library_artists`], also telling whether the list was cut at the limit.
+    pub fn library_artists_listing(&self) -> Result<Listing<Artist>> {
         const PAGES: [&str; 3] = [
             "FEmusic_library_corpus_artists",
             "FEmusic_library_corpus_track_artists",
             "FEmusic_library_artists",
         ];
-        let mut artists = Vec::new();
+        let mut listing = Listing {
+            items: Vec::new(),
+            truncated: false,
+        };
         for browse_id in PAGES {
-            artists = self.paged_library(browse_id, parse::artists_in_page, |artist| {
+            listing = self.library_listing(browse_id, parse::artists_in_page, |artist| {
                 artist.browse_id.clone()
             })?;
-            if !artists.is_empty() {
+            if !listing.items.is_empty() {
                 break;
             }
         }
-        Ok(artists)
+        Ok(listing)
     }
 
     /// What the account played recently, newest first.
     pub fn history(&self) -> Result<Vec<Song>> {
-        self.paged_library("FEmusic_history", parse::songs_in_page, |song| {
+        Ok(self.history_listing()?.items)
+    }
+
+    /// Like [`Client::history`], also telling whether the list was cut at the limit.
+    pub fn history_listing(&self) -> Result<Listing<Song>> {
+        self.library_listing("FEmusic_history", parse::songs_in_page, |song| {
             song.video_id.clone()
         })
     }
@@ -265,7 +342,7 @@ impl Client {
         };
         let mut body = Map::new();
         body.insert("target".to_string(), target(video_id));
-        self.http.post(endpoint, &http::WEB, body)?;
+        self.http.post_write(endpoint, &http::WEB, body)?;
         Ok(())
     }
 
@@ -290,7 +367,9 @@ impl Client {
             Value::Array(vec![Value::Object(action)]),
         );
 
-        let answer = self.http.post("browse/edit_playlist", &http::WEB, body)?;
+        let answer = self
+            .http
+            .post_write("browse/edit_playlist", &http::WEB, body)?;
         parse::playlist_edit_status(&answer)
     }
 
@@ -315,59 +394,184 @@ impl Client {
             ),
         );
 
-        let answer = self.http.post("playlist/create", &http::WEB, body)?;
+        let answer = self.http.post_write("playlist/create", &http::WEB, body)?;
         parse::created_playlist_id(&answer)
     }
 
+    /// Removes one entry of one of the account's playlists.
+    ///
+    /// `set_video_id` is [`PlaylistTrack::set_video_id`]: it picks the entry, so a video listed
+    /// twice loses only the one asked for.
+    ///
+    /// UNVERIFIED against a real account. It mirrors [`Client::add_to_playlist`] with the
+    /// opposite action (`ACTION_REMOVE_VIDEO`, `removedVideoId`, `setVideoId`). The slot id
+    /// comes from observed playlist pages, but no anonymous answer shows the removal request
+    /// itself, so the action name and the field names are inferred.
+    pub fn remove_from_playlist(
+        &self,
+        playlist_id: &str,
+        video_id: &str,
+        set_video_id: &str,
+    ) -> Result<()> {
+        self.ensure_signed_in()?;
+        let playlist_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        if playlist_id.trim().is_empty()
+            || video_id.trim().is_empty()
+            || set_video_id.trim().is_empty()
+        {
+            return Err(Error::Parse(
+                "remove_from_playlist needs a playlist id, a video id and a set video id"
+                    .to_string(),
+            ));
+        }
+
+        let mut action = Map::new();
+        action.insert("action".to_string(), Value::from("ACTION_REMOVE_VIDEO"));
+        action.insert("removedVideoId".to_string(), Value::from(video_id));
+        action.insert("setVideoId".to_string(), Value::from(set_video_id));
+
+        let mut body = Map::new();
+        body.insert("playlistId".to_string(), Value::from(playlist_id));
+        body.insert(
+            "actions".to_string(),
+            Value::Array(vec![Value::Object(action)]),
+        );
+
+        let answer = self
+            .http
+            .post_write("browse/edit_playlist", &http::WEB, body)?;
+        parse::playlist_edit_status(&answer)
+    }
+
+    /// Deletes one of the account's playlists. This cannot be undone.
+    ///
+    /// UNVERIFIED against a real account. It mirrors [`Client::create_playlist`]: the endpoint
+    /// name `playlist/delete` and the `playlistId` field are inferred, not observed.
+    pub fn delete_playlist(&self, playlist_id: &str) -> Result<()> {
+        self.ensure_signed_in()?;
+        let playlist_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        if playlist_id.trim().is_empty() {
+            return Err(Error::Parse(
+                "delete_playlist needs a playlist id".to_string(),
+            ));
+        }
+
+        let mut body = Map::new();
+        body.insert("playlistId".to_string(), Value::from(playlist_id));
+        let answer = self.http.post_write("playlist/delete", &http::WEB, body)?;
+        parse::playlist_edit_status(&answer)
+    }
+
+    /// Saves a playlist to the library, or removes it from there (not the same as deleting an
+    /// own playlist).
+    ///
+    /// UNVERIFIED against a real account. It reuses the `like/like` / `like/removelike` pair of
+    /// [`Client::set_liked`] with a `playlistId` target. Anonymous album pages show that pair
+    /// (a `likeEndpoint` with `status` and a `playlistId` target) for albums; for plain
+    /// playlists the page only offers a sign-in prompt, so this is an extrapolation.
+    pub fn set_playlist_saved(&self, playlist_id: &str, saved: bool) -> Result<()> {
+        self.ensure_signed_in()?;
+        let playlist_id = playlist_id.strip_prefix("VL").unwrap_or(playlist_id);
+        if playlist_id.trim().is_empty() {
+            return Err(Error::Parse(
+                "set_playlist_saved needs a playlist id".to_string(),
+            ));
+        }
+        self.set_library_target("playlistId", playlist_id, saved)
+    }
+
+    /// Saves an album (by its `MPREb_…` browse id) to the library, or removes it.
+    ///
+    /// UNVERIFIED against a real account. The library refers to an album by its audio playlist
+    /// (`OLAK5uy…`), which is read from the album page; the removal call
+    /// (`likeEndpoint` with `INDIFFERENT` and that playlist as target) is visible in anonymous
+    /// album pages, the save call is its inferred opposite.
+    pub fn set_album_saved(&self, browse_id: &str, saved: bool) -> Result<()> {
+        self.ensure_signed_in()?;
+        if browse_id.trim().is_empty() {
+            return Err(Error::Parse(
+                "set_album_saved needs a browse id".to_string(),
+            ));
+        }
+
+        let mut body = Map::new();
+        body.insert("browseId".to_string(), Value::from(browse_id));
+        let page = self.http.post("browse", &http::WEB, body)?;
+        let playlist_id = parse::album_audio_playlist_id(&page).ok_or_else(|| {
+            Error::Parse("the album page did not name its audio playlist".to_string())
+        })?;
+        self.set_library_target("playlistId", &playlist_id, saved)
+    }
+
+    /// Subscribes to an artist (by its `UC…` browse id, which is also its channel id) or
+    /// unsubscribes.
+    ///
+    /// UNVERIFIED against a real account. Anonymous artist pages show a `subscribeEndpoint` and
+    /// an `unsubscribeEndpoint` with a `channelIds` list, so the body is observed; the endpoint
+    /// names (`subscription/subscribe`, `subscription/unsubscribe`) are inferred. The page's
+    /// subscribe endpoint also carries a `params` string that is not sent here.
+    pub fn set_artist_subscribed(&self, browse_id: &str, subscribed: bool) -> Result<()> {
+        self.ensure_signed_in()?;
+        if browse_id.trim().is_empty() {
+            return Err(Error::Parse(
+                "set_artist_subscribed needs an artist id".to_string(),
+            ));
+        }
+        let endpoint = if subscribed {
+            "subscription/subscribe"
+        } else {
+            "subscription/unsubscribe"
+        };
+        let mut body = Map::new();
+        body.insert(
+            "channelIds".to_string(),
+            Value::Array(vec![Value::from(browse_id)]),
+        );
+        let answer = self.http.post_write(endpoint, &http::WEB, body)?;
+        parse::playlist_edit_status(&answer)
+    }
+
+    /// `like/like` or `like/removelike` on a target other than a video.
+    fn set_library_target(&self, field: &str, id: &str, saved: bool) -> Result<()> {
+        let endpoint = if saved {
+            "like/like"
+        } else {
+            "like/removelike"
+        };
+        let mut target = Map::new();
+        target.insert(field.to_string(), Value::from(id));
+        let mut body = Map::new();
+        body.insert("target".to_string(), Value::Object(target));
+        self.http.post_write(endpoint, &http::WEB, body)?;
+        Ok(())
+    }
+
     /// Walks a library browse id (and its continuations) up to [`LIBRARY_LIMIT`] items.
-    fn paged_library<T>(
+    fn library_listing<T>(
         &self,
         browse_id: &str,
         extract: impl Fn(&Value) -> Vec<T>,
         key: impl Fn(&T) -> String,
-    ) -> Result<Vec<T>> {
+    ) -> Result<Listing<T>> {
         self.ensure_signed_in()?;
-
-        let mut items: Vec<T> = Vec::new();
-        let mut seen_items = HashSet::new();
-        let mut seen_tokens = HashSet::new();
-        let mut pages = 0;
-
-        let mut body = Map::new();
-        body.insert("browseId".to_string(), Value::from(browse_id));
-        let mut answer = self.http.post("browse", &http::WEB, body)?;
-
-        loop {
-            pages += 1;
-            if pages > 60 {
-                // Defensive cap: a misbehaving server must not page forever.
-                return Ok(items);
-            }
-
-            let page = extract(&answer);
-            if page.is_empty() && parse::needs_sign_in(&answer) {
-                return Err(Error::SignedOut);
-            }
-            for item in page {
-                if items.len() >= LIBRARY_LIMIT {
-                    return Ok(items);
-                }
-                if seen_items.insert(key(&item)) {
-                    items.push(item);
-                }
-            }
-
-            let Some(token) = parse::continuation(&answer) else {
-                return Ok(items);
-            };
-            if !seen_tokens.insert(token.clone()) {
-                return Ok(items);
-            }
-
-            let mut body = Map::new();
-            body.insert("continuation".to_string(), Value::from(token));
-            answer = self.http.post("browse", &http::WEB, body)?;
-        }
+        paging::collect_pages(
+            |token| {
+                let mut body = Map::new();
+                match token {
+                    None => body.insert("browseId".to_string(), Value::from(browse_id)),
+                    Some(token) => body.insert("continuation".to_string(), Value::from(token)),
+                };
+                self.http.post("browse", &http::WEB, body)
+            },
+            extract,
+            key,
+            parse::continuation,
+            paging::Paging {
+                limit: LIBRARY_LIMIT,
+                max_pages: MAX_PAGES,
+                detect_sign_in: true,
+            },
+        )
     }
 
     fn ensure_signed_in(&self) -> Result<()> {
@@ -418,16 +622,76 @@ impl Client {
         parse::artist_page(&answer, browse_id)
     }
 
+    /// The songs of a playlist, following its continuations (up to a few thousand).
+    ///
+    /// A playlist can list the same video twice; both entries are returned. Use
+    /// [`Client::playlist_detail`] for the header, the entry ids and the truncation flag.
     pub fn playlist(&self, playlist_id: &str) -> Result<Vec<Song>> {
+        let (_, listing) = self.playlist_pages(playlist_id)?;
+        Ok(listing.items.into_iter().map(|track| track.song).collect())
+    }
+
+    /// A playlist with its header (title, author, track count) and every track read, each with
+    /// the id of its slot in the list.
+    pub fn playlist_detail(&self, playlist_id: &str) -> Result<PlaylistDetail> {
+        let (header, listing) = self.playlist_pages(playlist_id)?;
+        let header =
+            header.ok_or_else(|| Error::Parse("playlist page without a header".to_string()))?;
+        Ok(PlaylistDetail {
+            id: playlist_id
+                .strip_prefix("VL")
+                .unwrap_or(playlist_id)
+                .to_string(),
+            title: header.title,
+            author: header.author,
+            track_count: header.track_count,
+            thumbnails: header.thumbnails,
+            tracks: listing.items,
+            truncated: listing.truncated,
+        })
+    }
+
+    /// Reads a playlist page and the continuations of its track shelf.
+    fn playlist_pages(
+        &self,
+        playlist_id: &str,
+    ) -> Result<(Option<parse::PlaylistHeader>, Listing<PlaylistTrack>)> {
         let browse_id = if playlist_id.starts_with("VL") {
             playlist_id.to_string()
         } else {
             format!("VL{playlist_id}")
         };
-        let mut body = Map::new();
-        body.insert("browseId".to_string(), Value::from(browse_id));
-        let answer = self.http.post("browse", &http::WEB, body)?;
-        Ok(parse::playlist_songs(&answer))
+
+        // The header lives on the first page only; keep it while the pages are walked.
+        let mut header = None;
+        let listing = paging::collect_pages(
+            |token| {
+                let mut body = Map::new();
+                match token {
+                    None => body.insert("browseId".to_string(), Value::from(browse_id.as_str())),
+                    Some(token) => body.insert("continuation".to_string(), Value::from(token)),
+                };
+                let answer = self.http.post("browse", &http::WEB, body)?;
+                if token.is_none() {
+                    header = parse::playlist_header(&answer);
+                }
+                Ok(answer)
+            },
+            parse::playlist_tracks,
+            |track| {
+                track
+                    .set_video_id
+                    .clone()
+                    .unwrap_or_else(|| track.song.video_id.clone())
+            },
+            parse::playlist_continuation,
+            paging::Paging {
+                limit: LIBRARY_LIMIT,
+                max_pages: MAX_PAGES,
+                detect_sign_in: false,
+            },
+        )?;
+        Ok((header, listing))
     }
 
     /// The radio / "up next" queue that follows a song (the song itself comes first).

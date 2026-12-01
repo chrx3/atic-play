@@ -11,9 +11,14 @@
 //!
 //! Everything is blocking: call it from a background thread, never from the UI thread.
 //!
+//! When Google does not let the login window in, [`import_cookies`] is the way out: the user
+//! pastes the cookies of a signed-in browser (a `Cookie:` header, a `cookies.txt` file or the JSON
+//! of a cookie extension) and the same session is saved.
+//!
 //! The app has to be built with the whole workspace (`cargo build --workspace`), so the login
 //! window lands next to it.
 
+mod import;
 mod login;
 #[cfg(not(target_os = "macos"))]
 mod secret;
@@ -25,6 +30,8 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 pub use cookies::Cookie;
+pub use import::{import_cookies, import_cookies_with, parse_cookie_import};
+pub use login::{LOGIN_TIMEOUT, LoginCancel, run_login_cancellable};
 pub use store::{SERVICE, Store, USER};
 
 /// The session of an account: the cookies that say who the user is.
@@ -163,9 +170,11 @@ pub fn login_binary_path() -> PathBuf {
     login::login_binary_path()
 }
 
-/// Opens the login window and waits for it.
+/// Opens the login window and waits for it, at most [`LOGIN_TIMEOUT`] (five minutes): after that
+/// the window is closed and the error says so.
 ///
-/// `Ok(None)` when the user closed the window without signing in.
+/// `Ok(None)` when the user closed the window without signing in. [`run_login_cancellable`] gives
+/// a handle to close the window from another thread.
 pub fn run_login() -> anyhow::Result<Option<Session>> {
     login::run_login()
 }

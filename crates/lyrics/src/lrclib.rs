@@ -6,7 +6,8 @@
 //!   when it has nothing that matches.
 //! - `GET /api/search` with keywords, up to 20 records that may match.
 
-use std::time::Duration;
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
@@ -22,6 +23,9 @@ const MAX_ATTEMPTS: u32 = 3;
 
 /// The longest we ever wait for a `Retry-After`, in seconds.
 const MAX_WAIT_SECS: u64 = 60;
+
+/// The pause before trying again after a network hiccup; it grows with each attempt.
+const NETWORK_BACKOFF: Duration = Duration::from_millis(500);
 
 /// A pause between two requests, as the API docs ask for.
 const REQUEST_DELAY: Duration = Duration::from_millis(200);
@@ -121,13 +125,44 @@ impl Record {
     }
 }
 
+/// Where the song data comes from. The real one is [`Client`]; the tests use a fake.
+pub(crate) trait Source {
+    fn get(
+        &self,
+        track_name: &str,
+        artist_name: &str,
+        album_name: Option<&str>,
+        duration: Option<Duration>,
+    ) -> Result<Option<Record>, Error>;
+
+    fn search(&self, track_name: &str, artist_name: &str) -> Result<Vec<Record>, Error>;
+}
+
 /// The client that talks to LRCLIB.
 pub(crate) struct Client {
     agent: ureq::Agent,
+    base_url: String,
+}
+
+/// What one HTTP round trip gave back.
+struct Reply {
+    status: u16,
+    retry_after: Option<u64>,
+    body: String,
+}
+
+/// A failed round trip, and whether trying again could help.
+struct Failure {
+    message: String,
+    transient: bool,
 }
 
 impl Client {
     pub(crate) fn new() -> Self {
+        Self::with_base_url(BASE_URL)
+    }
+
+    fn with_base_url(base_url: &str) -> Self {
         let config = ureq::Agent::config_builder()
             .user_agent(user_agent())
             .timeout_global(Some(Duration::from_secs(20)))
@@ -135,11 +170,76 @@ impl Client {
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
+            base_url: base_url.trim_end_matches('/').to_string(),
         }
     }
 
+    /// The client every lookup shares, so the connection to LRCLIB is reused.
+    pub(crate) fn shared() -> &'static Client {
+        static SHARED: OnceLock<Client> = OnceLock::new();
+        SHARED.get_or_init(Client::new)
+    }
+
+    /// One GET, with no retries.
+    fn try_once(&self, path: &str, params: &[(&str, String)]) -> Result<Reply, Failure> {
+        let mut request = self.agent.get(format!("{}{path}", self.base_url));
+        for (key, value) in params {
+            request = request.query(*key, value.as_str());
+        }
+
+        let mut response = request.call().map_err(failure)?;
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_retry_after(value, SystemTime::now()));
+        let body = response.body_mut().read_to_string().map_err(failure)?;
+        Ok(Reply {
+            status,
+            retry_after,
+            body,
+        })
+    }
+
+    /// Does a GET and gives back the status and the body. It waits and tries again when the
+    /// server asks us to slow down (`429`, `503`) and after a network hiccup.
+    fn get_json(&self, path: &str, params: &[(&str, String)]) -> Result<(u16, String), Error> {
+        for attempt in 1..=MAX_ATTEMPTS {
+            let is_last = attempt == MAX_ATTEMPTS;
+            match self.try_once(path, params) {
+                Ok(reply) => {
+                    if matches!(reply.status, 429 | 503) && !is_last {
+                        let wait = reply
+                            .retry_after
+                            .unwrap_or(if reply.status == 503 { 1 } else { 5 });
+                        log::warn!(
+                            "LRCLIB answered {}; waiting {wait}s before trying again",
+                            reply.status
+                        );
+                        std::thread::sleep(Duration::from_secs(wait.min(MAX_WAIT_SECS)));
+                        continue;
+                    }
+                    return Ok((reply.status, reply.body));
+                }
+                Err(error) if error.transient && !is_last => {
+                    log::warn!("LRCLIB request failed ({}); trying again", error.message);
+                    std::thread::sleep(NETWORK_BACKOFF * attempt);
+                }
+                Err(error) => return Err(Error::Network(error.message)),
+            }
+        }
+
+        Err(Error::Api {
+            status: 429,
+            message: "too many requests".to_string(),
+        })
+    }
+}
+
+impl Source for Client {
     /// Looks for the song by its signature. `Ok(None)` means "no exact match".
-    pub(crate) fn get(
+    fn get(
         &self,
         track_name: &str,
         artist_name: &str,
@@ -175,7 +275,7 @@ impl Client {
     }
 
     /// Looks for the song by keywords.
-    pub(crate) fn search(&self, track_name: &str, artist_name: &str) -> Result<Vec<Record>, Error> {
+    fn search(&self, track_name: &str, artist_name: &str) -> Result<Vec<Record>, Error> {
         let params = vec![
             ("track_name", track_name.to_string()),
             ("artist_name", artist_name.to_string()),
@@ -192,42 +292,66 @@ impl Client {
             }),
         }
     }
+}
 
-    /// Does a GET and gives back the status and the body, waiting when the server asks us to.
-    fn get_json(&self, path: &str, params: &[(&str, String)]) -> Result<(u16, String), Error> {
-        for attempt in 1..=MAX_ATTEMPTS {
-            let mut request = self.agent.get(format!("{BASE_URL}{path}"));
-            for (key, value) in params {
-                request = request.query(*key, value.as_str());
-            }
-
-            let mut response = request.call().map_err(|e| Error::Network(e.to_string()))?;
-            let status = response.status().as_u16();
-            let retry_after = response
-                .headers()
-                .get("retry-after")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u64>().ok());
-
-            if matches!(status, 429 | 503) && attempt < MAX_ATTEMPTS {
-                let wait = retry_after.unwrap_or(if status == 503 { 1 } else { 5 });
-                log::warn!("LRCLIB answered {status}; waiting {wait}s before trying again");
-                std::thread::sleep(Duration::from_secs(wait.min(MAX_WAIT_SECS)));
-                continue;
-            }
-
-            let body = response
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| Error::Network(e.to_string()))?;
-            return Ok((status, body));
-        }
-
-        Err(Error::Api {
-            status: 429,
-            message: "too many requests".to_string(),
-        })
+/// Turns a `ureq` error into a [`Failure`]. Dropped connections are worth another try; a
+/// timeout already cost us the whole wait, and the rest will not fix itself.
+fn failure(error: ureq::Error) -> Failure {
+    let transient = matches!(
+        error,
+        ureq::Error::Io(_) | ureq::Error::ConnectionFailed
+    );
+    Failure {
+        message: error.to_string(),
+        transient,
     }
+}
+
+/// How many seconds a `Retry-After` header asks us to wait. It is either a number of seconds or
+/// an HTTP date (`Wed, 21 Oct 2015 07:28:00 GMT`); a date in the past means "now".
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds);
+    }
+    let at = parse_http_date(value)?;
+    let now = now.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((at - now).max(0) as u64)
+}
+
+/// Seconds since the Unix epoch of an IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`).
+fn parse_http_date(value: &str) -> Option<i64> {
+    let mut parts = value.split_whitespace();
+    let weekday = parts.next()?;
+    if !weekday.ends_with(',') {
+        return None;
+    }
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month_name = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|name| name.eq_ignore_ascii_case(month_name))? as i64
+        + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+    if parts.next()? != "GMT" || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60
+    {
+        return None;
+    }
+
+    // Days from the civil calendar to the Unix epoch.
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = shifted_year.div_euclid(400);
+    let year_of_era = shifted_year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
 }
 
 /// The `User-Agent` we send, so LRCLIB knows who is calling.
@@ -253,6 +377,15 @@ fn error_message(body: &str) -> String {
 
 /// Looks for the lyrics of a song in LRCLIB.
 pub(crate) fn fetch(query: &Query) -> Result<Option<Lyrics>, Error> {
+    fetch_from(Client::shared(), query, REQUEST_DELAY)
+}
+
+/// The lookup itself, over any [`Source`]. `delay` is the pause between two requests.
+fn fetch_from(
+    source: &dyn Source,
+    query: &Query,
+    delay: Duration,
+) -> Result<Option<Lyrics>, Error> {
     let title = clean::title(query.title);
     let artist = clean::artist(query.artist);
     if title.is_empty() || artist.is_empty() {
@@ -263,19 +396,42 @@ pub(crate) fn fetch(query: &Query) -> Result<Option<Lyrics>, Error> {
         .album
         .map(clean::album)
         .filter(|album| !album.is_empty());
-    // LRCLIB matches one artist per song, so we only keep the first one.
-    let artist = clean::first_artist(&artist).to_string();
-    let client = Client::new();
 
-    // 1. The exact match: title, artist, album and duration.
-    if let Some(record) = client.get(&title, &artist, album.as_deref(), query.duration)? {
-        return Ok(record.lyrics());
+    // LRCLIB matches the artist as one name: `Tyler, The Creator` is one artist, but `A, B` is
+    // usually two. So we ask with the whole name first and, only if that finds nothing, with the
+    // first artist alone.
+    for (attempt, candidate) in clean::artist_candidates(&artist).into_iter().enumerate() {
+        if attempt > 0 {
+            std::thread::sleep(delay);
+        }
+        if let Some(lyrics) = lookup(source, &title, candidate, album.as_deref(), query, delay)? {
+            return Ok(Some(lyrics));
+        }
+    }
+    Ok(None)
+}
+
+/// Asks LRCLIB about one artist name: the exact match first, then the search.
+fn lookup(
+    source: &dyn Source,
+    title: &str,
+    artist: &str,
+    album: Option<&str>,
+    query: &Query,
+    delay: Duration,
+) -> Result<Option<Lyrics>, Error> {
+    // 1. The exact match: title, artist, album and duration. A record without any words is not
+    // the end of the road: the search may know a better one.
+    if let Some(record) = source.get(title, artist, album, query.duration)?
+        && let Some(lyrics) = record.lyrics()
+    {
+        return Ok(Some(lyrics));
     }
 
     // 2. The fuzzy match: the same words, but we pick the closest record ourselves.
-    std::thread::sleep(REQUEST_DELAY);
-    let records = client.search(&title, &artist)?;
-    let best = pick_best(&records, query.duration, album.as_deref());
+    std::thread::sleep(delay);
+    let records = source.search(title, artist)?;
+    let best = pick_best(&records, query.duration, album);
     if let Some(record) = best {
         log::debug!(
             "LRCLIB matched \"{}\" by {} (id {})",
@@ -290,38 +446,24 @@ pub(crate) fn fetch(query: &Query) -> Result<Option<Lyrics>, Error> {
 /// Picks the record that fits our song the best.
 ///
 /// When we know how long the song is, records that are more than five seconds apart are set
-/// aside: they are usually another version of the song. Then we prefer the ones with timed
-/// words, and finally the one closest in time and in album.
+/// aside: they are usually another version of the song, and its timed lines would drift. If none
+/// is close enough there are no lyrics: nothing is better than the wrong ones. Among the rest we
+/// prefer the ones with timed words, and then the closest in time and in album. When the duration
+/// is unknown there is nothing to compare, so every record with words counts.
 pub(crate) fn pick_best<'a>(
     records: &'a [Record],
     duration: Option<Duration>,
     album: Option<&str>,
 ) -> Option<&'a Record> {
-    let candidates: Vec<&Record> = records.iter().filter(|r| r.has_content()).collect();
-    if candidates.is_empty() {
-        return None;
-    }
+    let mut candidates: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.has_content())
+        .filter(|r| {
+            duration.is_none() || r.distance_secs(duration) <= DURATION_TOLERANCE_SECS
+        })
+        .collect();
 
-    let close: Vec<&Record> = match duration {
-        Some(duration) => {
-            let close: Vec<&Record> = candidates
-                .iter()
-                .copied()
-                .filter(|r| r.distance_secs(Some(duration)) <= DURATION_TOLERANCE_SECS)
-                .collect();
-            if close.is_empty() {
-                // Nothing is close enough: we take the closest one we have, it is still better
-                // than nothing.
-                candidates
-            } else {
-                close
-            }
-        }
-        None => candidates,
-    };
-
-    let mut close = close;
-    close.sort_by(|a, b| {
+    candidates.sort_by(|a, b| {
         b.has_synced()
             .cmp(&a.has_synced())
             .then_with(|| {
@@ -332,7 +474,7 @@ pub(crate) fn pick_best<'a>(
             .then_with(|| b.same_album(album).cmp(&a.same_album(album)))
             .then_with(|| a.id.cmp(&b.id))
     });
-    close.first().copied()
+    candidates.first().copied()
 }
 
 #[cfg(test)]
@@ -376,10 +518,20 @@ mod tests {
     #[test]
     fn drops_records_that_are_too_far_away() {
         let records = records(SEARCH_RESULTS);
-        // Every record is more than five seconds away from this one, so the closest wins.
+        // Only the instrumental record (120 s) is within five seconds of this one.
         let best = pick_best(&records, Some(Duration::from_secs(121)), None).expect("a record");
         assert_eq!(best.id, 3);
         assert!(best.distance_secs(Some(Duration::from_secs(121))) <= DURATION_TOLERANCE_SECS);
+    }
+
+    #[test]
+    fn without_a_record_in_tolerance_there_are_no_lyrics() {
+        let records = records(SEARCH_RESULTS);
+        // The closest one is 55 seconds away: another version, so nothing is better.
+        assert!(pick_best(&records, Some(Duration::from_secs(300)), None).is_none());
+        // Just past the tolerance on both sides of the 355-357 s records.
+        assert!(pick_best(&records, Some(Duration::from_secs(363)), None).is_none());
+        assert!(pick_best(&records, Some(Duration::from_secs(362)), None).is_some());
     }
 
     #[test]
@@ -419,5 +571,254 @@ mod tests {
         let agent = user_agent();
         assert!(agent.starts_with("atic-play/"));
         assert!(agent.contains("https://github.com/chrx3/atic-play"));
+    }
+
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    const SYNCED_LRC: &str = "[00:01.00]Hello\n[00:05.00]There";
+
+    fn record_with(synced: Option<&str>, plain: Option<&str>, duration: f64) -> Record {
+        Record {
+            id: 1,
+            track_name: "Song".to_string(),
+            artist_name: "Artist".to_string(),
+            album_name: None,
+            duration: Some(duration),
+            instrumental: false,
+            plain_lyrics: plain.map(str::to_string),
+            synced_lyrics: synced.map(str::to_string),
+        }
+    }
+
+    /// A source that answers from lists and remembers what it was asked.
+    #[derive(Default)]
+    struct FakeSource {
+        get_answers: RefCell<Vec<Option<Record>>>,
+        search_answers: RefCell<Vec<Vec<Record>>>,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl Source for FakeSource {
+        fn get(
+            &self,
+            _track: &str,
+            artist: &str,
+            _album: Option<&str>,
+            _duration: Option<Duration>,
+        ) -> Result<Option<Record>, Error> {
+            self.calls.borrow_mut().push(format!("get:{artist}"));
+            Ok(self.get_answers.borrow_mut().remove(0))
+        }
+
+        fn search(&self, _track: &str, artist: &str) -> Result<Vec<Record>, Error> {
+            self.calls.borrow_mut().push(format!("search:{artist}"));
+            Ok(self.search_answers.borrow_mut().remove(0))
+        }
+    }
+
+    fn query<'a>(artist: &'a str, seconds: u64) -> Query<'a> {
+        Query {
+            title: "Song",
+            artist,
+            album: None,
+            duration: Some(Duration::from_secs(seconds)),
+        }
+    }
+
+    #[test]
+    fn a_get_without_words_still_tries_the_search() {
+        let source = FakeSource::default();
+        source
+            .get_answers
+            .borrow_mut()
+            .push(Some(record_with(None, None, 200.0)));
+        source
+            .search_answers
+            .borrow_mut()
+            .push(vec![record_with(Some(SYNCED_LRC), None, 201.0)]);
+
+        let lyrics = fetch_from(&source, &query("Artist", 200), Duration::ZERO).unwrap();
+        assert!(matches!(lyrics, Some(Lyrics::Synced(_))));
+        assert_eq!(*source.calls.borrow(), vec!["get:Artist", "search:Artist"]);
+    }
+
+    #[test]
+    fn a_get_with_words_skips_the_search() {
+        let source = FakeSource::default();
+        source
+            .get_answers
+            .borrow_mut()
+            .push(Some(record_with(None, Some("words"), 200.0)));
+
+        let lyrics = fetch_from(&source, &query("Artist", 200), Duration::ZERO).unwrap();
+        assert_eq!(lyrics, Some(Lyrics::Plain("words".to_string())));
+        assert_eq!(*source.calls.borrow(), vec!["get:Artist"]);
+    }
+
+    #[test]
+    fn it_asks_with_the_whole_artist_first_and_then_the_first_one() {
+        let source = FakeSource::default();
+        // Whole name: nothing. First artist: found.
+        source.get_answers.borrow_mut().push(None);
+        source.search_answers.borrow_mut().push(Vec::new());
+        source
+            .get_answers
+            .borrow_mut()
+            .push(Some(record_with(None, Some("words"), 200.0)));
+
+        let lyrics = fetch_from(&source, &query("Tyler, The Creator", 200), Duration::ZERO)
+            .unwrap();
+        assert!(lyrics.is_some());
+        assert_eq!(
+            *source.calls.borrow(),
+            vec!["get:Tyler, The Creator", "search:Tyler, The Creator", "get:Tyler"]
+        );
+    }
+
+    #[test]
+    fn it_does_not_ask_the_first_artist_when_the_whole_name_works() {
+        let source = FakeSource::default();
+        source
+            .get_answers
+            .borrow_mut()
+            .push(Some(record_with(None, Some("words"), 200.0)));
+
+        fetch_from(&source, &query("Simon & Garfunkel", 200), Duration::ZERO).unwrap();
+        assert_eq!(*source.calls.borrow(), vec!["get:Simon & Garfunkel"]);
+    }
+
+    #[test]
+    fn a_far_version_gives_no_lyrics_after_both_attempts() {
+        let source = FakeSource::default();
+        for _ in 0..2 {
+            source.get_answers.borrow_mut().push(None);
+            source
+                .search_answers
+                .borrow_mut()
+                .push(vec![record_with(Some(SYNCED_LRC), None, 260.0)]);
+        }
+
+        let lyrics = fetch_from(&source, &query("A, B", 200), Duration::ZERO).unwrap();
+        assert_eq!(lyrics, None);
+        assert_eq!(source.calls.borrow().len(), 4);
+    }
+
+    #[test]
+    fn retry_after_reads_seconds() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        assert_eq!(parse_retry_after("7", now), Some(7));
+        assert_eq!(parse_retry_after(" 0 ", now), Some(0));
+    }
+
+    #[test]
+    fn retry_after_reads_http_dates() {
+        // 1994-11-06 08:49:37 UTC is 784111777 seconds after the epoch.
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(parse_http_date(date), Some(784_111_777));
+        let now = UNIX_EPOCH + Duration::from_secs(784_111_777 - 12);
+        assert_eq!(parse_retry_after(date, now), Some(12));
+        // A date in the past means "now".
+        let later = UNIX_EPOCH + Duration::from_secs(784_111_777 + 100);
+        assert_eq!(parse_retry_after(date, later), Some(0));
+        // Leap years and the start of March.
+        assert_eq!(
+            parse_http_date("Thu, 29 Feb 2024 00:00:00 GMT"),
+            Some(1_709_164_800)
+        );
+        assert_eq!(
+            parse_http_date("Fri, 01 Mar 2024 00:00:00 GMT"),
+            Some(1_709_251_200)
+        );
+    }
+
+    #[test]
+    fn retry_after_ignores_garbage() {
+        let now = UNIX_EPOCH;
+        assert_eq!(parse_retry_after("soon", now), None);
+        assert_eq!(parse_retry_after("", now), None);
+        assert_eq!(parse_retry_after("Sun, 06 Foo 1994 08:49:37 GMT", now), None);
+        assert_eq!(parse_retry_after("Sun, 06 Nov 1994 08:49:37 PST", now), None);
+    }
+
+    /// How a scripted local server treats one connection.
+    enum Script {
+        /// Closes the connection without saying anything.
+        Drop,
+        /// Answers with this status, extra headers and body.
+        Reply(u16, &'static str, &'static str),
+    }
+
+    /// Serves the script on a local port, one entry per connection, and gives the base URL.
+    fn serve(script: Vec<Script>) -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free local port");
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for step in script {
+                let (mut stream, _) = listener.accept().expect("a connection");
+                match step {
+                    Script::Drop => drop(stream),
+                    Script::Reply(status, headers, body) => {
+                        let mut buffer = [0u8; 2048];
+                        let _ = stream.read(&mut buffer);
+                        let reply = format!(
+                            "HTTP/1.1 {status} X\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                }
+            }
+        });
+        (url, handle)
+    }
+
+    const OK_BODY: &str = r#"{"id":1,"trackName":"S","artistName":"A","duration":10.0,"instrumental":false,"plainLyrics":"hi","syncedLyrics":null}"#;
+
+    #[test]
+    fn it_waits_and_retries_after_a_429_with_a_retry_after_date() {
+        let (url, server) = serve(vec![
+            Script::Reply(
+                429,
+                "Retry-After: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+                "{}",
+            ),
+            Script::Reply(200, "", OK_BODY),
+        ]);
+        let client = Client::with_base_url(&url);
+        let record = client.get("S", "A", None, None).unwrap().expect("a record");
+        assert_eq!(record.plain_lyrics.as_deref(), Some("hi"));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn it_retries_after_a_dropped_connection() {
+        let (url, server) = serve(vec![Script::Drop, Script::Reply(200, "", OK_BODY)]);
+        let client = Client::with_base_url(&url);
+        let record = client.get("S", "A", None, None).unwrap().expect("a record");
+        assert_eq!(record.id, 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_404_is_not_retried() {
+        let (url, server) = serve(vec![Script::Reply(404, "", "{}")]);
+        let client = Client::with_base_url(&url);
+        assert!(client.get("S", "A", None, None).unwrap().is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn it_gives_up_with_a_429_after_the_last_attempt() {
+        let (url, server) = serve(vec![
+            Script::Reply(429, "Retry-After: 0\r\n", r#"{"message":"slow down"}"#),
+            Script::Reply(429, "Retry-After: 0\r\n", r#"{"message":"slow down"}"#),
+            Script::Reply(429, "Retry-After: 0\r\n", r#"{"message":"slow down"}"#),
+        ]);
+        let client = Client::with_base_url(&url);
+        let error = client.get("S", "A", None, None).unwrap_err();
+        assert!(matches!(error, Error::Api { status: 429, .. }));
+        server.join().unwrap();
     }
 }

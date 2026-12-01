@@ -3,6 +3,13 @@
 //! Everything here is pure: no threads, no device, no clock. That keeps the fiddly parts
 //! (decibels, mono/stereo conversions) easy to test.
 
+/// The most gain volume normalization may add, in dB. Normalization only ever turns a loud track
+/// down: boosting a quiet one would clip it, so the cap is 0 dB. Raise it to allow a boost.
+pub const MAX_NORMALIZATION_GAIN_DB: f32 = 0.0;
+
+/// Where the soft limiter starts to bend the signal. Everything below passes through untouched.
+const LIMITER_KNEE: f32 = 0.8;
+
 /// Turns decibels into a linear gain. 0 dB is 1.0, -6 dB is about 0.5.
 pub fn db_to_gain(db: f32) -> f32 {
     if !db.is_finite() {
@@ -13,6 +20,30 @@ pub fn db_to_gain(db: f32) -> f32 {
         return 0.0;
     }
     10f32.powf(db / 20.0)
+}
+
+/// The linear gain volume normalization applies for a track that asks for `db`, never above
+/// [`MAX_NORMALIZATION_GAIN_DB`].
+pub fn normalization_gain(db: f32) -> f32 {
+    if !db.is_finite() {
+        return 1.0;
+    }
+    db_to_gain(db.min(MAX_NORMALIZATION_GAIN_DB))
+}
+
+/// A soft limiter for one sample: it leaves the signal alone up to [`LIMITER_KNEE`] and then bends
+/// it smoothly towards 1.0 (never reaching it), so a peak sounds rounded instead of clipped.
+pub fn soft_limit(sample: f32) -> f32 {
+    if sample.is_nan() {
+        return 0.0;
+    }
+    let level = sample.abs();
+    if level <= LIMITER_KNEE {
+        return sample;
+    }
+    let room = 1.0 - LIMITER_KNEE;
+    let limited = LIMITER_KNEE + room * ((level - LIMITER_KNEE) / room).tanh();
+    limited.copysign(sample)
 }
 
 /// Lays planar channels out one after the other (interleaved).
@@ -43,8 +74,7 @@ pub fn remix(src: &[f32], src_channels: usize, dst_channels: usize, out: &mut Ve
     match (src_channels, dst_channels) {
         (1, 1) => out.extend_from_slice(&src[..frames]),
         (1, target) => {
-            for frame in 0..frames {
-                let value = src[frame];
+            for &value in &src[..frames] {
                 for _ in 0..target {
                     out.push(value);
                 }
@@ -162,7 +192,53 @@ mod tests {
         let mut last = 1.0;
         for _ in 0..1000 {
             last = ramp.next();
-            assert!(last >= 0.0 && last <= 1.0);
+            assert!((0.0..=1.0).contains(&last));
         }
         assert_eq!(last, 0.0);
-    }}
+    }
+
+    #[test]
+    fn normalization_never_amplifies() {
+        // A track that asks for a boost gets none; one that asks for a cut gets it.
+        assert_eq!(normalization_gain(6.0), 1.0);
+        assert_eq!(normalization_gain(0.0), 1.0);
+        assert!((normalization_gain(-6.0) - 0.501_187).abs() < 1e-5);
+        assert_eq!(normalization_gain(f32::INFINITY), 1.0);
+        assert_eq!(normalization_gain(f32::NAN), 1.0);
+        assert_eq!(normalization_gain(f32::NEG_INFINITY), 1.0);
+        assert_eq!(normalization_gain(-80.0), 0.0);
+    }
+
+    #[test]
+    fn the_limiter_silences_nan() {
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn the_limiter_leaves_normal_levels_alone() {
+        for sample in [0.0, 0.1, -0.5, 0.8, -0.8] {
+            assert_eq!(soft_limit(sample), sample);
+        }
+    }
+
+    #[test]
+    fn the_limiter_keeps_peaks_under_full_scale() {
+        for sample in [0.9, 1.0, 1.5, 4.0, 100.0] {
+            let limited = soft_limit(sample);
+            assert!(limited > LIMITER_KNEE && limited <= 1.0, "{sample} -> {limited}");
+            assert_eq!(soft_limit(-sample), -limited);
+        }
+    }
+
+    #[test]
+    fn the_limiter_is_smooth_and_never_turns_a_louder_sample_into_a_quieter_one() {
+        let mut last = 0.0;
+        for step in 0..=2000 {
+            let limited = soft_limit(step as f32 * 0.002);
+            assert!(limited >= last, "went down at step {step}");
+            // No jumps: the output moves less than the input does.
+            assert!(limited - last <= 0.002 + 1e-6, "jump at step {step}");
+            last = limited;
+        }
+    }
+}

@@ -26,6 +26,13 @@ fn fixture(name: &str) -> Value {
         "library_artists" => include_str!("../tests/fixtures/library_artists.json"),
         "history" => include_str!("../tests/fixtures/history.json"),
         "library_signed_out" => include_str!("../tests/fixtures/library_signed_out.json"),
+        "playlist_long_page1" => include_str!("../tests/fixtures/playlist_long_page1.json"),
+        "playlist_long_page2" => include_str!("../tests/fixtures/playlist_long_page2.json"),
+        "playlist_long_page3" => include_str!("../tests/fixtures/playlist_long_page3.json"),
+        "album_live" => include_str!("../tests/fixtures/album_live.json"),
+        "playlist_related_only" => {
+            include_str!("../tests/fixtures/playlist_related_only.json")
+        }
         other => panic!("unknown fixture {other}"),
     };
     serde_json::from_str(raw).expect("fixture is valid JSON")
@@ -252,7 +259,10 @@ fn artist_page_reads_header_top_songs_and_albums() {
 
 #[test]
 fn playlist_page_returns_its_tracks() {
-    let songs = playlist_songs(&fixture("playlist"));
+    let songs: Vec<Song> = playlist_tracks(&fixture("playlist"))
+        .into_iter()
+        .map(|track| track.song)
+        .collect();
     assert_eq!(songs.len(), 3);
     assert_eq!(songs[0].title, "Instant Crush (feat. Julian Casablancas)");
     assert_eq!(songs[0].duration, Some(Duration::from_secs(338)));
@@ -263,6 +273,176 @@ fn playlist_page_returns_its_tracks() {
         Some("Random Access Memories")
     );
     assert_eq!(songs[2].title, "Voyager");
+}
+
+fn playlist_item(video_id: &str, title: &str, set_video_id: Option<&str>) -> Value {
+    let mut item = json!({
+        "flexColumns": [{
+            "musicResponsiveListItemFlexColumnRenderer": {
+                "text": { "runs": [{
+                    "text": title,
+                    "navigationEndpoint": { "watchEndpoint": { "videoId": video_id } }
+                }] }
+            }
+        }],
+        "playlistItemData": { "videoId": video_id }
+    });
+    if let Some(set_video_id) = set_video_id {
+        item["playlistItemData"]["playlistSetVideoId"] = json!(set_video_id);
+    }
+    json!({ "musicResponsiveListItemRenderer": item })
+}
+
+fn playlist_page(items: Vec<Value>) -> Value {
+    json!({ "contents": { "musicPlaylistShelfRenderer": { "contents": items } } })
+}
+
+#[test]
+fn playlist_tracks_without_slot_ids_have_none() {
+    let tracks = playlist_tracks(&fixture("playlist"));
+    assert_eq!(tracks.len(), 3);
+    assert!(tracks.iter().all(|track| track.set_video_id.is_none()));
+}
+
+#[test]
+fn playlist_tracks_carry_the_slot_id_of_their_entry() {
+    let tracks = playlist_tracks(&fixture("playlist_long_page3"));
+    assert!(!tracks.is_empty());
+    for track in &tracks {
+        let slot = track.set_video_id.as_deref().expect("a slot id");
+        assert!(!slot.is_empty());
+        assert_ne!(slot, track.song.video_id);
+    }
+}
+
+#[test]
+fn a_video_listed_twice_keeps_both_entries() {
+    let page = playlist_page(vec![
+        playlist_item("aaaaaaaaaaa", "Same song", Some("SLOT1")),
+        playlist_item("aaaaaaaaaaa", "Same song", Some("SLOT2")),
+        playlist_item("bbbbbbbbbbb", "Other", Some("SLOT3")),
+    ]);
+    let tracks = playlist_tracks(&page);
+    let slots: Vec<_> = tracks
+        .iter()
+        .map(|track| track.set_video_id.as_deref())
+        .collect();
+    assert_eq!(slots, [Some("SLOT1"), Some("SLOT2"), Some("SLOT3")]);
+}
+
+#[test]
+fn entries_without_slot_ids_are_deduplicated_by_video() {
+    let page = playlist_page(vec![
+        playlist_item("aaaaaaaaaaa", "Same song", None),
+        playlist_item("aaaaaaaaaaa", "Same song", None),
+    ]);
+    assert_eq!(playlist_tracks(&page).len(), 1);
+}
+
+#[test]
+fn a_continuation_answer_without_a_shelf_still_yields_its_songs() {
+    let answer = json!({ "onResponseReceivedActions": [{
+        "appendContinuationItemsAction": { "continuationItems": [
+            playlist_item("aaaaaaaaaaa", "One", Some("S1")),
+            playlist_item("bbbbbbbbbbb", "Two", Some("S2")),
+        ] }
+    }] });
+    let tracks = playlist_tracks(&answer);
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[1].set_video_id.as_deref(), Some("S2"));
+}
+
+#[test]
+fn playlist_continuation_reads_the_shelf_token() {
+    let first = playlist_continuation(&fixture("playlist_long_page1"));
+    let second = playlist_continuation(&fixture("playlist_long_page2"));
+    assert!(first.is_some());
+    assert!(second.is_some());
+    assert_ne!(first, second);
+    assert_eq!(playlist_continuation(&fixture("playlist_long_page3")), None);
+}
+
+#[test]
+fn playlist_continuation_ignores_the_related_sections_token() {
+    let page = fixture("playlist_related_only");
+    // The generic reader would pick that token up; the playlist reader must not.
+    assert!(continuation(&page).is_some());
+    assert_eq!(playlist_continuation(&page), None);
+    // Nor are the related carousels read as tracks.
+    assert_eq!(playlist_tracks(&page).len(), 3);
+}
+
+#[test]
+fn playlist_continuation_understands_the_older_shape() {
+    let answer = json!({ "continuationContents": { "musicPlaylistShelfContinuation": {
+        "contents": [],
+        "continuations": [{ "nextContinuationData": { "continuation": "OLD-TOKEN" } }]
+    } } });
+    assert_eq!(playlist_continuation(&answer).as_deref(), Some("OLD-TOKEN"));
+}
+
+#[test]
+fn playlist_header_of_a_user_playlist_has_author_and_count() {
+    let header = playlist_header(&fixture("playlist_long_page1")).expect("a header");
+    assert!(!header.title.is_empty());
+    assert_eq!(header.author.as_deref(), Some("Quill Lyrics"));
+    assert_eq!(header.track_count, Some(205));
+    assert!(!header.thumbnails.is_empty());
+}
+
+#[test]
+fn playlist_header_does_not_mistake_the_year_for_the_author() {
+    let header = playlist_header(&fixture("playlist")).expect("a header");
+    assert_eq!(header.title, "daft punk");
+    assert_eq!(header.author, None);
+    assert_eq!(header.track_count, None);
+}
+
+#[test]
+fn a_page_without_a_header_has_no_playlist_header() {
+    assert_eq!(playlist_header(&json!({})), None);
+}
+
+fn runs_of(texts: &[&str]) -> Vec<Run> {
+    texts
+        .iter()
+        .map(|text| Run {
+            text: text.to_string(),
+            nav: None,
+        })
+        .collect()
+}
+
+#[test]
+fn track_counts_are_read_from_the_header_runs() {
+    let count = |texts: &[&str]| track_count_from_runs(&runs_of(texts));
+    assert_eq!(
+        count(&["893\u{a0}K visualizaciones", " • ", "205 pistas"]),
+        Some(205)
+    );
+    assert_eq!(count(&["1 canción", " • ", "3 minutos"]), Some(1));
+    assert_eq!(count(&["12 tracks"]), Some(12));
+    assert_eq!(count(&["1.234 pistas"]), Some(1234));
+    assert_eq!(count(&["1\u{a0}234 songs"]), Some(1234));
+    // Unknown words, views and durations are not counts.
+    assert_eq!(
+        count(&["22\u{a0}M de visualizaciones", "5 horas y 56 minutos"]),
+        None
+    );
+    assert_eq!(count(&["pistas"]), None);
+    assert_eq!(count(&["10 melodías"]), None);
+    assert_eq!(count(&[]), None);
+}
+
+#[test]
+fn the_album_audio_playlist_is_found_in_the_album_header() {
+    // The page also lists another album (OLAK5uy_nYL9…) that must not be picked.
+    let page = fixture("album_live");
+    assert_eq!(
+        album_audio_playlist_id(&page).as_deref(),
+        Some("OLAK5uy_kNhM2yaBTOVwrcZJepB1C9P3-n5_Sfy5c")
+    );
+    assert!(album_audio_playlist_id(&json!({})).is_none());
 }
 
 // --- queue ----------------------------------------------------------------------------------

@@ -34,6 +34,20 @@ impl Clock {
         self.tick = now;
     }
 
+    /// The device changed to `rate` samples per second. The position stays where it is: what the
+    /// old rate counted so far is folded into the base first.
+    pub fn set_rate(&mut self, rate: f64, now: Duration) {
+        let extra = if self.running {
+            now.saturating_sub(self.tick).as_secs_f64() * self.rate
+        } else {
+            0.0
+        };
+        self.base += Duration::from_secs_f64((self.rendered as f64 + extra) / self.rate);
+        self.rendered = 0;
+        self.tick = now;
+        self.rate = rate.max(1.0);
+    }
+
     /// The device took `frames` frames. `now` is the time since the clock's zero.
     pub fn render(&mut self, frames: u64, now: Duration) {
         if !self.running {
@@ -146,6 +160,18 @@ mod tests {
             clock.render(0, now);
             assert!(clock.position(now) < Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn a_new_rate_keeps_the_position() {
+        let mut clock = Clock::new(RATE);
+        clock.set_running(true, Duration::ZERO);
+        clock.render(48_000, Duration::from_millis(1000));
+        clock.set_rate(44_100.0, Duration::from_millis(1000));
+        assert_eq!(clock.position(Duration::from_millis(1000)), Duration::from_secs(1));
+        // From here on the frames count at the new rate.
+        clock.render(44_100, Duration::from_millis(2000));
+        assert_eq!(clock.position(Duration::from_millis(2000)), Duration::from_secs(2));
     }
 
     #[test]

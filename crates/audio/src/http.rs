@@ -237,6 +237,12 @@ pub struct CancelHandle {
 }
 
 impl CancelHandle {
+    /// Why the download failed, if it did. The demuxer often loses the reason (a probe that cannot
+    /// read just says it found no format), so the decoder asks here.
+    pub fn failure(&self) -> Option<String> {
+        self.inner.state.lock().unwrap_or_else(|err| err.into_inner()).error.clone()
+    }
+
     /// Asks the prefetcher to stop.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Relaxed);
@@ -314,10 +320,11 @@ fn fetch_piece(
 
     match status {
         200 | 206 => {}
-        403 => {
-            return Err(FetchError::Fatal(format!(
-                "el servidor no autorizó la descarga (403) del rango {start}-{end}"
-            )));
+        // The signed URLs of the stream stop working after a while: the app has to ask for a new
+        // one, so these get the message `crate::is_source_expired` recognises.
+        401 | 403 | 410 => {
+            log::debug!("range {start}-{end}: HTTP {status}, the URL looks expired");
+            return Err(FetchError::Fatal(crate::SOURCE_EXPIRED_MESSAGE.into()));
         }
         416 => return Ok(()),
         code if is_transient_status(code) => {
@@ -693,6 +700,35 @@ mod network_tests {
         let mut tail = Vec::new();
         source.read_to_end(&mut tail).expect("the tail arrives");
         assert_eq!(tail, body[500..]);
+    }
+
+    /// A URL that stops working while the file is being downloaded ends the read with the
+    /// message the app recognises as "expired".
+    #[test]
+    #[ignore]
+    fn a_refused_range_mid_download_reads_as_an_expired_url() {
+        // Bigger than what the download keeps ahead, so more requests are needed.
+        let body = vec![7u8; 3 * 1024 * 1024];
+        let server = testing::serve(body);
+        let mut source =
+            HttpSource::new(&server.url, &[], None, || {}).expect("the download starts");
+        let mut some = vec![0u8; 100 * 1024];
+        source.read_exact(&mut some).expect("the first bytes arrive");
+
+        server.set_status(403);
+        let mut rest = Vec::new();
+        let err = source.read_to_end(&mut rest).expect_err("the download is refused");
+        assert!(crate::is_source_expired(&err.to_string()), "{err}");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_refused_first_range_is_an_expired_url() {
+        let server = testing::serve(vec![0u8; 1000]);
+        server.set_status(403);
+        let err = HttpSource::new(&server.url, &[], None, || {}).expect_err("refused");
+        assert!(crate::is_source_expired(&err.to_string()), "{err}");
+        assert!(matches!(err, FetchError::Fatal(_)));
     }
 
     /// The download may not die when the file ends: a seek back has to work.

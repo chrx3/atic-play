@@ -57,6 +57,16 @@ pub fn fetch(query: &Query) -> anyhow::Result<Option<Lyrics>> {
     lrclib::fetch(query).map_err(anyhow::Error::from)
 }
 
+/// Did `fetch` fail because LRCLIB is asking us to slow down (HTTP 429)?
+///
+/// The app can use this to say "try again in a moment" instead of a generic error.
+pub fn is_rate_limited(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<lrclib::Error>(),
+        Some(lrclib::Error::Api { status: 429, .. })
+    )
+}
+
 /// Parses LRC text (`[mm:ss.xx]line`).
 pub fn parse_lrc(text: &str) -> Vec<Line> {
     lrc::parse(text)
@@ -117,6 +127,18 @@ mod tests {
             Lyrics::Synced(Vec::new()).line_at(Duration::from_secs(1)),
             None
         );
+    }
+
+    #[test]
+    fn it_recognizes_a_rate_limit_error() {
+        let limited = anyhow::Error::from(lrclib::Error::Api {
+            status: 429,
+            message: "slow down".to_string(),
+        });
+        let other = anyhow::Error::from(lrclib::Error::Network("down".to_string()));
+        assert!(is_rate_limited(&limited));
+        assert!(!is_rate_limited(&other));
+        assert!(!is_rate_limited(&anyhow::anyhow!("429")));
     }
 
     #[test]

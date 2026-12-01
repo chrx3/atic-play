@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -18,6 +18,8 @@ pub struct Server {
     pub url: String,
     /// How many requests the server answered.
     requests: Arc<AtomicUsize>,
+    /// When not 0, every request is answered with this status and no body.
+    status: Arc<AtomicU16>,
     _handle: JoinHandle<()>,
 }
 
@@ -26,37 +28,54 @@ impl Server {
     pub fn requests(&self) -> usize {
         self.requests.load(Ordering::Relaxed)
     }
+
+    /// Makes the server answer every request with `status` (say 403, an expired URL) from now
+    /// on. 0 goes back to serving the file.
+    pub fn set_status(&self, status: u16) {
+        self.status.store(status, Ordering::Relaxed);
+    }
 }
 
 /// Serves `bytes` over HTTP with support for range requests.
 pub fn serve(bytes: Vec<u8>) -> Server {
     let bytes = Arc::new(bytes);
     let requests = Arc::new(AtomicUsize::new(0));
+    let status = Arc::new(AtomicU16::new(0));
     let listener = TcpListener::bind("127.0.0.1:0").expect("the socket opens");
     let address = listener.local_addr().expect("the socket has an address");
 
     let handle = {
         let requests = Arc::clone(&requests);
+        let status = Arc::clone(&status);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let bytes = Arc::clone(&bytes);
                 let requests = Arc::clone(&requests);
+                let status = Arc::clone(&status);
                 std::thread::spawn(move || {
                     requests.fetch_add(1, Ordering::Relaxed);
-                    serve_one(stream, &bytes);
+                    serve_one(stream, &bytes, status.load(Ordering::Relaxed));
                 });
             }
         })
     };
 
-    Server { url: format!("http://{address}/audio.m4a"), requests, _handle: handle }
+    Server { url: format!("http://{address}/audio.m4a"), requests, status, _handle: handle }
 }
 
-/// Answers one request, honouring `Range: bytes=a-b`.
-fn serve_one(mut stream: std::net::TcpStream, bytes: &[u8]) {
+/// Answers one request, honouring `Range: bytes=a-b`, or refuses it with `forced_status` when
+/// that is not 0.
+fn serve_one(mut stream: std::net::TcpStream, bytes: &[u8], forced_status: u16) {
     let mut buffer = [0u8; 4096];
     let Ok(read) = stream.read(&mut buffer) else { return };
+    if forced_status != 0 {
+        let head = format!(
+            "HTTP/1.1 {forced_status} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(head.as_bytes());
+        return;
+    }
     let request = String::from_utf8_lossy(&buffer[..read]).to_string();
 
     let mut start = 0usize;

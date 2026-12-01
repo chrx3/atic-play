@@ -84,34 +84,58 @@ impl Queue {
         true
     }
 
-    /// Takes up to `max_frames` frames out of the queue.
-    ///
-    /// A block that does not fit is split, so no audio is ever thrown away.
-    /// Returns the interleaved samples and how many frames they are.
-    pub fn take(&self, max_frames: usize) -> (Vec<f32>, usize) {
+    /// Changes how many frames the queue holds (the device changed its rate).
+    pub fn set_capacity(&self, capacity_frames: usize) {
         let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-        let mut samples = Vec::new();
+        inner.capacity = capacity_frames.max(1);
+        self.space.notify_all();
+    }
+
+    /// Takes frames out of the queue and writes them straight into `out`, which holds
+    /// `out.len() / channels` frames. Nothing is allocated, so the device callback can call it.
+    ///
+    /// A block that does not fit is split, so no audio is ever thrown away. A block with another
+    /// channel count (left over from a device that is gone) is dropped: it cannot be played.
+    /// Returns how many frames were written.
+    pub fn take_into(&self, out: &mut [f32], channels: usize) -> usize {
+        let max_frames = out.len() / channels.max(1);
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let mut frames = 0;
         while frames < max_frames {
             let room = max_frames - frames;
             let Some(block) = inner.blocks.front_mut() else { break };
+            if block.channels != channels {
+                let dropped = inner.blocks.pop_front().expect("the block was there");
+                inner.frames = inner.frames.saturating_sub(dropped.frames);
+                continue;
+            }
+            let at = frames * channels;
             if block.frames > room {
                 // The block does not fit: take what fits and keep the rest.
-                let wanted = room * block.channels;
-                samples.extend_from_slice(&block.samples[..wanted]);
+                let wanted = room * channels;
+                out[at..at + wanted].copy_from_slice(&block.samples[..wanted]);
                 block.samples.drain(..wanted);
                 block.frames -= room;
                 frames += room;
                 break;
             }
             let block = inner.blocks.pop_front().expect("the block was there");
+            out[at..at + block.samples.len()].copy_from_slice(&block.samples);
             frames += block.frames;
-            samples.extend_from_slice(&block.samples);
         }
         inner.frames = inner.frames.saturating_sub(frames);
         if frames > 0 {
             self.space.notify_all();
         }
+        frames
+    }
+
+    /// Takes up to `max_frames` stereo frames out of the queue (a test helper).
+    #[cfg(test)]
+    pub fn take(&self, max_frames: usize) -> (Vec<f32>, usize) {
+        let mut samples = vec![0.0; max_frames * 2];
+        let frames = self.take_into(&mut samples, 2);
+        samples.truncate(frames * 2);
         (samples, frames)
     }
 
@@ -164,6 +188,29 @@ mod tests {
         // The rest is still there.
         let (_, frames) = queue.take(100);
         assert_eq!(frames, 15);
+    }
+
+    #[test]
+    fn take_into_fills_the_slice_without_allocating_and_splits_blocks() {
+        let queue = Queue::new(1000);
+        let epoch = queue.reset();
+        queue.push(epoch, Block { samples: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], frames: 3, channels: 2 });
+        let mut out = [0.0f32; 4];
+        assert_eq!(queue.take_into(&mut out, 2), 2);
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0]);
+        let mut out = [0.0f32; 8];
+        assert_eq!(queue.take_into(&mut out, 2), 1);
+        assert_eq!(&out[..2], &[5.0, 6.0]);
+    }
+
+    #[test]
+    fn a_block_of_another_channel_count_is_dropped() {
+        let queue = Queue::new(1000);
+        let epoch = queue.reset();
+        queue.push(epoch, Block { samples: vec![0.5; 10], frames: 10, channels: 1 });
+        queue.push(epoch, block(4));
+        let mut out = [0.0f32; 16];
+        assert_eq!(queue.take_into(&mut out, 2), 4);
     }
 
     #[test]

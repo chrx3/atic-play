@@ -52,6 +52,10 @@ const USER_AGENT: Option<&str> = Some(
 #[cfg(not(target_os = "macos"))]
 const USER_AGENT: Option<&str> = None;
 
+/// How many times in a row we try to save a session that is ready before giving up (about six
+/// seconds). A keyring that is busy gets better; one that is broken never will.
+const MAX_SAVE_ATTEMPTS: u32 = 40;
+
 /// The tick of the clock that looks at the cookies.
 struct Tick;
 
@@ -115,17 +119,23 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
 
     set_icon(&window);
 
-    // A web view with a data directory of our own, so it does not mix with the other ones.
-    let data_dir = play_account::webview_data_dir();
-    if let Err(err) = std::fs::create_dir_all(&data_dir) {
-        report(
-            printed,
-            "error",
-            Some(&format!("could not create {}: {err}", data_dir.display())),
-        );
-        std::process::exit(1);
-    }
-    let mut context = WebContext::new(Some(data_dir));
+    // The web view runs incognito. On macOS that store lives in memory and the data directory
+    // would stay empty, so it is not created; WebView2 on Windows needs a folder of its own.
+    let data_dir = if cfg!(target_os = "macos") {
+        None
+    } else {
+        let data_dir = play_account::webview_data_dir();
+        if let Err(err) = std::fs::create_dir_all(&data_dir) {
+            report(
+                printed,
+                "error",
+                Some(&format!("could not create {}: {err}", data_dir.display())),
+            );
+            std::process::exit(1);
+        }
+        Some(data_dir)
+    };
+    let mut context = WebContext::new(data_dir);
 
     // Set when the browser lands on YouTube Music (the login ends there: the window hides so the
     // site is not left on screen while the session goes to the keyring) and when the first page
@@ -197,6 +207,7 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
     let mut hidden = false;
     let mut shown = false;
     let mut waited = 0;
+    let mut save_failures = 0;
     event_loop.run(move |event, _, control_flow| {
         match event {
             Event::UserEvent(Tick) => {
@@ -225,8 +236,21 @@ fn login(printed: &Rc<Cell<bool>>) -> ! {
                                 *control_flow = ControlFlow::Exit;
                             }
                             Err(err) => {
-                                // The keyring may be busy: we try again with the next tick.
                                 log::error!("could not save the session: {err:#}");
+                                save_failures += 1;
+                                if save_failures >= MAX_SAVE_ATTEMPTS {
+                                    // Not a busy keyring anymore: stop trying and say so.
+                                    let _ = webview.clear_all_browsing_data();
+                                    report(
+                                        &printed,
+                                        "error",
+                                        Some(&format!(
+                                            "No se pudo guardar la sesión en este equipo: {err:#}"
+                                        )),
+                                    );
+                                    std::process::exit(1);
+                                }
+                                // The keyring may be busy: we try again with the next tick.
                                 window.set_visible(true);
                                 hidden = false;
                             }

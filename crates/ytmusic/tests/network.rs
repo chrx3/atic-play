@@ -292,3 +292,37 @@ fn expired_or_invalid_cookies_report_a_signed_out_session() {
     assert!(matches!(client.account(), Err(Error::SignedOut)));
     assert!(matches!(client.liked_songs(), Err(Error::SignedOut)));
 }
+
+#[test]
+#[ignore = "hits the network"]
+fn a_long_public_playlist_is_read_past_its_first_page() {
+    // A public playlist of a few hundred tracks; if it is ever deleted, pick another long one.
+    let detail = client()
+        .playlist_detail("PLq9HLaXrThm0pOPOiFHy8a0WHlsIwRANk")
+        .expect("playlist_detail works anonymously");
+
+    println!(
+        "{:?} by {:?}: header says {:?}, read {} tracks, truncated={}",
+        detail.title,
+        detail.author,
+        detail.track_count,
+        detail.tracks.len(),
+        detail.truncated
+    );
+    assert!(!detail.truncated);
+    assert!(
+        detail.tracks.len() > 100,
+        "the first page only has 100 tracks"
+    );
+    if let Some(count) = detail.track_count {
+        // The header counts entries the page no longer lists (removed or unavailable videos).
+        let read = detail.tracks.len() as u32;
+        assert!(read <= count && count - read <= 5, "read {read} of {count}");
+    }
+    assert!(
+        detail
+            .tracks
+            .iter()
+            .all(|track| track.set_video_id.is_some())
+    );
+}

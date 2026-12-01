@@ -36,6 +36,12 @@ pub struct DecoderHandle {
 }
 
 impl DecoderHandle {
+    /// Whether the thread is gone: the file ended, it failed, or it was stopped. The audio it
+    /// already queued may still be playing, but nothing will read a seek request any more.
+    pub fn is_finished(&self) -> bool {
+        self.join.as_ref().is_none_or(|join| join.is_finished())
+    }
+
     /// Asks the decoder to stop as soon as it can.
     pub fn stop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -52,11 +58,13 @@ impl Drop for DecoderHandle {
     }
 }
 
-/// Starts a decoder for `source`.
+/// Starts a decoder for `source`. It begins at `start` (zero is the beginning of the track), and
+/// its audio belongs to `epoch`.
 pub fn spawn(
     shared: Arc<Shared>,
     source: Source,
     epoch: u64,
+    start: Duration,
     device_rate: u32,
     device_channels: usize,
 ) -> Result<DecoderHandle, String> {
@@ -72,7 +80,7 @@ pub fn spawn(
                 device_rate,
                 device_channels,
             };
-            decoder.run(source, epoch, thread_cancel, thread_http);
+            decoder.run(source, epoch, start, thread_cancel, thread_http);
         })
         .map_err(|err| format!("no se pudo iniciar el decodificador: {err}"))?;
     Ok(DecoderHandle {
@@ -93,6 +101,7 @@ impl AudioDecoder {
         &self,
         source: Source,
         mut epoch: u64,
+        start: Duration,
         cancel: Arc<AtomicBool>,
         http_slot: Arc<Mutex<Option<crate::http::CancelHandle>>>,
     ) {
@@ -137,9 +146,9 @@ impl AudioDecoder {
                 probed.format
             }
             Err(err) => {
+                let message = describe("no se pudo leer el archivo de audio", &err, cancel_http.failure());
                 cancel_http.cancel();
-                self.shared
-                    .report_error(format!("no se pudo leer el archivo de audio: {err}"));
+                self.shared.report_error(message);
                 return;
             }
         };
@@ -169,11 +178,11 @@ impl AudioDecoder {
             .unwrap_or(2)
             .max(1);
 
-        if let (Some(frames), Some(rate)) = (params.n_frames, params.sample_rate) {
-            if rate > 0 {
-                let duration = Duration::from_secs_f64(frames as f64 / rate as f64);
-                self.shared.push_event(crate::Event::Duration(duration));
-            }
+        if let (Some(frames), Some(rate)) = (params.n_frames, params.sample_rate)
+            && rate > 0
+        {
+            let duration = Duration::from_secs_f64(frames as f64 / rate as f64);
+            self.shared.push_event(crate::Event::Duration(duration));
         }
 
         let mut decoder =
@@ -194,6 +203,9 @@ impl AudioDecoder {
         let mut block: Vec<f32> = Vec::new();
         let mut started = false;
         let mut failed = false;
+        // Where this decoder was asked to begin: it is applied like a jump, before the first
+        // packet. A jump the app requests later takes precedence.
+        let mut first_seek = (!start.is_zero()).then_some(start);
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -201,7 +213,8 @@ impl AudioDecoder {
             }
 
             // Did the app ask to jump somewhere?
-            if let Some((new_epoch, target)) = self.shared.take_seek() {
+            let first_seek = first_seek.take().map(|target| (epoch, target));
+            if let Some((new_epoch, target)) = self.shared.take_seek().or(first_seek) {
                 epoch = new_epoch;
                 match seek(&mut format, target) {
                     Ok(()) => {
@@ -210,10 +223,22 @@ impl AudioDecoder {
                         pending.clear();
                         pending_frames = 0;
                     }
+                    Err(err) if is_past_the_end(&err) => {
+                        // A jump to the end (or beyond) is the end of the track, not a failure.
+                        // If nothing played yet, the engine still has to leave `Loading`.
+                        if !started {
+                            started = true;
+                            self.shared.started_audio();
+                        }
+                        break;
+                    }
                     Err(err) => {
                         failed = true;
-                        self.shared
-                            .report_error(format!("no se pudo saltar a {target:?}: {err}"));
+                        self.shared.report_error(describe(
+                            &format!("no se pudo saltar a {target:?}"),
+                            &err,
+                            cancel_http.failure(),
+                        ));
                         break;
                     }
                 }
@@ -231,8 +256,11 @@ impl AudioDecoder {
                         break;
                     }
                     failed = true;
-                    self.shared
-                        .report_error(format!("error leyendo el archivo: {err}"));
+                    self.shared.report_error(describe(
+                        "error leyendo el archivo",
+                        &err,
+                        cancel_http.failure(),
+                    ));
                     break;
                 }
             };
@@ -377,18 +405,59 @@ impl AudioDecoder {
     }
 }
 
+/// Builds the message for a failure while reading the file. `download` is what the download
+/// itself said, when it failed: it is the real reason, while the demuxer's error can be vague.
+/// When the cause is an expired URL the message is exactly [`crate::SOURCE_EXPIRED_MESSAGE`], so
+/// the app can recognise it.
+fn describe(what: &str, err: &dyn std::fmt::Display, download: Option<String>) -> String {
+    let detail = download.unwrap_or_else(|| err.to_string());
+    if crate::is_source_expired(&detail) {
+        crate::SOURCE_EXPIRED_MESSAGE.to_string()
+    } else {
+        format!("{what}: {detail}")
+    }
+}
+
 /// Moves the demuxer to `target`.
 fn seek(format: &mut Box<dyn FormatReader>, target: Duration) -> Result<(), SymphoniaError> {
     let seconds = target.as_secs_f64();
     let time = Time::new(seconds as u64, seconds.fract());
-    format.seek(
-        SeekMode::Accurate,
-        SeekTo::Time {
-            time,
-            track_id: None,
-        },
-    )?;
-    Ok(())
+    seek_with_fallback(|mode| {
+        format
+            .seek(
+                mode,
+                SeekTo::Time {
+                    time,
+                    track_id: None,
+                },
+            )
+            .map(|_| ())
+    })
+}
+
+/// Whether a failed seek only means the target is at or beyond the end of the track.
+fn is_past_the_end(err: &SymphoniaError) -> bool {
+    match err {
+        SymphoniaError::IoError(err) => err.kind() == std::io::ErrorKind::UnexpectedEof,
+        SymphoniaError::SeekError(kind) => {
+            matches!(kind, symphonia::core::errors::SeekErrorKind::OutOfRange)
+        }
+        _ => false,
+    }
+}
+
+/// Tries an accurate jump and, if the demuxer cannot do it, a coarse one (to the nearest point
+/// it can reach) before giving up: landing a little early beats an error.
+fn seek_with_fallback(
+    mut attempt: impl FnMut(SeekMode) -> Result<(), SymphoniaError>,
+) -> Result<(), SymphoniaError> {
+    match attempt(SeekMode::Accurate) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            log::debug!("decoder: accurate seek failed ({err}), trying a coarse one");
+            attempt(SeekMode::Coarse)
+        }
+    }
 }
 
 /// Copies a decoded buffer into plain f32 planes.
@@ -425,8 +494,8 @@ fn fit_channels(planes: Vec<Vec<f32>>, channels: usize) -> Vec<Vec<f32>> {
     match planes.len() {
         0 => {}
         1 => {
-            for channel in 0..channels {
-                out[channel].copy_from_slice(&planes[0]);
+            for plane in out.iter_mut() {
+                plane.copy_from_slice(&planes[0]);
             }
         }
         source => {
@@ -489,6 +558,74 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_accurate_seek_is_retried_coarse() {
+        let mut modes = Vec::new();
+        let result = seek_with_fallback(|mode| {
+            modes.push(mode);
+            match mode {
+                SeekMode::Accurate => Err(SymphoniaError::SeekError(
+                    symphonia::core::errors::SeekErrorKind::OutOfRange,
+                )),
+                SeekMode::Coarse => Ok(()),
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(modes, vec![SeekMode::Accurate, SeekMode::Coarse]);
+    }
+
+    #[test]
+    fn a_jump_beyond_the_end_is_not_a_failure() {
+        let eof = SymphoniaError::IoError(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "end of stream",
+        ));
+        assert!(is_past_the_end(&eof));
+        let out_of_range = SymphoniaError::SeekError(symphonia::core::errors::SeekErrorKind::OutOfRange);
+        assert!(is_past_the_end(&out_of_range));
+        let broken = SymphoniaError::IoError(std::io::Error::other("boom"));
+        assert!(!is_past_the_end(&broken));
+    }
+
+    #[test]
+    fn an_accurate_seek_that_works_is_not_repeated() {
+        let mut calls = 0;
+        assert!(
+            seek_with_fallback(|_| {
+                calls += 1;
+                Ok(())
+            })
+            .is_ok()
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn if_both_seeks_fail_the_error_comes_out() {
+        let result = seek_with_fallback(|_| {
+            Err(SymphoniaError::SeekError(
+                symphonia::core::errors::SeekErrorKind::Unseekable,
+            ))
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_expired_url_keeps_its_recognisable_message() {
+        let io = SymphoniaError::IoError(std::io::Error::other(crate::SOURCE_EXPIRED_MESSAGE));
+        let message = describe("error leyendo el archivo", &io, None);
+        assert_eq!(message, crate::SOURCE_EXPIRED_MESSAGE);
+        assert!(crate::is_source_expired(&message));
+
+        // A demuxer that lost the reason: the download knows it.
+        let vague = describe("no se pudo leer", &"no suitable format reader found", Some(crate::SOURCE_EXPIRED_MESSAGE.into()));
+        assert!(crate::is_source_expired(&vague));
+
+        let other = describe("error leyendo el archivo", &"HTTP 500", None);
+        assert!(!crate::is_source_expired(&other));
+        assert!(other.contains("HTTP 500"));
+    }
+
+    #[test]
     fn planes_are_fitted_to_the_channel_count() {
         let mono = vec![vec![1.0, 2.0]];
         let stereo = fit_channels(mono, 2);
@@ -521,6 +658,7 @@ mod tests {
                 gain_db: 0.0,
             },
             epoch,
+            Duration::ZERO,
             44_100,
             2,
         )
@@ -591,6 +729,7 @@ mod tests {
                 gain_db: 0.0,
             },
             epoch,
+            Duration::ZERO,
             44_100,
             2,
         )
