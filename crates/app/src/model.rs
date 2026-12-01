@@ -390,6 +390,10 @@ pub struct Preloaded {
     pub tag: u64,
     pub track: Track,
     pub now: NowSource,
+    /// Where the pick lives, so the handover removes the picked occurrence (with shuffle and
+    /// duplicates the first match is not necessarily it).
+    pub queue_index: Option<usize>,
+    pub cycle_index: Option<usize>,
 }
 
 /// Where a page load should go, once the borrow of the view has ended.
@@ -2657,7 +2661,7 @@ impl Model {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    let resolved = play_provider::resolve(&hub, &next, &prefs, &cache);
+                    let resolved = play_provider::resolve(&hub, &next.track, &prefs, &cache);
                     resolved.map(|resolved| {
                         let now = NowSource::of(&hub, &resolved);
                         (next, resolved.stream, now)
@@ -2669,9 +2673,15 @@ impl Model {
                     return;
                 }
                 match outcome {
-                    Ok((track, stream, now)) => {
+                    Ok((pick, stream, now)) => {
                         if model.audio.preload_stream(&stream, tag) {
-                            model.preloaded = Some(Preloaded { tag, track, now });
+                            model.preloaded = Some(Preloaded {
+                                tag,
+                                track: pick.track,
+                                now,
+                                queue_index: pick.queue_index,
+                                cycle_index: pick.cycle_index,
+                            });
                         }
                     }
                     Err(err) => {
@@ -2716,7 +2726,7 @@ impl Model {
             self.history.push(current);
         }
         // The queue mirrors a normal `next()`: the preloaded song leaves it, or the repeat-all
-        // cycle starts over with it.
+        // cycle starts over with it (taking out the picked occurrence, not the first match).
         match crate::playback::classify_handover(
             &current_id,
             &preloaded.track.id,
@@ -2724,24 +2734,27 @@ impl Model {
             self.repeat,
         ) {
             crate::playback::Handover::TakeFromQueue => {
-                if let Some(at) = self.queue.iter().position(|track| track.id == preloaded.track.id) {
+                if let Some(at) = crate::playback::handover_remove_index(
+                    preloaded.queue_index,
+                    &self.queue,
+                    &preloaded.track.id,
+                ) {
                     self.queue.remove(at);
                 }
             }
             crate::playback::Handover::RestartCycle => {
-                let rest: Vec<Track> = self
-                    .seed_queue
-                    .iter()
-                    .filter(|track| track.id != preloaded.track.id)
-                    .cloned()
-                    .collect();
-                // Keep the first occurrence out (the song that now plays) and the rest queued.
-                if let Some(first) = self.seed_queue.iter().position(|track| track.id == preloaded.track.id) {
+                if let Some(at) = crate::playback::handover_remove_index(
+                    preloaded.cycle_index,
+                    &self.seed_queue,
+                    &preloaded.track.id,
+                ) {
+                    // Keep the picked occurrence out (the song that now plays) and the rest queued.
                     let mut rest = self.seed_queue.clone();
-                    rest.remove(first);
+                    rest.remove(at);
                     self.queue = rest;
                 } else {
-                    self.queue = rest;
+                    self.queue =
+                        self.seed_queue.iter().filter(|track| track.id != preloaded.track.id).cloned().collect();
                 }
             }
             crate::playback::Handover::RepeatOne => {}

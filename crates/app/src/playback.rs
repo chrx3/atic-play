@@ -82,6 +82,16 @@ pub fn peek_queue_index(queue: &[Track], shuffle: bool, random: u64) -> Option<u
     Some(if shuffle { random as usize % queue.len() } else { 0 })
 }
 
+/// What `decide_preload` chose, with where the pick lives so the handover removes exactly the
+/// picked occurrence (with shuffle and duplicates the first match is not necessarily it).
+pub struct PreloadPick {
+    pub track: Track,
+    /// Index in `queue` when the pick came from it.
+    pub queue_index: Option<usize>,
+    /// Index in `seed_queue` when the pick restarted the repeat-all cycle.
+    pub cycle_index: Option<usize>,
+}
+
 /// Which song to decode ahead while `current` plays: the next one in the queue, the start of the
 /// repeat-all cycle when the queue ran out, or the same song with repeat-one. `None` when the
 /// list is over. It never changes the queue: the handover takes the song out.
@@ -92,20 +102,24 @@ pub fn decide_preload(
     shuffle: bool,
     repeat: RepeatMode,
     random: u64,
-) -> Option<Track> {
+) -> Option<PreloadPick> {
     if repeat == RepeatMode::One {
-        return Some(current.clone());
+        return Some(PreloadPick { track: current.clone(), queue_index: None, cycle_index: None });
     }
     if let Some(at) = peek_queue_index(queue, shuffle, random) {
-        return queue.get(at).cloned();
+        return queue.get(at).cloned().map(|track| PreloadPick {
+            track,
+            queue_index: Some(at),
+            cycle_index: None,
+        });
     }
     if repeat == RepeatMode::All && !seed_queue.is_empty() {
-        let rest = seed_queue.to_vec();
-        if shuffle {
-            let at = random as usize % rest.len();
-            return rest.get(at).cloned();
-        }
-        return rest.into_iter().next();
+        let at = if shuffle { random as usize % seed_queue.len() } else { 0 };
+        return seed_queue.get(at).cloned().map(|track| PreloadPick {
+            track,
+            queue_index: None,
+            cycle_index: Some(at),
+        });
     }
     None
 }
@@ -165,6 +179,18 @@ pub fn classify_handover(
     }
 }
 
+/// Which occurrence the handover removes: the one the preload picked, while it is still there.
+/// Otherwise the first occurrence, for a queue that changed without invalidating the preload
+/// (which should not happen: every edit drops it).
+pub fn handover_remove_index(stored: Option<usize>, items: &[Track], id: &str) -> Option<usize> {
+    if let Some(at) = stored {
+        if items.get(at).is_some_and(|track| track.id == id) {
+            return Some(at);
+        }
+    }
+    items.iter().position(|track| track.id == id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,24 +233,23 @@ mod tests {
         let queue = vec![song("ytm:b"), song("ytm:c")];
         let cycle = vec![song("ytm:a"), song("ytm:b"), song("ytm:c")];
         // No shuffle, no repeat: the first of the queue.
-        assert_eq!(
-            decide_preload(&current, &queue, &cycle, false, RepeatMode::Off, 0).map(|track| track.id),
-            Some("ytm:b".to_string())
-        );
+        let pick = decide_preload(&current, &queue, &cycle, false, RepeatMode::Off, 0).unwrap();
+        assert_eq!(pick.track.id, "ytm:b");
+        assert_eq!(pick.queue_index, Some(0));
+        assert_eq!(pick.cycle_index, None);
         // Shuffle picks by the random number.
         let picked = decide_preload(&current, &queue, &cycle, true, RepeatMode::Off, 1).unwrap();
-        assert_eq!(picked.id, queue[1 % queue.len()].id);
+        assert_eq!(picked.track.id, queue[1 % queue.len()].id);
+        assert_eq!(picked.queue_index, Some(1 % queue.len()));
         // Repeat-one preloads the same song, even with a queue behind.
-        assert_eq!(
-            decide_preload(&current, &queue, &cycle, false, RepeatMode::One, 0).unwrap().id,
-            "ytm:a"
-        );
+        let pick = decide_preload(&current, &queue, &cycle, false, RepeatMode::One, 0).unwrap();
+        assert_eq!(pick.track.id, "ytm:a");
+        assert_eq!((pick.queue_index, pick.cycle_index), (None, None));
         // No queue and repeat-all starts the cycle over.
         let empty: Vec<Track> = Vec::new();
-        assert_eq!(
-            decide_preload(&current, &empty, &cycle, false, RepeatMode::All, 0).unwrap().id,
-            "ytm:a"
-        );
+        let pick = decide_preload(&current, &empty, &cycle, false, RepeatMode::All, 0).unwrap();
+        assert_eq!(pick.track.id, "ytm:a");
+        assert_eq!(pick.cycle_index, Some(0));
         // No queue and no repeat: nothing to preload.
         assert!(decide_preload(&current, &empty, &cycle, false, RepeatMode::Off, 0).is_none());
         assert!(decide_preload(&current, &empty, &[], false, RepeatMode::All, 0).is_none());
@@ -261,5 +286,28 @@ mod tests {
             Handover::RestartCycle
         );
         assert_eq!(ids(&queue), ["ytm:b", "ytm:c"]);
+    }
+
+    #[test]
+    fn the_handover_removes_the_picked_occurrence_not_the_first() {
+        // `[A, B, A]` with shuffle: the preload drew the second `A` (index 2), so the handover
+        // takes that one out, like `pick_next` would, instead of the first occurrence.
+        let cycle = vec![song("a"), song("b"), song("a")];
+        let pick = decide_preload(&song("x"), &[], &cycle, true, RepeatMode::All, 2).unwrap();
+        assert_eq!(pick.track.id, "a");
+        assert_eq!(pick.cycle_index, Some(2));
+        assert_eq!(handover_remove_index(pick.cycle_index, &cycle, "a"), Some(2));
+        // Same for a pick straight from the queue.
+        let queue = vec![song("a"), song("b"), song("a")];
+        let pick = decide_preload(&song("x"), &queue, &[], true, RepeatMode::Off, 2).unwrap();
+        assert_eq!(pick.queue_index, Some(2));
+        assert_eq!(handover_remove_index(pick.queue_index, &queue, "a"), Some(2));
+        // A stored index that no longer matches falls back to the first occurrence.
+        let moved = vec![song("b"), song("a")];
+        assert_eq!(handover_remove_index(Some(2), &moved, "a"), Some(1));
+        assert_eq!(handover_remove_index(Some(0), &moved, "a"), Some(1));
+        assert_eq!(handover_remove_index(None, &moved, "a"), Some(1));
+        assert_eq!(handover_remove_index(Some(9), &queue, "a"), Some(0));
+        assert_eq!(handover_remove_index(Some(0), &queue, "z"), None);
     }
 }
