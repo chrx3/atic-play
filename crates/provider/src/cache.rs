@@ -18,6 +18,12 @@ use crate::stream::StreamInfo;
 /// How long "not found" is believed.
 pub const NEGATIVE_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// How many (song, provider) pairs the match cache keeps at most.
+///
+/// The negative entries (a week of TTL each) would otherwise grow the saved JSON without bound
+/// on a long session.
+pub const MAX_MATCH_ENTRIES: usize = 20_000;
+
 /// A stream is dropped this long before its expiry so the player never starts one that dies
 /// while loading.
 pub const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
@@ -75,6 +81,7 @@ impl From<Repr> for MatchCache {
         for row in repr.entries {
             cache.entries.insert((row.source, row.target), row.entry);
         }
+        cache.assign_order_sorted();
         cache
     }
 }
@@ -93,11 +100,25 @@ impl From<MatchCache> for Repr {
 }
 
 /// Matches keyed by (composite id of the original song, id of the provider looked in).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(from = "Repr", into = "Repr")]
 pub struct MatchCache {
     entries: HashMap<(String, String), MatchEntry>,
+    /// Insertion sequence of each key, oldest first. It only decides what the entry cap drops
+    /// first; it is not saved.
+    #[serde(skip)]
+    order: HashMap<(String, String), u64>,
+    #[serde(skip)]
+    next_seq: u64,
 }
+
+impl PartialEq for MatchCache {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for MatchCache {}
 
 fn unix_secs(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -134,6 +155,8 @@ impl MatchCache {
             (source.to_string(), target.to_string()),
             MatchEntry::Found { native_id: native_id.to_string(), how, manual: false },
         );
+        self.touch(source, target);
+        self.enforce_limit();
     }
 
     /// The user's own choice: replaces anything, never expires.
@@ -146,6 +169,8 @@ impl MatchCache {
                 manual: true,
             },
         );
+        self.touch(source, target);
+        self.enforce_limit();
     }
 
     /// "Looked and did not find it". It does not replace a match, manual or not: a song that
@@ -155,19 +180,23 @@ impl MatchCache {
         if matches!(self.entries.get(&key), Some(MatchEntry::Found { .. })) {
             return;
         }
-        self.entries.insert(key, MatchEntry::Missing { since: unix_secs(now) });
+        self.entries.insert(key.clone(), MatchEntry::Missing { since: unix_secs(now) });
+        self.touch(source, target);
+        self.enforce_limit();
     }
 
     /// Forgets an automatic entry (a match that turned out stale). Manual choices stay.
     pub fn forget(&mut self, source: &str, target: &str) {
         if !self.is_manual(source, target) {
             self.entries.remove(&(source.to_string(), target.to_string()));
+            self.order.remove(&(source.to_string(), target.to_string()));
         }
     }
 
     /// Forgets a manual choice too, for "undo my choice".
     pub fn forget_manual(&mut self, source: &str, target: &str) {
         self.entries.remove(&(source.to_string(), target.to_string()));
+        self.order.remove(&(source.to_string(), target.to_string()));
     }
 
     /// Drops expired "not found" entries. Call it before saving.
@@ -177,6 +206,62 @@ impl MatchCache {
             MatchEntry::Missing { since } => now.saturating_sub(*since) < NEGATIVE_TTL.as_secs(),
             MatchEntry::Found { .. } => true,
         });
+        let entries = &self.entries;
+        self.order.retain(|key, _| entries.contains_key(key));
+    }
+
+    /// Marks `key` as the most recently added. Entries are evicted oldest first.
+    fn touch(&mut self, source: &str, target: &str) {
+        let seq = self.next_seq;
+        self.next_seq = seq.saturating_add(1);
+        self.order.insert((source.to_string(), target.to_string()), seq);
+    }
+
+    /// Numbers the loaded entries in a fixed order, so eviction is deterministic.
+    fn assign_order_sorted(&mut self) {
+        let mut keys: Vec<(String, String)> = self.entries.keys().cloned().collect();
+        keys.sort();
+        self.order.clear();
+        self.next_seq = 0;
+        for key in keys {
+            let seq = self.next_seq;
+            self.next_seq = seq.saturating_add(1);
+            self.order.insert(key, seq);
+        }
+    }
+
+    /// Drops entries past [`MAX_MATCH_ENTRIES`]: the oldest "not found" first (by `since`, then
+    /// by insertion), then the oldest automatic match by insertion. Manual choices are never
+    /// dropped. Expired misses should have been pruned already; they go first anyway.
+    fn enforce_limit(&mut self) {
+        while self.entries.len() > MAX_MATCH_ENTRIES {
+            let Some(victim) = self.victim() else {
+                break;
+            };
+            self.entries.remove(&victim);
+            self.order.remove(&victim);
+        }
+    }
+
+    fn victim(&self) -> Option<(String, String)> {
+        let seq_of = |key: &(String, String)| self.order.get(key).copied().unwrap_or(u64::MAX);
+        let oldest_missing = self
+            .entries
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                MatchEntry::Missing { since } => Some((key, *since)),
+                _ => None,
+            })
+            .min_by_key(|(key, since)| (*since, seq_of(key)))
+            .map(|(key, _)| key.clone());
+        if let Some(key) = oldest_missing {
+            return Some(key);
+        }
+        self.entries
+            .iter()
+            .filter(|(_, entry)| !matches!(entry, MatchEntry::Found { manual: true, .. }))
+            .map(|(key, _)| key.clone())
+            .min_by_key(|key| seq_of(key))
     }
 
     fn is_manual(&self, source: &str, target: &str) -> bool {
@@ -187,7 +272,14 @@ impl MatchCache {
     }
 
     /// Reads a saved cache, skipping rows that no longer make sense instead of losing the file.
+    /// Expired "not found" entries are dropped and the cap is enforced, so a cache that grew
+    /// before the cap existed shrinks on load.
     pub fn from_value_lossy(value: &Value) -> Self {
+        Self::from_value_lossy_at(value, SystemTime::now())
+    }
+
+    /// Like [`MatchCache::from_value_lossy`], with the time given (so tests need no clock).
+    pub fn from_value_lossy_at(value: &Value, now: SystemTime) -> Self {
         let mut cache = Self::default();
         let rows = value.get("entries").and_then(Value::as_array);
         for row in rows.into_iter().flatten() {
@@ -195,6 +287,9 @@ impl MatchCache {
                 cache.entries.insert((row.source, row.target), row.entry);
             }
         }
+        cache.assign_order_sorted();
+        cache.prune(now);
+        cache.enforce_limit();
         cache
     }
 }
@@ -397,18 +492,86 @@ mod tests {
 
     #[test]
     fn a_damaged_saved_cache_keeps_the_good_rows() {
+        let now = at(T0);
         let value = json!({
             "entries": [
                 { "source": "a", "target": "b", "entry": { "state": "found", "native_id": "n", "how": "isrc" } },
                 { "source": "c", "target": "d", "entry": { "state": "who knows" } },
                 "junk",
-                { "source": "e", "target": "f", "entry": { "state": "missing", "since": 5 } }
+                { "source": "e", "target": "f", "entry": { "state": "missing", "since": T0 } },
+                { "source": "g", "target": "h", "entry": { "state": "missing", "since": 5 } }
             ]
         });
-        let cache = MatchCache::from_value_lossy(&value);
+        // The bad rows are skipped and the long-expired miss is pruned on load.
+        let cache = MatchCache::from_value_lossy_at(&value, now);
         assert_eq!(cache.len(), 2);
+        assert!(matches!(cache.lookup("a", "b", now), Lookup::Found { .. }));
+        assert_eq!(cache.lookup("e", "f", now), Lookup::Missing);
         assert_eq!(MatchCache::from_value_lossy(&json!(null)).len(), 0);
         assert_eq!(MatchCache::from_value_lossy(&json!({ "entries": 3 })).len(), 0);
+    }
+
+    #[test]
+    fn loading_drops_expired_misses_but_keeps_fresh_ones() {
+        let value = json!({
+            "entries": [
+                { "source": "fresh", "target": "b", "entry": { "state": "missing", "since": T0 } },
+                { "source": "old", "target": "b", "entry": { "state": "missing", "since": T0 - WEEK - 1 } }
+            ]
+        });
+        let cache = MatchCache::from_value_lossy_at(&value, at(T0));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.lookup("fresh", "b", at(T0)), Lookup::Missing);
+        assert_eq!(cache.lookup("old", "b", at(T0)), Lookup::Unknown);
+    }
+
+    #[test]
+    fn the_cache_stays_capped_missing_goes_first_manuals_never() {
+        let mut cache = MatchCache::default();
+        cache.put_manual("song:manual", "casa", "mine");
+        for i in 0..MAX_MATCH_ENTRIES as u64 {
+            cache.put_missing(&format!("old:{i}"), "casa", at(T0 + i));
+        }
+        // One miss too many: the oldest one goes.
+        assert_eq!(cache.len(), MAX_MATCH_ENTRIES);
+        assert_eq!(cache.lookup("old:0", "casa", at(T0)), Lookup::Unknown);
+
+        cache.put_found("new:0", "casa", "n0", MatchKind::Isrc);
+        assert_eq!(cache.len(), MAX_MATCH_ENTRIES);
+        assert_eq!(cache.lookup("old:1", "casa", at(T0)), Lookup::Unknown);
+        assert!(matches!(cache.lookup("new:0", "casa", at(T0)), Lookup::Found { .. }));
+
+        // Flood with automatic finds: every miss goes before any find, and the manual choice
+        // outlives them all.
+        for i in 0..MAX_MATCH_ENTRIES as u64 {
+            cache.put_found(&format!("auto:{i}"), "casa", "n", MatchKind::Metadata);
+        }
+        assert_eq!(cache.len(), MAX_MATCH_ENTRIES);
+        assert_eq!(
+            cache.lookup("song:manual", "casa", at(T0)),
+            Lookup::Found { native_id: "mine".into(), how: MatchKind::Metadata }
+        );
+        assert_eq!(cache.lookup("old:2", "casa", at(T0)), Lookup::Unknown);
+        assert_eq!(cache.lookup("new:0", "casa", at(T0)), Lookup::Unknown);
+        assert!(matches!(cache.lookup("auto:0", "casa", at(T0)), Lookup::Unknown));
+        assert!(matches!(
+            cache.lookup(&format!("auto:{}", MAX_MATCH_ENTRIES - 1), "casa", at(T0)),
+            Lookup::Found { .. }
+        ));
+    }
+
+    #[test]
+    fn loading_enforces_the_cap_too() {
+        let mut rows = Vec::new();
+        for i in 0..MAX_MATCH_ENTRIES + 10 {
+            rows.push(json!({
+                "source": format!("song:{i}"),
+                "target": "casa",
+                "entry": { "state": "found", "native_id": "n", "how": "metadata" }
+            }));
+        }
+        let cache = MatchCache::from_value_lossy_at(&json!({ "entries": rows }), at(T0));
+        assert_eq!(cache.len(), MAX_MATCH_ENTRIES);
     }
 
     // ------------------------------------------------------------ streams

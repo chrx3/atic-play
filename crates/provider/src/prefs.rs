@@ -97,10 +97,10 @@ impl Prefs {
         let mut providers: Vec<ProviderConfig> = Vec::new();
         if let Some(rows) = object.get("providers").and_then(Value::as_array) {
             for row in rows {
-                if let Some(config) = ProviderConfig::from_value(row) {
-                    if providers.iter().all(|seen| seen.id != config.id) {
-                        providers.push(config);
-                    }
+                if let Some(config) = ProviderConfig::from_value(row)
+                    && providers.iter().all(|seen| seen.id != config.id)
+                {
+                    providers.push(config);
                 }
             }
         }
