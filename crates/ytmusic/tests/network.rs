@@ -326,3 +326,114 @@ fn a_long_public_playlist_is_read_past_its_first_page() {
             .all(|track| track.set_video_id.is_some())
     );
 }
+
+// --- unverified writes --------------------------------------------------------------------------
+// These calls were written against the read endpoints and inferred request shapes, never against
+// a real account. Each test below exercises one of them by hand:
+//
+// ```text
+// ATIC_PLAY_COOKIE='...' cargo test -j 4 -p play-ytmusic -- --ignored --nocapture write_ playlist_ album_ artist_
+// ```
+//
+// WARNING: they modify the account (a playlist is created and deleted, likes/saves are toggled
+// on and back off). Run them only with a throwaway test account, never with your own library.
+// They leave no trace when they pass: every change is undone before the test ends.
+
+#[test]
+#[ignore = "hits the network; needs ATIC_PLAY_COOKIE and MODIFIES the test account (creates and deletes a playlist)"]
+fn write_playlist_round_trip_with_a_real_session() {
+    let Some(client) = signed_client() else {
+        println!("ATIC_PLAY_COOKIE is not set: skipping");
+        return;
+    };
+
+    let id = client
+        .create_playlist("Atic Play - prueba efimera", &["4D7u5KF7SP8".to_string()])
+        .expect("the playlist is created");
+    println!("created playlist {id}");
+    assert!(!id.trim().is_empty());
+
+    let detail = client
+        .playlist_detail(&id)
+        .expect("the new playlist reads back");
+    let entry = detail
+        .tracks
+        .iter()
+        .find(|track| track.song.video_id == "4D7u5KF7SP8")
+        .expect("the added song is listed");
+    let slot = entry
+        .set_video_id
+        .as_deref()
+        .expect("the entry has a slot id");
+
+    client
+        .remove_from_playlist(&id, "4D7u5KF7SP8", slot)
+        .expect("the song is removed again");
+    let detail = client
+        .playlist_detail(&id)
+        .expect("the playlist reads back after the removal");
+    assert!(
+        !detail
+            .tracks
+            .iter()
+            .any(|track| track.song.video_id == "4D7u5KF7SP8"),
+        "the song is gone"
+    );
+
+    client
+        .delete_playlist(&id)
+        .expect("the playlist is deleted");
+    println!("deleted playlist {id}");
+}
+
+#[test]
+#[ignore = "hits the network; needs ATIC_PLAY_COOKIE and MODIFIES the test account (saves and unsaves a playlist)"]
+fn write_playlist_save_and_unsave_with_a_real_session() {
+    let Some(client) = signed_client() else {
+        println!("ATIC_PLAY_COOKIE is not set: skipping");
+        return;
+    };
+
+    // A public playlist of a few hundred tracks; saving it only bookmarks it.
+    let id = "PLq9HLaXrThm0pOPOiFHy8a0WHlsIwRANk";
+    client
+        .set_playlist_saved(id, true)
+        .expect("the playlist is saved");
+    client
+        .set_playlist_saved(id, false)
+        .expect("the playlist is unsaved again");
+}
+
+#[test]
+#[ignore = "hits the network; needs ATIC_PLAY_COOKIE and MODIFIES the test account (saves and unsaves an album)"]
+fn write_album_save_and_unsave_with_a_real_session() {
+    let Some(client) = signed_client() else {
+        println!("ATIC_PLAY_COOKIE is not set: skipping");
+        return;
+    };
+
+    let browse_id = "MPREb_K8qWMWVqXGi"; // Random Access Memories.
+    client
+        .set_album_saved(browse_id, true)
+        .expect("the album is saved");
+    client
+        .set_album_saved(browse_id, false)
+        .expect("the album is unsaved again");
+}
+
+#[test]
+#[ignore = "hits the network; needs ATIC_PLAY_COOKIE and MODIFIES the test account (subscribes and unsubscribes)"]
+fn write_artist_subscribe_and_unsubscribe_with_a_real_session() {
+    let Some(client) = signed_client() else {
+        println!("ATIC_PLAY_COOKIE is not set: skipping");
+        return;
+    };
+
+    let browse_id = "UCRr1xG_2WIDs18a6cIiCxeA"; // Daft Punk.
+    client
+        .set_artist_subscribed(browse_id, true)
+        .expect("the artist is subscribed");
+    client
+        .set_artist_subscribed(browse_id, false)
+        .expect("the artist is unsubscribed again");
+}

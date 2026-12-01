@@ -179,7 +179,9 @@ pub struct SearchResults {
 }
 
 /// A playable audio stream: open `url` with these `headers`, in byte ranges.
-#[derive(Clone, Debug)]
+///
+/// `url` and `headers` carry tokens: `Debug` redacts them, so they never end up in a log.
+#[derive(Clone)]
 pub struct Stream {
     pub url: String,
     pub headers: Vec<(String, String)>,
@@ -192,6 +194,21 @@ pub struct Stream {
     /// Loudness relative to the reference, for volume normalization.
     pub loudness_db: Option<f32>,
     pub expires_at: Instant,
+}
+
+impl std::fmt::Debug for Stream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Stream")
+            .field("url", &"<redacted>")
+            .field("headers", &format_args!("<{} redacted>", self.headers.len()))
+            .field("mime_type", &self.mime_type)
+            .field("bitrate", &self.bitrate)
+            .field("content_length", &self.content_length)
+            .field("duration", &self.duration)
+            .field("loudness_db", &self.loudness_db)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Shared client: holds the HTTP agent, the session id and the language. Cheap to clone.
@@ -244,8 +261,17 @@ impl Client {
         let answer = self
             .http
             .post("account/account_menu", &http::WEB, Map::new())?;
-        // The menu also comes back signed out, just without an account header.
-        parse::account(&answer).ok_or(Error::SignedOut)
+        // The menu also comes back signed out, just without an account header. But an answer
+        // without the menu at all is not "signed out": the page changed shape.
+        if let Some(account) = parse::account(&answer) {
+            return Ok(account);
+        }
+        if parse::has_account_menu(&answer) {
+            return Err(Error::SignedOut);
+        }
+        Err(Error::Parse(
+            "account/account_menu: the answer has no account menu".to_string(),
+        ))
     }
 
     /// The songs marked "me gusta", newest first.
@@ -769,4 +795,34 @@ fn target(video_id: &str) -> Value {
     let mut target = Map::new();
     target.insert("videoId".to_string(), Value::from(video_id));
     Value::Object(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_the_url_and_the_headers() {
+        let stream = Stream {
+            url: "https://rr1---sn-x.googlevideo.com/videoplayback?token=SECRET".to_string(),
+            headers: vec![
+                ("User-Agent".to_string(), "test-agent".to_string()),
+                ("Cookie".to_string(), "SID=SUPER-SECRET".to_string()),
+            ],
+            mime_type: "audio/mp4".to_string(),
+            bitrate: 137_000,
+            content_length: Some(5_983_881),
+            duration: Some(Duration::from_secs(370)),
+            loudness_db: None,
+            expires_at: Instant::now() + Duration::from_secs(3600),
+        };
+        let text = format!("{stream:?}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("googlevideo"), "{text}");
+        assert!(!text.contains("Cookie"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+        assert!(text.contains("<2 redacted>"), "{text}");
+        // The rest is still there for the logs.
+        assert!(text.contains("audio/mp4"), "{text}");
+    }
 }
