@@ -145,6 +145,18 @@ pub struct SleepTick {
     pub finished: bool,
 }
 
+/// Whether stopping playback cancels the sleep timer: always. Nothing will pause later, so
+/// a minutes timer left running would fade silence and announce a pause over a stopped list.
+pub fn stop_cancels_sleep() -> bool {
+    true
+}
+
+/// Whether the sleep fade may touch the engine volume: only with a song loaded. Fading while
+/// `audio_ready` is false moves no audible sound.
+pub fn may_touch_volume(audio_ready: bool) -> bool {
+    audio_ready
+}
+
 /// What the model does when a preloaded handover lands while the end-of-track timer is active.
 ///
 /// A crossfade that already melted into the next track cannot be undone (the mixed audio is
@@ -234,5 +246,12 @@ mod tests {
             Some(SleepHandover::AdvanceThenPause)
         );
         assert_eq!(sleep_handover_action(false), None);
+    }
+
+    #[test]
+    fn stopping_cancels_the_timer_and_silence_gets_no_fade() {
+        assert!(stop_cancels_sleep());
+        assert!(may_touch_volume(true));
+        assert!(!may_touch_volume(false));
     }
 }

@@ -1975,6 +1975,16 @@ impl Model {
     /// The list is over: nothing plays, and the play button starts the song again.
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.finish_scrobble(self.clock.read(cx).position);
+        // Nothing will pause later: a minutes timer left running would fade silence and
+        // announce a pause over an already stopped list.
+        if crate::sleep::stop_cancels_sleep() {
+            let fading = self.sleep.fading > 0.0;
+            self.sleep.cancel();
+            self.sleep_handover = None;
+            if fading {
+                self.audio.set_volume(self.volume / 100.);
+            }
+        }
         self.playing = false;
         self.loading_audio = false;
         // The engine forgets the song on `stop`, so `play` alone would do nothing.
@@ -2911,7 +2921,10 @@ impl Model {
         let current_id = self.current_id().map(str::to_string);
         // End-of-track finishes in the `Ended` branch below; here only minutes fade.
         let tick = self.sleep.tick(dt, current_id.as_deref(), false);
-        if let Some(scale) = tick.volume_scale {
+        // With no song loaded the fade moves no audible sound: leave the engine volume alone.
+        if let Some(scale) = tick.volume_scale
+            && crate::sleep::may_touch_volume(self.audio_ready)
+        {
             self.audio.set_volume((self.volume / 100.) * scale);
         }
         if tick.finished {
