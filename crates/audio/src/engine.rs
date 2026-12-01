@@ -274,6 +274,7 @@ impl<O: Output> Engine<O> {
     fn load(&mut self, track: Track, start: Duration) {
         self.stop_decoder();
         self.cancel_preload();
+        self.shared.clear_track_changes();
         self.fading = None;
         self.carry.clear();
         self.carry_skips.clear();
@@ -304,6 +305,7 @@ impl<O: Output> Engine<O> {
     fn stop(&mut self) {
         self.stop_decoder();
         self.cancel_preload();
+        self.shared.clear_track_changes();
         self.fading = None;
         self.carry.clear();
         self.carry_skips.clear();
@@ -985,6 +987,7 @@ impl<O: Output> Engine<O> {
     fn load_without_device(&mut self, track: Track, start: Duration) {
         self.stop_decoder();
         self.cancel_preload();
+        self.shared.clear_track_changes();
         self.fading = None;
         self.carry.clear();
         self.carry_skips.clear();
@@ -1410,6 +1413,24 @@ mod tests {
         h.play_to_the_end();
         assert_close(h.seconds_heard(), 1.0);
         assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn stop_and_load_forget_pending_handovers() {
+        use crate::TrackChange;
+        let mut h = Harness::new();
+        // A handover waiting to be picked up must not survive a stop: it belongs to the old song.
+        h.shared.push_track_change(TrackChange { tag: 7, position: Duration::ZERO });
+        h.engine.handle(Command::Stop);
+        assert!(h.shared.take_track_change().is_none());
+        // Nor a load: the incoming track starts clean (here the file does not even exist, but
+        // the stale handover is already gone before the error below).
+        h.shared.push_track_change(TrackChange { tag: 9, position: Duration::ZERO });
+        h.engine.handle(Command::LoadTrack(
+            Track::File { path: "no-existe.flac".into(), options: TrackOptions::default() },
+            Duration::ZERO,
+        ));
+        assert!(h.shared.take_track_change().is_none());
     }
 
     // ---- the expired URL ----

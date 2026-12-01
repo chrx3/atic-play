@@ -841,6 +841,12 @@ impl Shared {
         self.track_changes.lock().unwrap_or_else(|err| err.into_inner()).pop_front()
     }
 
+    /// Forgets handovers waiting to be picked up: a new track (or no track) makes them stale.
+    /// Only the app's tag filter saved it from applying one to the wrong song.
+    fn clear_track_changes(&self) {
+        self.track_changes.lock().unwrap_or_else(|err| err.into_inner()).clear();
+    }
+
     /// Playback speed: 0.5..=2.0, 1.0 is normal. Out-of-range values are clamped.
     fn speed(&self) -> f32 {
         f32::from_bits(self.speed.load(Ordering::Relaxed))
