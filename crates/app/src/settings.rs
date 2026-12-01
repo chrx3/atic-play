@@ -345,6 +345,187 @@ pub struct Settings {
     pub menu_bar: MenuBarPrefs,
     /// How far ahead of the clock the lyrics run, in milliseconds; `None` is the default.
     pub lyrics_offset_ms: Option<i32>,
+    /// How songs follow each other and sound: gapless, crossfade, equalizer and silence
+    /// skipping. Read field by field, like [`OutputPrefs`]: a damaged field only loses itself.
+    #[serde(default)]
+    pub playback: PlaybackPrefs,
+}
+
+/// How songs follow each other and sound. Every field is tolerant: a damaged value falls back
+/// to its default without losing the rest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackPrefs {
+    /// Whether the next song is decoded ahead so there is no pause between songs. On by default.
+    pub gapless: bool,
+    /// Seconds melted between songs (0 = gapless only, up to 12). Off by default.
+    pub crossfade_secs: u8,
+    /// Whether speed changes keep the pitch. On by default.
+    pub preserve_pitch: bool,
+    /// The graphic equalizer.
+    pub eq: EqPrefs,
+    /// Skipping long silences in the middle of a song.
+    pub skip: SkipPrefs,
+}
+
+impl Default for PlaybackPrefs {
+    fn default() -> Self {
+        Self {
+            gapless: true,
+            crossfade_secs: 0,
+            preserve_pitch: true,
+            eq: EqPrefs::default(),
+            skip: SkipPrefs::default(),
+        }
+    }
+}
+
+impl PlaybackPrefs {
+    /// Reads the section field by field: a damaged field only loses itself.
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        let mut prefs = Self::default();
+        if let Some(gapless) = object.get("gapless").and_then(serde_json::Value::as_bool) {
+            prefs.gapless = gapless;
+        }
+        if let Some(secs) = object.get("crossfade_secs").and_then(serde_json::Value::as_u64) {
+            prefs.crossfade_secs = secs.min(12) as u8;
+        }
+        if let Some(keep) = object.get("preserve_pitch").and_then(serde_json::Value::as_bool) {
+            prefs.preserve_pitch = keep;
+        }
+        if let Some(eq) = object.get("eq") {
+            prefs.eq = EqPrefs::from_value(eq);
+        }
+        if let Some(skip) = object.get("skip") {
+            prefs.skip = SkipPrefs::from_value(skip);
+        }
+        prefs.sanitized()
+    }
+
+    /// Clamps what a hand-edited file could get wrong.
+    pub fn sanitized(mut self) -> Self {
+        self.crossfade_secs = self.crossfade_secs.min(12);
+        self.eq = self.eq.sanitized();
+        self.skip = self.skip.sanitized();
+        self
+    }
+
+}
+
+/// The graphic equalizer as the settings file keeps it. Gains in dB (±12).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EqPrefs {
+    pub enabled: bool,
+    pub preamp_db: f32,
+    pub bands: [f32; 10],
+    pub auto_headroom: bool,
+}
+
+impl Default for EqPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preamp_db: 0.0,
+            bands: [0.0; 10],
+            auto_headroom: true,
+        }
+    }
+}
+
+impl EqPrefs {
+    fn clean_db(value: f32) -> f32 {
+        if !value.is_finite() {
+            0.0
+        } else {
+            value.clamp(-12.0, 12.0)
+        }
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        self.preamp_db = Self::clean_db(self.preamp_db);
+        for band in self.bands.iter_mut() {
+            *band = Self::clean_db(*band);
+        }
+        self
+    }
+
+    /// Reads the section field by field: a damaged field only loses itself.
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        let mut prefs = Self::default();
+        if let Some(enabled) = object.get("enabled").and_then(serde_json::Value::as_bool) {
+            prefs.enabled = enabled;
+        }
+        if let Some(preamp) = object.get("preamp_db").and_then(serde_json::Value::as_f64) {
+            prefs.preamp_db = preamp as f32;
+        }
+        if let Some(headroom) = object.get("auto_headroom").and_then(serde_json::Value::as_bool) {
+            prefs.auto_headroom = headroom;
+        }
+        if let Some(bands) = object.get("bands").and_then(|bands| bands.as_array()) {
+            for (slot, value) in prefs.bands.iter_mut().zip(bands.iter()) {
+                if let Some(gain) = value.as_f64() {
+                    *slot = gain as f32;
+                }
+            }
+        }
+        prefs.sanitized()
+    }
+}
+
+/// Skipping long silences in the middle of a song, as the settings file keeps it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkipPrefs {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub min_ms: u32,
+}
+
+impl Default for SkipPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            threshold_db: -50.0,
+            min_ms: 500,
+        }
+    }
+}
+
+impl SkipPrefs {
+    pub fn sanitized(mut self) -> Self {
+        if !self.threshold_db.is_finite() {
+            self.threshold_db = -50.0;
+        } else {
+            self.threshold_db = self.threshold_db.clamp(-60.0, -30.0);
+        }
+        self.min_ms = self.min_ms.clamp(200, 2000);
+        self
+    }
+
+    /// Reads the section field by field: a damaged field only loses itself.
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        let mut prefs = Self::default();
+        if let Some(enabled) = object.get("enabled").and_then(serde_json::Value::as_bool) {
+            prefs.enabled = enabled;
+        }
+        if let Some(threshold) = object.get("threshold_db").and_then(serde_json::Value::as_f64) {
+            prefs.threshold_db = threshold as f32;
+        }
+        if let Some(min_ms) = object.get("min_ms").and_then(serde_json::Value::as_u64) {
+            prefs.min_ms = min_ms.min(100_000) as u32;
+        }
+        prefs.sanitized()
+    }
 }
 
 impl Settings {
@@ -369,6 +550,7 @@ impl Settings {
         self.lyrics_offset_ms = self
             .lyrics_offset_ms
             .map(|ms| lyrics_view::sanitize_offset_ms(f64::from(ms)));
+        self.playback = self.playback.clone().sanitized();
         self
     }
 
@@ -418,6 +600,7 @@ impl Settings {
                 .get("lyrics_offset_ms")
                 .and_then(serde_json::Value::as_f64)
                 .map(lyrics_view::sanitize_offset_ms),
+            playback: map.get("playback").map_or_else(PlaybackPrefs::default, PlaybackPrefs::from_value),
         })
     }
 }
@@ -640,6 +823,19 @@ pub fn save_lyrics_offset_ms(offset_ms: Option<i32>) {
         return;
     }
     update(|settings| settings.lyrics_offset_ms = offset_ms);
+}
+
+/// How songs follow each other and sound (gapless, crossfade, equalizer, silence skipping).
+pub fn playback() -> PlaybackPrefs {
+    get().playback
+}
+
+pub fn save_playback(playback: &PlaybackPrefs) {
+    let playback = playback.clone().sanitized();
+    if get().playback == playback {
+        return;
+    }
+    update(|settings| settings.playback = playback.clone());
 }
 
 /// The source the Biblioteca and the search were left on.
@@ -1338,6 +1534,58 @@ mod tests {
         for key in ["secret", "token", "password", "passwd", "api_key", "apikey"] {
             assert!(!text.contains(&format!("\"{key}\"")), "{text}");
         }
+    }
+
+    #[test]
+    fn the_playback_section_round_trips_and_survives_damage() {
+        let settings = Settings {
+            playback: PlaybackPrefs {
+                gapless: false,
+                crossfade_secs: 5,
+                preserve_pitch: false,
+                eq: EqPrefs {
+                    enabled: true,
+                    preamp_db: 2.5,
+                    bands: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0],
+                    auto_headroom: false,
+                },
+                skip: SkipPrefs {
+                    enabled: true,
+                    threshold_db: -45.0,
+                    min_ms: 800,
+                },
+            },
+            ..Settings::default()
+        };
+        let json = serde_json::to_string_pretty(&settings).unwrap();
+        let back = Settings::parse(&json).unwrap().sanitized();
+        assert_eq!(back.playback, settings.playback);
+        // Damaged fields fall back alone; the rest (and the defaults) survive.
+        let damaged = Settings::parse(
+            r#"{"playback": {"gapless": "sí", "crossfade_secs": 99, "preserve_pitch": true,
+                "eq": {"enabled": true, "preamp_db": "mucho", "bands": [1, "x", null]},
+                "skip": {"enabled": "sí", "threshold_db": -10, "min_ms": 99999}}}"#,
+        )
+        .unwrap()
+        .sanitized()
+        .playback;
+        assert!(damaged.gapless, "the default when damaged");
+        assert_eq!(damaged.crossfade_secs, 12);
+        assert!(damaged.preserve_pitch);
+        assert!(damaged.eq.enabled);
+        assert_eq!(damaged.eq.preamp_db, 0.0);
+        assert_eq!(damaged.eq.bands[0], 1.0);
+        assert_eq!(damaged.eq.bands[1], 0.0);
+        assert!(!damaged.skip.enabled);
+        assert_eq!(damaged.skip.threshold_db, -30.0);
+        assert_eq!(damaged.skip.min_ms, 2000);
+        // Old files without the section still read.
+        assert_eq!(
+            Settings::parse(r#"{"dark": true}"#).unwrap().playback,
+            PlaybackPrefs::default()
+        );
+        assert!(PlaybackPrefs::default().gapless);
+        assert!(PlaybackPrefs::default().preserve_pitch);
     }
 
     #[test]
