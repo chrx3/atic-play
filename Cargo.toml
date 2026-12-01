@@ -7,6 +7,8 @@ members = [
     "crates/app",
     "crates/account",
     "crates/provider",
+    "crates/local",
+    "crates/subsonic",
 ]
 
 [workspace.package]

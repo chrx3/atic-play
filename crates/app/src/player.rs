@@ -467,8 +467,8 @@ pub struct NowPlaying {
     model: Entity<Model>,
     clock: Entity<Clock>,
     covers: Entity<CoverCache>,
-    tab: usize,
-    /// Bumped when the tab changes, to play the transition.
+    /// Bumped when the tab changes, to play the transition. Which tab is up (Ahora or Letra)
+    /// lives in the model, because the lyrics are only fetched while Letra shows.
     tab_generation: u64,
     lyrics_scroll: ScrollHandle,
     /// Where the lyrics should be scrolled to, in pixels.
@@ -501,7 +501,6 @@ impl NowPlaying {
             model,
             clock,
             covers,
-            tab: 0,
             tab_generation: 0,
             lyrics_scroll: ScrollHandle::new(),
             lyrics_target: 0.,
@@ -531,7 +530,7 @@ impl NowPlaying {
 
     /// Development hook (`ATIC_PLAY_OPEN=lyrics`): opens the sheet on the lyrics tab.
     pub fn show_lyrics(&mut self, cx: &mut Context<Self>) {
-        self.tab = 1;
+        self.model.update(cx, |model, _| model.now_tab = 1);
         self.tab_generation += 1;
         self.last_line = None;
         cx.notify();
@@ -626,10 +625,8 @@ impl NowPlaying {
                 )
                 .into_any_element(),
             LyricsState::None => note(s, "Sin letra para esta canción.").into_any_element(),
-            LyricsState::Failed(err) => {
-                let message = crate::page::human_error(err.as_ref());
-                note(s, &message).into_any_element()
-            }
+            // The model already wrote the sentence for the reader.
+            LyricsState::Failed(message) => note(s, message.as_ref()).into_any_element(),
             LyricsState::Ready(lyrics) => match &*lyrics {
                 play_lyrics::Lyrics::Instrumental => {
                     note(s, "Es instrumental: no hay letra que cantar.").into_any_element()
@@ -660,7 +657,7 @@ impl NowPlaying {
                             stanza.push(line.trim());
                         }
                     }
-                    body = body.child(lyrics_credit(&s));
+                    body = body.child(lyrics_credit(s));
                     div()
                         .id("lyrics-plain")
                         .flex_1()
@@ -748,7 +745,7 @@ impl NowPlaying {
                                 .child(line.text.clone()),
                         );
                     }
-                    body = body.child(lyrics_credit(&s));
+                    body = body.child(lyrics_credit(s));
                     div()
                         .id("lyrics-synced")
                         .flex_1()
@@ -995,13 +992,14 @@ impl Render for NowPlaying {
                     .child(format!("{queue_len} en la cola")),
             );
 
+        let now_tab = self.model.read(cx).now_tab;
         let tabs = SegmentedButtons::new(
             "now-tabs",
             [Segment::label("Ahora"), Segment::label("Letra")],
-            self.tab,
+            now_tab,
         )
         .on_change(cx.processor(|view, index: usize, _, cx| {
-            view.tab = index;
+            view.model.update(cx, |model, _| model.now_tab = index);
             view.tab_generation += 1;
             view.last_line = None;
             cx.notify();
@@ -1025,7 +1023,7 @@ impl Render for NowPlaying {
                     .min_h_0()
                     .opacity(arrive)
                     .top(px(-6. * (1. - arrive)))
-                    .child(if self.tab == 1 {
+                    .child(if now_tab == 1 {
                         self.lyrics(&s, window, cx).into_any_element()
                     } else {
                         let mut next = div().flex().flex_col().gap(px(2.));

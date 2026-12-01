@@ -1,0 +1,18 @@
+[package]
+name = "play-local"
+description = "Local music library provider: scans folders and implements play-provider"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+play-provider = { path = "../provider" }
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Only containers and metadata readers: this crate probes files, it never decodes audio.
+symphonia = { version = "0.5", default-features = false, features = [
+    "flac", "mp3", "ogg", "wav", "aiff", "isomp4",
+] }

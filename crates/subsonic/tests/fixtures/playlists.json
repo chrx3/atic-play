@@ -1,0 +1,47 @@
+{
+ "subsonic-response": {
+  "status": "ok",
+  "version": "1.16.1",
+  "type": "navidrome",
+  "serverVersion": "0.65.0 (b2debbb3)",
+  "openSubsonic": true,
+  "playlists": {
+   "playlist": [
+    {
+     "id": "70cJRT96Gk57fkgGBIKZ7s",
+     "name": "2026-11-25",
+     "songCount": 6,
+     "duration": 1204,
+     "owner": "demo",
+     "created": "2026-11-25T10:50:10.793312967Z",
+     "changed": "2026-12-01T06:36:20.728939434Z",
+     "coverArt": "pl-70cJRT96Gk57fkgGBIKZ7s_d0a0387a7615797b",
+     "readonly": false
+    },
+    {
+     "id": "2nQoPT0ynzlNH2nFXbPuXz",
+     "name": "2206",
+     "songCount": 9,
+     "duration": 2224,
+     "public": true,
+     "owner": "demo",
+     "created": "2026-11-22T20:54:11.423247098Z",
+     "changed": "2026-11-28T09:45:10.031847234Z",
+     "coverArt": "pl-2nQoPT0ynzlNH2nFXbPuXz_64423265e33705fc",
+     "readonly": false
+    },
+    {
+     "id": "0NBNTmO9xdXA1T64edsvLc",
+     "name": ";lmk",
+     "songCount": 0,
+     "duration": 0,
+     "public": true,
+     "owner": "demo",
+     "created": "2026-11-30T14:12:30.448233556Z",
+     "changed": "2026-11-30T14:12:30.472502948Z",
+     "readonly": false
+    }
+   ]
+  }
+ }
+}

@@ -16,7 +16,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new() -> Self {
-        match catch_unwind(|| Player::new()) {
+        match catch_unwind(Player::new) {
             Ok(Ok(player)) => {
                 log::info!("audio engine ready");
                 Self {
@@ -57,14 +57,15 @@ impl Engine {
         }
     }
 
-    pub fn load(&self, stream: &StreamInfo) -> bool {
+    /// Loads `stream` and starts it `start` into the song (zero for the beginning).
+    pub fn load_at(&self, stream: &StreamInfo, start: Duration) -> bool {
         let source = Source {
             url: stream.url.clone(),
             headers: stream.headers.clone(),
             content_length: stream.content_length,
             gain_db: stream.gain_db,
         };
-        self.with(|player| player.load(source))
+        self.with(|player| player.load_at(source, start))
     }
 
     pub fn play(&self) -> bool {
@@ -85,6 +86,16 @@ impl Engine {
 
     pub fn set_volume(&self, volume: f32) -> bool {
         self.with(|player| player.set_volume(volume.clamp(0., 1.)))
+    }
+
+    /// Where the last error interrupted the song, to carry on from there with a new stream.
+    pub fn resume_position(&self) -> Option<Duration> {
+        match &self.player {
+            Some(player) => catch_unwind(AssertUnwindSafe(|| player.resume_position()))
+                .ok()
+                .flatten(),
+            None => None,
+        }
     }
 
     pub fn position(&self) -> Duration {

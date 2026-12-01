@@ -1,14 +1,27 @@
-//! The audio engine: streams a remote file in byte ranges, decodes it and plays it.
+//! The audio engine: streams a remote file in byte ranges (or opens a local one), decodes it and
+//! plays it.
 //!
-//! It knows nothing about YouTube: it gets a URL, its request headers and (optionally) its size.
-//! The public API below is the contract the app codes against; keep the names.
+//! It knows nothing about YouTube or any music service: it gets a URL, its request headers and
+//! (optionally) its size, or the path of a file. The public API below is the contract the app
+//! codes against; keep the names.
+//!
+//! # Formats
+//!
+//! Containers: MP4/M4A, FLAC, WAV, AIFF, CAF, Ogg and MP3 (with ID3v2 tags). Codecs: AAC, ALAC,
+//! FLAC, MP3, Vorbis, PCM (integer and float, up to 32 bits) and ADPCM. **Not supported**: Opus
+//! and WebM/Matroska (Symphonia 0.5 has no Opus decoder; WebM/Opus gets a clear error). Lossy
+//! and lossless audio are decoded to `f32`: 24 and 32 bit sources keep all their precision.
 //!
 //! # How it works
 //!
-//! * A **fetch thread** downloads the file in 512 KiB ranges and keeps a megabyte ready ahead of
-//!   the reader. Seeking jumps straight to the byte it needs.
+//! * A **fetch thread** downloads the file in 1 MiB ranges and keeps several megabytes ready ahead
+//!   of the reader (enough for hi-res FLAC outside the LAN). Seeking jumps straight to the byte it
+//!   needs. A server that ignores `Range` is read in order instead; see the `http` module. A local
+//!   file needs no fetch thread: the decoder reads it directly.
 //! * A **decoder thread** demuxes and decodes the file with Symphonia, resamples it when the file
-//!   and the device disagree, and pushes the audio into a queue.
+//!   and the device disagree, and pushes the audio into a queue. With
+//!   [`Player::set_native_sample_rate`] the engine first tries to run the device at the file's own
+//!   rate, so nothing is resampled when the device allows it.
 //! * The **device callback** takes the audio out of the queue, applies the volume with a short
 //!   ramp so there are no clicks, and hands it to the sound card.
 //!
@@ -28,7 +41,8 @@
 //!   engine opens the new default device and carries on from the same position. With no device at
 //!   all it reports an error and tries again every couple of seconds.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,6 +58,8 @@ mod position;
 mod queue;
 mod state;
 
+#[cfg(test)]
+mod formats_tests;
 #[cfg(test)]
 mod testing;
 
@@ -71,6 +87,86 @@ pub struct Source {
     /// Extra gain in dB (volume normalization). 0 = none. The engine never amplifies: anything
     /// above `dsp::MAX_NORMALIZATION_GAIN_DB` (0 dB) is treated as 0 dB.
     pub gain_db: f32,
+}
+
+/// Extra settings for a track: its ReplayGain-style normalization. The default plays the track
+/// as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrackOptions {
+    /// Gain in dB (volume normalization). 0 = none. The engine never amplifies: anything above
+    /// `dsp::MAX_NORMALIZATION_GAIN_DB` (0 dB) is treated as 0 dB.
+    pub gain_db: f32,
+    /// The highest sample of the track, 1.0 being full scale (the ReplayGain "peak" tag). With it
+    /// the gain is never more than `1 / peak`, so a master that goes over full scale is turned
+    /// down instead of clipping. `None` counts as 1.0.
+    pub peak: Option<f32>,
+}
+
+/// What the engine keeps of the track that is loaded, so it can start it again (after it ended,
+/// after an error, when the device changes).
+#[derive(Clone, Debug)]
+enum Track {
+    Http { source: Source, peak: Option<f32> },
+    File { path: PathBuf, options: TrackOptions },
+}
+
+impl Track {
+    fn gain_db(&self) -> f32 {
+        match self {
+            Track::Http { source, .. } => source.gain_db,
+            Track::File { options, .. } => options.gain_db,
+        }
+    }
+
+    fn peak(&self) -> Option<f32> {
+        match self {
+            Track::Http { peak, .. } => *peak,
+            Track::File { options, .. } => options.peak,
+        }
+    }
+}
+
+impl From<Source> for Track {
+    fn from(source: Source) -> Self {
+        Track::Http { source, peak: None }
+    }
+}
+
+/// What is really being played: what the file holds and what the device gets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlayedFormat {
+    /// The codec as a person writes it: "FLAC", "ALAC", "AAC", "MP3", "Vorbis", "PCM", "ADPCM".
+    pub codec: String,
+    /// Sample rate of the file, in Hz.
+    pub sample_rate: u32,
+    /// Bits per sample of the file, when the format says (FLAC, ALAC, PCM). `None` for lossy
+    /// codecs and when the container does not tell.
+    pub bits_per_sample: Option<u32>,
+    /// Channels of the file.
+    pub channels: u16,
+    /// Sample rate the output device runs at, in Hz.
+    pub output_rate: u32,
+    /// Whether the engine converts the sample rate (`sample_rate != output_rate`).
+    pub resampled: bool,
+}
+
+impl PlayedFormat {
+    /// Whether the codec keeps every bit of the source (FLAC, ALAC, PCM).
+    pub fn is_lossless(&self) -> bool {
+        matches!(self.codec.as_str(), "FLAC" | "ALAC" | "PCM")
+    }
+}
+
+/// An audio output device the app can choose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// What to give to [`Player::set_output_device`]. Treat it as opaque: today it is the name the
+    /// system gives the device, so two devices with the same name cannot be told apart.
+    pub id: String,
+    /// The name to show.
+    pub name: String,
+    /// Whether it is the system default output.
+    pub is_default: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,12 +199,16 @@ pub struct Player {
 
 /// What the app asks the engine to do.
 enum Command {
-    /// A new track, starting at the given position.
+    /// A new track from the network, starting at the given position.
     Load(Source, Duration),
+    /// A new track of any kind, starting at the given position.
+    LoadTrack(Track, Duration),
     Play,
     Pause,
     Stop,
     Seek(Duration),
+    /// Another output device (`None`: the system default).
+    SetDevice(Option<String>),
 }
 
 /// Everything the engine's threads share.
@@ -127,6 +227,8 @@ struct Shared {
     volume: AtomicU32,
     /// The extra gain of the current track in dB, as f32 bits.
     gain_db: AtomicU32,
+    /// The peak of the current track, as f32 bits. NaN when it is not known.
+    peak: AtomicU32,
     /// Volume times normalization, as f32 bits. The callback ramps towards this.
     gain: AtomicU32,
     /// A seek the decoder still has to apply.
@@ -137,6 +239,14 @@ struct Shared {
     device_error: Mutex<Option<String>>,
     /// Milliseconds since the engine started when the last data arrived.
     progress: AtomicU32,
+    /// What the current track is, once its decoder knows.
+    format: Mutex<Option<PlayedFormat>>,
+    /// The number of the newest decoder. Only that one may publish the format or ask for a rate.
+    decoder_generation: AtomicU64,
+    /// A decoder asking for the device to run at this rate, with its generation.
+    rate_request: Mutex<Option<(u64, u32)>>,
+    /// Whether the engine should try the device at the rate of each track.
+    native_rate: AtomicBool,
 }
 
 impl Shared {
@@ -149,11 +259,16 @@ impl Shared {
             clock_zero: Instant::now(),
             volume: AtomicU32::new(1.0f32.to_bits()),
             gain_db: AtomicU32::new(0.0f32.to_bits()),
+            peak: AtomicU32::new(f32::NAN.to_bits()),
             gain: AtomicU32::new(1.0f32.to_bits()),
             seek: Mutex::new(None),
             resume_at: Mutex::new(None),
             device_error: Mutex::new(None),
             progress: AtomicU32::new(0),
+            format: Mutex::new(None),
+            decoder_generation: AtomicU64::new(0),
+            rate_request: Mutex::new(None),
+            native_rate: AtomicBool::new(false),
         }
     }
 
@@ -264,16 +379,65 @@ impl Shared {
         self.refresh_gain();
     }
 
-    fn set_gain_db(&self, gain_db: f32) {
+    /// The normalization of the track that is about to play.
+    fn set_normalization(&self, gain_db: f32, peak: Option<f32>) {
         self.gain_db.store(gain_db.to_bits(), Ordering::Relaxed);
+        self.peak.store(peak.unwrap_or(f32::NAN).to_bits(), Ordering::Relaxed);
         self.refresh_gain();
     }
 
     fn refresh_gain(&self) {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let gain_db = f32::from_bits(self.gain_db.load(Ordering::Relaxed));
-        let gain = volume * dsp::normalization_gain(gain_db);
+        let peak = f32::from_bits(self.peak.load(Ordering::Relaxed));
+        let peak = (!peak.is_nan()).then_some(peak);
+        let gain = volume * dsp::track_gain(gain_db, peak);
         self.gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    /// A decoder is about to start: its number, which makes every older decoder stale.
+    fn next_decoder_generation(&self) -> u64 {
+        self.decoder_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The format of the track, from the decoder numbered `generation` (ignored if a newer
+    /// decoder exists).
+    fn set_format(&self, generation: u64, format: PlayedFormat) {
+        let mut slot = self.format.lock().unwrap_or_else(|err| err.into_inner());
+        if self.decoder_generation.load(Ordering::SeqCst) == generation {
+            *slot = Some(format);
+        }
+    }
+
+    /// Forgets the format and makes the decoders that exist stale: the track is gone.
+    fn clear_format(&self) {
+        let mut slot = self.format.lock().unwrap_or_else(|err| err.into_inner());
+        self.decoder_generation.fetch_add(1, Ordering::SeqCst);
+        *slot = None;
+    }
+
+    fn format(&self) -> Option<PlayedFormat> {
+        self.format.lock().unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    /// The decoder numbered `generation` wants the device to run at `rate`.
+    fn request_rate(&self, generation: u64, rate: u32) {
+        let mut slot = self.rate_request.lock().unwrap_or_else(|err| err.into_inner());
+        if self.decoder_generation.load(Ordering::SeqCst) == generation {
+            *slot = Some((generation, rate));
+        }
+    }
+
+    /// The rate a decoder asked for, if it is still the newest decoder.
+    fn take_rate_request(&self) -> Option<u32> {
+        let request = self.rate_request.lock().unwrap_or_else(|err| err.into_inner()).take();
+        request
+            .filter(|(generation, _)| self.decoder_generation.load(Ordering::SeqCst) == *generation)
+            .map(|(_, rate)| rate)
+    }
+
+    fn native_rate(&self) -> bool {
+        self.native_rate.load(Ordering::Relaxed)
     }
 
     /// The device took `frames` frames.
@@ -345,6 +509,26 @@ impl Player {
         let _ = self.commands.send(Command::Load(source, start));
     }
 
+    /// Like [`Player::load_at`], with the `peak` of the track (see [`TrackOptions::peak`]): it
+    /// limits the normalization gain so the loudest sample does not go over full scale.
+    pub fn load_at_with_peak(&self, source: Source, start: Duration, peak: Option<f32>) {
+        let _ = self.commands.send(Command::LoadTrack(Track::Http { source, peak }, start));
+    }
+
+    /// Stops what is playing and starts the audio file at `path` (any format listed in the
+    /// crate docs). The file is read directly: seeking is instant and the length is known.
+    ///
+    /// A missing or unreadable file is reported as an [`Event::Error`], like any other failure.
+    pub fn load_file(&self, path: impl Into<PathBuf>, options: TrackOptions) {
+        self.load_file_at(path, Duration::ZERO, options);
+    }
+
+    /// Like [`Player::load_file`], but starts `start` into the track.
+    pub fn load_file_at(&self, path: impl Into<PathBuf>, start: Duration, options: TrackOptions) {
+        let track = Track::File { path: path.into(), options };
+        let _ = self.commands.send(Command::LoadTrack(track, start));
+    }
+
     pub fn play(&self) {
         let _ = self.commands.send(Command::Play);
     }
@@ -359,6 +543,36 @@ impl Player {
 
     pub fn seek(&self, position: Duration) {
         let _ = self.commands.send(Command::Seek(position));
+    }
+
+    /// What is being played: the codec, the file's sample rate and bit depth, and the rate the
+    /// device runs at. It is there as soon as the decoder has read the start of the file (before
+    /// the first sound) and stays until the next `load` or `stop`; `None` before that. The format
+    /// of a track that failed to start is not available.
+    pub fn current_format(&self) -> Option<PlayedFormat> {
+        self.shared.format()
+    }
+
+    /// The audio output devices of the system. It asks the system every time, so it can be called
+    /// when the user opens a device picker.
+    pub fn output_devices() -> Vec<DeviceInfo> {
+        device::list_output_devices()
+    }
+
+    /// Plays on the device with this `id` (from [`Player::output_devices`]), or on the system
+    /// default with `None`. What is playing carries on from the same position, and the choice
+    /// stays for the next tracks. If the chosen device is gone the engine uses the default one
+    /// meanwhile and goes back to the chosen one when it returns.
+    pub fn set_output_device(&self, id: Option<String>) {
+        let _ = self.commands.send(Command::SetDevice(id));
+    }
+
+    /// When on, the engine tries to run the output device at the sample rate of each track
+    /// (when the device offers that rate) so the audio is not resampled; the rate of the device
+    /// changes between tracks of different rates. If the device cannot do it, the track is
+    /// resampled as usual. Off by default; it takes effect from the next track (or seek restart).
+    pub fn set_native_sample_rate(&self, enabled: bool) {
+        self.shared.native_rate.store(enabled, Ordering::Relaxed);
     }
 
     /// 0.0 ..= 1.0.
@@ -439,5 +653,124 @@ mod tests {
 
         shared.note_progress();
         assert!(shared.since_progress() < Duration::from_millis(30));
+    }
+
+    fn format_of(rate: u32) -> PlayedFormat {
+        PlayedFormat {
+            codec: "FLAC".into(),
+            sample_rate: rate,
+            bits_per_sample: Some(24),
+            channels: 2,
+            output_rate: rate,
+            resampled: false,
+        }
+    }
+
+    /// Only the newest decoder may say what the track is or ask for a rate: a decoder that was
+    /// replaced can still be running for a moment.
+    #[test]
+    fn a_stale_decoder_cannot_publish_a_format_or_ask_for_a_rate() {
+        let shared = Shared::new(48_000.0);
+        let old = shared.next_decoder_generation();
+        let new = shared.next_decoder_generation();
+
+        shared.set_format(old, format_of(44_100));
+        assert_eq!(shared.format(), None);
+        shared.request_rate(old, 44_100);
+        assert_eq!(shared.take_rate_request(), None);
+
+        shared.set_format(new, format_of(96_000));
+        assert_eq!(shared.format().map(|format| format.sample_rate), Some(96_000));
+        shared.request_rate(new, 96_000);
+        assert_eq!(shared.take_rate_request(), Some(96_000));
+        // A request is taken once.
+        assert_eq!(shared.take_rate_request(), None);
+    }
+
+    #[test]
+    fn clearing_the_format_silences_the_decoders_that_exist() {
+        let shared = Shared::new(48_000.0);
+        let generation = shared.next_decoder_generation();
+        shared.set_format(generation, format_of(96_000));
+        shared.clear_format();
+        assert_eq!(shared.format(), None);
+        // The decoder of the track that is gone cannot bring it back, nor ask for a rate.
+        shared.set_format(generation, format_of(96_000));
+        shared.request_rate(generation, 96_000);
+        assert_eq!(shared.format(), None);
+        assert_eq!(shared.take_rate_request(), None);
+    }
+
+    #[test]
+    fn a_request_that_a_newer_decoder_outdated_is_dropped() {
+        let shared = Shared::new(48_000.0);
+        let generation = shared.next_decoder_generation();
+        shared.request_rate(generation, 96_000);
+        let _newer = shared.next_decoder_generation();
+        assert_eq!(shared.take_rate_request(), None);
+    }
+
+    #[test]
+    fn the_peak_of_a_track_limits_the_gain_the_device_applies() {
+        let shared = Shared::new(48_000.0);
+        shared.set_normalization(0.0, Some(2.0));
+        assert!((shared.target_gain() - 0.5).abs() < 1e-6);
+        shared.set_volume(0.5);
+        assert!((shared.target_gain() - 0.25).abs() < 1e-6);
+        shared.set_normalization(-6.0, None);
+        assert!((shared.target_gain() - 0.5 * 0.501_187).abs() < 1e-5);
+    }
+
+    #[test]
+    fn played_format_knows_what_is_lossless() {
+        let mut format = format_of(96_000);
+        assert!(format.is_lossless());
+        format.codec = "AAC".into();
+        assert!(!format.is_lossless());
+        format.codec = "PCM".into();
+        assert!(format.is_lossless());
+    }
+
+    // ---- with the real output device (muted) ----
+
+    fn wait_for(player: &Player, what: &str, done: impl Fn(&Player) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done(player) {
+            assert!(Instant::now() < deadline, "se acabó el tiempo esperando: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn fixture_file(name: &str) -> PathBuf {
+        format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR")).into()
+    }
+
+    /// Plays a file, switches device and rate on the real hardware, all with the volume at 0.
+    #[test]
+    #[ignore = "opens the real output device (muted): run it with --ignored"]
+    fn a_local_file_plays_on_the_real_device_with_the_volume_at_zero() {
+        let devices = Player::output_devices();
+        assert!(!devices.is_empty(), "no hay dispositivos de salida");
+        assert!(devices.iter().filter(|device| device.is_default).count() <= 1, "{devices:?}");
+        eprintln!("dispositivos: {devices:?}");
+
+        let player = Player::new().expect("a real output device");
+        player.set_volume(0.0);
+        player.set_native_sample_rate(true);
+        player.load_file(fixture_file("chirp_16_44.flac"), TrackOptions { gain_db: -3.0, peak: Some(0.9) });
+        wait_for(&player, "sonando", |player| player.state() == State::Playing);
+        let format = player.current_format().expect("a format");
+        eprintln!("formato: {format:?}");
+        assert_eq!((format.codec.as_str(), format.sample_rate, format.bits_per_sample), ("FLAC", 44_100, Some(16)));
+
+        // Choose the default device explicitly: the track carries on.
+        let position = player.position();
+        player.set_output_device(devices.iter().find(|device| device.is_default).map(|device| device.id.clone()));
+        wait_for(&player, "sigue sonando", |player| player.position() > position);
+
+        wait_for(&player, "el fin", |player| player.state() == State::Ended);
+        let errors: Vec<Event> =
+            player.poll_events().into_iter().filter(|event| matches!(event, Event::Error(_))).collect();
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }

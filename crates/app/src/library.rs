@@ -25,8 +25,9 @@ use crate::page::{Page, error_block, heading, loading_block};
 use crate::source::{AlbumCard, ArtistCard, PlaylistCard, Track};
 
 /// The tabs, in the order the segmented buttons show them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LibTab {
+    #[default]
     Liked = 0,
     Playlists = 1,
     Albums = 2,
@@ -70,12 +71,6 @@ impl LibTab {
                     LibTab::History => matches!(name.as_str(), "history" | "historial"),
                 }
         })
-    }
-}
-
-impl Default for LibTab {
-    fn default() -> Self {
-        LibTab::Liked
     }
 }
 
@@ -212,6 +207,7 @@ impl Model {
         self.library.generations[slot] += 1;
         let generation = self.library.generations[slot];
         let source = self.source.clone();
+        let source_used = source.clone();
         let label = tab.label();
         match tab {
             LibTab::Liked => self.library.liked = Load::Loading,
@@ -277,7 +273,7 @@ impl Model {
                     }
                 };
                 if let Some(error) = error {
-                    model.session_error(&error, cx);
+                    model.session_error(&source_used, &error, cx);
                 }
                 cx.notify();
             })
@@ -322,6 +318,7 @@ impl Model {
         self.apply_like(&track, liked);
         cx.notify();
         let source = self.source.clone();
+        let source_used = source.clone();
         let id = track.id.clone();
         let label = track.title.clone();
         cx.spawn(async move |this, cx| {
@@ -336,7 +333,7 @@ impl Model {
                         log::warn!("like {id} failed: {err}");
                         // Optimistic: put it back the way it was.
                         model.apply_like(&track, was_liked);
-                        if !model.session_error(&err, cx) {
+                        if !model.session_error(&source_used, &err, cx) {
                             model.say(
                                 if liked {
                                     format!("No se pudo dar «Me gusta» a «{label}»")
@@ -383,10 +380,12 @@ impl Model {
     /// Adds `track` at the end of one of the account's playlists.
     pub fn add_to_playlist(&mut self, playlist_id: String, track: Track, cx: &mut Context<Self>) {
         let source = self.source.clone();
+        let source_used = source.clone();
         let id = track.id.clone();
         let title = track.title.clone();
         self.say("Agregando a la lista…", cx);
         cx.spawn(async move |this, cx| {
+            let target = playlist_id.clone();
             let result = cx
                 .background_spawn(async move { source.add_to_playlist(&playlist_id, &id) })
                 .await;
@@ -395,11 +394,14 @@ impl Model {
                     Ok(()) => {
                         model.dialogs.close(cx);
                         model.say(format!("«{title}» quedó en la lista"), cx);
+                        model.reload_playlist_if_open(&target, cx);
                     }
                     Err(err) => {
                         log::warn!("add to playlist failed: {err}");
-                        model.say("No se pudo agregar a la lista", cx);
-                        model.session_error(&err, cx);
+                        // An expired session already says so; the generic note would bury it.
+                        if !model.session_error(&source_used, &err, cx) {
+                            model.say("No se pudo agregar a la lista", cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -407,6 +409,18 @@ impl Model {
             .ok();
         })
         .detach();
+    }
+
+    /// Reloads the playlist page when it is the one that just received a song, so the new row
+    /// shows without leaving and coming back.
+    fn reload_playlist_if_open(&mut self, playlist_id: &str, cx: &mut Context<Self>) {
+        let open = match &self.view {
+            crate::model::View::Playlist { id, .. } => crate::model::same_playlist(id, playlist_id),
+            _ => false,
+        };
+        if open {
+            self.retry_view(cx);
+        }
     }
 
     /// Creates a private playlist with `track` in it, then reloads the lists.
@@ -417,6 +431,7 @@ impl Model {
             return;
         }
         let source = self.source.clone();
+        let source_used = source.clone();
         let id = track.id.clone();
         let label = title.clone();
         cx.spawn(async move |this, cx| {
@@ -432,8 +447,9 @@ impl Model {
                     }
                     Err(err) => {
                         log::warn!("create playlist failed: {err}");
-                        model.say("No se pudo crear la lista", cx);
-                        model.session_error(&err, cx);
+                        if !model.session_error(&source_used, &err, cx) {
+                            model.say("No se pudo crear la lista", cx);
+                        }
                     }
                 }
                 cx.notify();

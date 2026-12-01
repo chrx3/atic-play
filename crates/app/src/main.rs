@@ -5,9 +5,11 @@
 //!
 //! The account lives in the system keyring ([`account`]): the rail shows its photo, and the
 //! Biblioteca page ([`library`]) shows Me gusta, listas, álbumes, artistas and historial. The
-//! theme, the volume and where the window was are remembered in `settings.json` ([`settings`]),
+//! theme, the volume, where the window was and what was being listened to (the song, the queue,
+//! the position, shuffle and repeat) are remembered in `settings.json` ([`settings`]),
 //! the media panel of the system follows what plays ([`media_controls`]), and the keyboard is
-//! [`shortcuts`] (Espacio, ⌘F/Ctrl+F, ⌘[ / Alt+←, ⌘← → / Ctrl+← →, ⌘↑ ↓ / Ctrl+↑ ↓, ⌘L, ⌘/).
+//! [`shortcuts`] (Espacio, ← → for ±5 s, M, S, R, ⌘F/Ctrl+F, ⌘[ / Alt+←, ⌘← → / Ctrl+← →,
+//! ⌘↑ ↓ / Ctrl+↑ ↓, ⌘L, ⌘/).
 //!
 //! `ATIC_PLAY_SOURCE=fake` swaps the YouTube Music client for a built-in catalog, so the app can
 //! be opened and clicked without the network (or while `play-ytmusic` is still in progress).
@@ -85,8 +87,9 @@ use page::Page;
 use player::{MiniPlayer, NowPlaying};
 use queue::QueuePanel;
 use shortcuts::{
-    CloseDialog, FocusSearch, GoBack, NextTrack, PreviousTrack, ShowShortcuts, ToggleLike,
-    TogglePlay, VolumeDown, VolumeUp,
+    CloseDialog, CycleRepeat, FocusSearch, GoBack, NextTrack, PreviousTrack, SEEK_STEP, SeekBack,
+    SeekForward, ShowShortcuts, ToggleLike, ToggleMute, TogglePlay, ToggleShuffle, VolumeDown,
+    VolumeUp,
 };
 use source::Track;
 
@@ -148,6 +151,8 @@ pub struct Shell {
     volume_saved: f32,
     /// The name field of "agregar a lista" takes the focus when that dialog opens.
     add_focus: bool,
+    /// So does the cookie field of the account sheet.
+    cookies_focus: bool,
     /// Keeps the theme in step with the system appearance while there is no saved preference.
     _appearance: Option<Subscription>,
 }
@@ -178,6 +183,7 @@ impl Shell {
             saves_window: std::env::var("ATIC_PLAY_SIZE").is_err(),
             volume_saved: volume,
             add_focus: false,
+            cookies_focus: false,
             _appearance: None,
         };
         // The menu bar sends actions to whoever hears them: these open the two dialogs.
@@ -270,7 +276,7 @@ impl Shell {
 
         // A session that died under us flips the app back to the public catalog.
         let model = self.model.clone();
-        let _ = model.update(cx, |model, cx| model.check_session(cx));
+        model.update(cx, |model, cx| model.check_session(cx));
 
         // The panel's timeline is interpolating: after a jump it has to be told where we are.
         if seeked {
@@ -723,6 +729,7 @@ impl Render for Shell {
         let key_model6 = self.model.clone();
         let key_model7 = self.model.clone();
         let key_model8 = self.model.clone();
+        let key_model9 = self.model.clone();
 
         let banner = account::banner(&model, &s, cx);
         // The dialog asks for a list name: the field gets the focus, so you can type right away.
@@ -735,6 +742,21 @@ impl Render for Shell {
             self.add_focus = true;
         } else if !add_open {
             self.add_focus = false;
+        }
+
+        // The same for the cookies pasted by hand: the field is ready to receive the paste.
+        let (paste_open, cookies_field) = {
+            let model = self.model.read(cx);
+            (
+                model.account.menu_open && model.account.paste_open,
+                model.dialogs.cookies.clone(),
+            )
+        };
+        if paste_open && !self.cookies_focus {
+            window.focus(&cookies_field.read(cx).focus_handle(cx));
+            self.cookies_focus = true;
+        } else if !paste_open {
+            self.cookies_focus = false;
         }
 
         let account_dialog = account::dialog(&model, cx);
@@ -780,7 +802,47 @@ impl Render for Shell {
             .on_action(cx.listener(move |_, _: &ToggleLike, _, cx| {
                 key_model7.update(cx, |model, cx| model.toggle_like_current(cx));
             }))
+            .on_action(cx.listener(move |_, _: &SeekBack, _, cx| {
+                key_model9.update(cx, |model, cx| model.seek_by(-SEEK_STEP, cx));
+            }))
+            .on_action(cx.listener(move |shell, _: &SeekForward, _, cx| {
+                shell
+                    .model
+                    .update(cx, |model, cx| model.seek_by(SEEK_STEP, cx));
+            }))
+            .on_action(cx.listener(move |shell, _: &ToggleMute, _, cx| {
+                shell.model.update(cx, |model, cx| {
+                    model.toggle_mute(cx);
+                    let note = if model.volume > 0. { "Sonido activado" } else { "Sin sonido" };
+                    model.say(note, cx);
+                });
+            }))
+            .on_action(cx.listener(move |shell, _: &ToggleShuffle, _, cx| {
+                shell.model.update(cx, |model, cx| {
+                    model.toggle_shuffle(cx);
+                    let note = if model.shuffle { "Aleatorio activado" } else { "Aleatorio desactivado" };
+                    model.say(note, cx);
+                });
+            }))
+            .on_action(cx.listener(move |shell, _: &CycleRepeat, _, cx| {
+                shell.model.update(cx, |model, cx| {
+                    model.cycle_repeat(cx);
+                    let note = match model.repeat {
+                        model::RepeatMode::Off => "Repetir: no",
+                        model::RepeatMode::All => "Repetir: toda la lista",
+                        model::RepeatMode::One => "Repetir: esta canción",
+                    };
+                    model.say(note, cx);
+                });
+            }))
             .on_action(cx.listener(move |shell, _: &CloseDialog, _, cx| {
+                // The account sheet is the topmost thing: Escape puts it away first.
+                if shell.model.read(cx).account.menu_open {
+                    shell
+                        .model
+                        .update(cx, |model, cx| model.close_account_sheet(cx));
+                    return;
+                }
                 let open = {
                     let model = shell.model.read(cx);
                     model.dialogs.about
@@ -1052,7 +1114,7 @@ fn main() {
                             }
                         });
                         shell.update(cx, |shell, _| shell._appearance = Some(appearance));
-                        let _ = shell.update(cx, |shell, cx| shell.apply_open(dev::open(), cx));
+                        shell.update(cx, |shell, cx| shell.apply_open(dev::open(), cx));
                         shell
                     },
                 )

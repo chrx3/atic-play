@@ -8,12 +8,12 @@
 //! Nothing here ever logs a cookie.
 
 use gpui::{
-    AnyElement, App, AppContext as _, Entity, FontWeight, ImageSource, InteractiveElement,
+    AnyElement, AnyView, App, AppContext as _, Entity, FontWeight, ImageSource, InteractiveElement,
     IntoElement, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div,
     img, px, prelude::FluentBuilder as _,
 };
 use gpui_m3::{
-    Button, Dialog, Icon, IconButton, LoadingIndicator, Scheme, Theme,
+    Button, Dialog, Icon, IconButton, LoadingIndicator, Scheme, TextAreaEvent, Theme,
     theme::{
         type_scale::{BODY_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
     },
@@ -36,6 +36,10 @@ pub struct AccountState {
     pub expired: bool,
     /// The account sheet is open.
     pub menu_open: bool,
+    /// The "Pegar cookies a mano" field is showing in the account sheet.
+    pub paste_open: bool,
+    /// The pasted cookies are being checked and saved.
+    pub importing: bool,
     generation: u64,
 }
 
@@ -47,6 +51,8 @@ impl Default for AccountState {
             signing_in: false,
             expired: false,
             menu_open: false,
+            paste_open: false,
+            importing: false,
             generation: 0,
         }
     }
@@ -81,6 +87,7 @@ impl Model {
         self.account.info = Load::Loading;
         cx.notify();
         let source = self.source.clone();
+        let source_used = source.clone();
         cx.spawn(async move |this, cx| {
             let info = cx.background_spawn(async move { source.account() }).await;
             this.update(cx, |model, cx| {
@@ -93,7 +100,7 @@ impl Model {
                         Load::Ready(info)
                     }
                     Err(err) => {
-                        model.session_error(&err, cx);
+                        model.session_error(&source_used, &err, cx);
                         Load::Failed(err.into())
                     }
                 };
@@ -118,7 +125,7 @@ impl Model {
             return;
         }
         self.account.signing_in = true;
-        self.account.menu_open = false;
+        self.close_account_sheet(cx);
         cx.notify();
         self.say("Esperando la ventana de Google…", cx);
         cx.spawn(async move |this, cx| {
@@ -154,7 +161,7 @@ impl Model {
 
     /// Forgets the session (keyring and the login window's data) and goes back to anonymous.
     pub fn logout(&mut self, cx: &mut gpui::Context<Self>) {
-        self.account.menu_open = false;
+        self.close_account_sheet(cx);
         self.say("Cerrando sesión…", cx);
         cx.spawn(async move |this, cx| {
             let answer = cx
@@ -187,7 +194,7 @@ impl Model {
     pub fn use_signed_source(&mut self, cx: &mut gpui::Context<Self>) {
         self.source = source::signed_source("es", "CL");
         self.account.signed_in = self.source.signed_in();
-        self.account.expired = false;
+        self.account.expired = self.source.session_rejected();
         self.account.info = Load::Idle;
         self.refresh_account(cx);
         self.library_load_all(cx);
@@ -213,44 +220,137 @@ impl Model {
     /// [`SIGNED_OUT`](crate::source::SIGNED_OUT) when the cookies expired; the app then goes
     /// anonymous and says so, once.
     ///
-    /// It runs on the tick, so every page — home, search, album, library — is covered in one place.
+    /// It runs on the tick, so the pages that keep their own error — home, search, library — are
+    /// covered in one place. The calls that report back to the model (likes, playlists, the
+    /// account) go through [`Model::session_error`] directly.
     pub fn check_session(&mut self, cx: &mut gpui::Context<Self>) {
         if !self.account.signed_in || self.account.expired {
             return;
         }
+        let search_lost = load_error(&self.search).is_some_and(is_signed_out);
         if self.library_error().is_some_and(is_signed_out)
             || load_error(&self.home).is_some_and(is_signed_out)
-            || load_error(&self.search).is_some_and(is_signed_out)
+            || search_lost
         {
             log::warn!("account: the session expired");
-            self.session_error(source::SIGNED_OUT, cx);
-            self.source = std::sync::Arc::new(source::YtMusicSource::new("es", "CL"));
-            if self.view.kind() == ViewKind::Library {
-                self.go_home(cx);
+            let source = self.source.clone();
+            self.session_error(&source, source::SIGNED_OUT, cx);
+            if search_lost && self.view.kind() == ViewKind::Search {
+                let query = self.query.clone();
+                self.submit_query(query, cx);
             }
-            self.library_clear();
-            self.refresh_home(cx);
-            cx.notify();
         }
     }
 
     /// Turns an error from an account call into the expired-session state, when that is what it
-    /// is. Answers whether it did.
-    pub fn session_error(&mut self, error: &str, cx: &mut gpui::Context<Self>) -> bool {
+    /// is. Answers whether it was one.
+    ///
+    /// `from` is the source the failed call was made with: an answer that comes back after the
+    /// app already moved to another source (a login that finished meanwhile) says nothing about
+    /// the current session. When the session really is gone, everything that depended on it is
+    /// reset: the app goes back to the public catalog, the library is forgotten and the start page
+    /// loads again, so the pages that held rejected cookies recover without a restart.
+    pub fn session_error(
+        &mut self,
+        from: &std::sync::Arc<dyn source::MusicSource>,
+        error: &str,
+        cx: &mut gpui::Context<Self>,
+    ) -> bool {
         if !is_signed_out(error) {
             return false;
         }
-        if !self.account.expired {
-            self.account.expired = true;
-            self.account.signed_in = false;
-            self.account.info = Load::Idle;
-            self.library_clear();
-            self.say(
-                "Tu sesión de YouTube Music venció. Inicia sesión de nuevo.",
-                cx,
-            );
+        if !std::sync::Arc::ptr_eq(from, &self.source) || self.account.expired {
+            return true;
         }
+        self.account.expired = true;
+        self.account.signed_in = false;
+        self.account.info = Load::Idle;
+        self.source = std::sync::Arc::new(source::YtMusicSource::new("es", "CL"));
+        self.library_clear();
+        if self.view.kind() == ViewKind::Library {
+            self.go_home(cx);
+        }
+        self.refresh_home(cx);
+        self.say(
+            "Tu sesión de YouTube Music venció. Inicia sesión de nuevo.",
+            cx,
+        );
+        cx.notify();
         true
+    }
+
+    /// Saves the cookies pasted in the account sheet and signs in with them, when the login
+    /// window cannot be used.
+    pub fn import_pasted_cookies(&mut self, cx: &mut gpui::Context<Self>) {
+        if self.account.importing {
+            return;
+        }
+        let text = self.dialogs.cookies.read(cx).text().to_string();
+        if text.trim().is_empty() {
+            self.dialogs.cookies.update(cx, |area, cx| {
+                area.set_error(Some("Pega primero las cookies".into()), cx)
+            });
+            return;
+        }
+        self.account.importing = true;
+        self.dialogs
+            .cookies
+            .update(cx, |area, cx| area.set_error(None, cx));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_spawn(async move { play_account::import_cookies(&text) })
+                .await;
+            this.update(cx, |model, cx| {
+                model.account.importing = false;
+                match answer {
+                    Ok(_session) => {
+                        // Only the fact is logged; neither the cookies nor the error text are.
+                        log::info!("account: session saved from pasted cookies");
+                        model.close_cookie_paste(cx);
+                        model.use_signed_source(cx);
+                        if model.account.signed_in {
+                            model.account.menu_open = false;
+                            model.say("Listo: ya estás dentro", cx);
+                        } else {
+                            model.say("YouTube Music no aceptó esas cookies", cx);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("account: the pasted cookies were not accepted");
+                        let message = err.to_string();
+                        model
+                            .dialogs
+                            .cookies
+                            .update(cx, |area, cx| area.set_error(Some(message.into()), cx));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Hides the paste field and forgets what was typed in it.
+    pub fn close_cookie_paste(&mut self, cx: &mut gpui::Context<Self>) {
+        self.account.paste_open = false;
+        self.dialogs.cookies.update(cx, |area, cx| {
+            area.clear(cx);
+            area.set_error(None, cx);
+        });
+        cx.notify();
+    }
+
+    /// Wires the paste field: Enter saves, Escape puts it away. Called once from [`Model::new`].
+    pub fn watch_cookie_field(&mut self, cx: &mut gpui::Context<Self>) {
+        let area = self.dialogs.cookies.clone();
+        cx.subscribe(&area, |model, _, event: &TextAreaEvent, cx| match event {
+            TextAreaEvent::Submit(_) => model.import_pasted_cookies(cx),
+            TextAreaEvent::Cancelled => model.close_cookie_paste(cx),
+            _ => {}
+        })
+        .detach();
     }
 }
 
@@ -408,7 +508,7 @@ fn cover_thumb(
 
 /// The small sheet behind the avatar: who is signed in, and the way out.
 pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
-    let (open, signed_in, info, signing_in, expired) = {
+    let (open, signed_in, info, signing_in, expired, paste_open, importing, cookies) = {
         let model = model.read(cx);
         (
             model.account.menu_open,
@@ -416,6 +516,9 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
             model.account.info.clone(),
             model.account.signing_in,
             model.account.expired,
+            model.account.paste_open,
+            model.account.importing,
+            model.dialogs.cookies.clone(),
         )
     };
     if !open {
@@ -548,23 +651,97 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
         let model = model.clone();
         Button::new("account-shortcuts", "Atajos").text().on_click(move |_, _, cx| {
             model.update(cx, |model, cx| {
-                model.account.menu_open = false;
+                model.close_account_sheet(cx);
                 model.dialogs.shortcuts = true;
                 cx.notify();
             });
         })
     };
-    let close = {
-        let model = model.clone();
-        Button::new("account-close", "Listo").on_click(move |_, _, cx| {
-            model.update(cx, |model, cx| {
-                model.account.menu_open = false;
-                cx.notify();
-            });
-        })
-    };
+    let close = Button::new("account-close", "Listo").on_click(close_sheet(model));
+    // Without the macOS menu bar these two have no other way in.
+    let app_links = (!cfg!(target_os = "macos")).then(|| {
+        let preferences = {
+            let model = model.clone();
+            Button::new("account-preferences", "Preferencias")
+                .text()
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| {
+                        model.close_account_sheet(cx);
+                        model.dialogs.preferences = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let about = {
+            let model = model.clone();
+            Button::new("account-about", "Acerca de")
+                .text()
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| {
+                        model.close_account_sheet(cx);
+                        model.dialogs.about = true;
+                        cx.notify();
+                    });
+                })
+        };
+        div().flex().gap(px(4.)).child(preferences).child(about)
+    });
+    // The way out when Google does not let the login window in: the cookies of a signed-in
+    // browser, pasted here.
+    let paste = (!signed_in || expired).then(|| {
+        let toggle = {
+            let model = model.clone();
+            Button::new(
+                "account-paste-toggle",
+                if paste_open {
+                    "Ocultar cookies"
+                } else {
+                    "Pegar cookies a mano"
+                },
+            )
+            .text()
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| {
+                    if model.account.paste_open {
+                        model.close_cookie_paste(cx);
+                    } else {
+                        model.account.paste_open = true;
+                        cx.notify();
+                    }
+                });
+            })
+        };
+        let mut block = div().flex().flex_col().gap(px(8.)).child(toggle);
+        if paste_open {
+            let save = {
+                let model = model.clone();
+                Button::new(
+                    "account-paste-save",
+                    if importing { "Guardando…" } else { "Guardar sesión" },
+                )
+                .tonal()
+                .when(importing, |button| button.disabled(true))
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.import_pasted_cookies(cx));
+                })
+            };
+            block = block
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(s.on_surface_variant)
+                        .child(
+                            "Pega la cabecera Cookie de una sesión abierta en tu navegador, un archivo cookies.txt o el JSON de una extensión.",
+                        ),
+                )
+                .child(AnyView::from(cookies))
+                .child(div().flex().justify_end().child(save));
+        }
+        block
+    });
 
     let mut dialog = Dialog::new("account-sheet")
+        .on_dismiss(close_sheet(model))
         .icon(icon("account"))
         .title("Tu cuenta")
         .width(px(420.))
@@ -583,6 +760,8 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
                     "Con una cuenta tienes Me gusta, tus listas y tu historial."
                 }),
         )
+        .when_some(paste, |dialog, paste| dialog.child(paste))
+        .when_some(app_links, |dialog, links| dialog.child(links))
         .action(shortcuts)
         .action(close);
     if signed_in {
@@ -592,6 +771,27 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
         dialog = dialog.action(login);
     }
     Some(dialog.into_any_element())
+}
+
+/// Puts the account sheet away: the "Listo" button, a click outside and Escape.
+pub fn close_sheet(
+    model: &Entity<Model>,
+) -> impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static {
+    let model = model.clone();
+    move |_, _, cx| {
+        model.update(cx, |model, cx| model.close_account_sheet(cx));
+    }
+}
+
+impl Model {
+    /// Closes the account sheet, and the paste field with it.
+    pub fn close_account_sheet(&mut self, cx: &mut gpui::Context<Self>) {
+        self.account.menu_open = false;
+        if self.account.paste_open {
+            self.close_cookie_paste(cx);
+        }
+        cx.notify();
+    }
 }
 
 // ---------------------------------------------------------------- the banner

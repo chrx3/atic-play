@@ -1,0 +1,81 @@
+{
+ "subsonic-response": {
+  "status": "ok",
+  "version": "1.16.1",
+  "type": "navidrome",
+  "serverVersion": "0.65.0 (b2debbb3)",
+  "openSubsonic": true,
+  "artist": {
+   "id": "04HrSORpypcLGNUdQp37gn",
+   "name": "Back On Earth",
+   "coverArt": "ar-04HrSORpypcLGNUdQp37gn_cd791a083ebf42c2",
+   "albumCount": 3,
+   "userRating": 5,
+   "averageRating": 5,
+   "musicBrainzId": "",
+   "sortName": "back on earth",
+   "roles": [
+    "composer",
+    "maincredit",
+    "albumartist",
+    "artist"
+   ],
+   "album": [
+    {
+     "id": "4QZO6nBGty9odiq7pUok5n",
+     "name": "Love (All I Was Able To Say)",
+     "artist": "Back On Earth",
+     "artistId": "04HrSORpypcLGNUdQp37gn",
+     "coverArt": "al-4QZO6nBGty9odiq7pUok5n_5cc6ee797d494784",
+     "songCount": 2,
+     "duration": 372,
+     "playCount": 1293,
+     "created": "2025-03-26T22:26:35.147393221Z",
+     "starred": "2026-11-25T05:44:03.614972359Z",
+     "year": 2010,
+     "played": "2026-11-27T01:00:56.934536458Z",
+     "userRating": 4,
+     "averageRating": 4,
+     "musicBrainzId": "",
+     "isCompilation": false,
+     "sortName": "love (all i was able to say)",
+     "artists": [
+      {
+       "id": "04HrSORpypcLGNUdQp37gn",
+       "name": "Back On Earth"
+      }
+     ],
+     "displayArtist": "Back On Earth",
+     "explicitStatus": "",
+     "version": ""
+    },
+    {
+     "id": "0T2ybWQjvdxqwNOncne6N6",
+     "name": "Imagine Us",
+     "artist": "Back On Earth",
+     "artistId": "04HrSORpypcLGNUdQp37gn",
+     "coverArt": "al-0T2ybWQjvdxqwNOncne6N6_374cf57867b98a5b",
+     "songCount": 4,
+     "duration": 750,
+     "playCount": 1001,
+     "created": "2025-03-26T22:26:35.315707575Z",
+     "year": 2011,
+     "played": "2026-12-01T08:29:21.990624454Z",
+     "userRating": 0,
+     "musicBrainzId": "",
+     "isCompilation": false,
+     "sortName": "imagine us",
+     "artists": [
+      {
+       "id": "04HrSORpypcLGNUdQp37gn",
+       "name": "Back On Earth"
+      }
+     ],
+     "displayArtist": "Back On Earth",
+     "explicitStatus": "",
+     "version": ""
+    }
+   ]
+  }
+ }
+}

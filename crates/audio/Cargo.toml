@@ -10,6 +10,11 @@ repository.workspace = true
 anyhow.workspace = true
 log.workspace = true
 ureq.workspace = true
-symphonia = { version = "0.5", default-features = false, features = ["isomp4", "aac"] }
+symphonia = { version = "0.5", default-features = false, features = [
+    # Containers
+    "isomp4", "ogg", "wav", "aiff", "caf", "flac", "mp3",
+    # Codecs
+    "aac", "alac", "vorbis", "pcm", "adpcm",
+] }
 cpal = "0.16"
 rubato = { version = "5", default-features = false }

@@ -1,0 +1,216 @@
+{
+ "subsonic-response": {
+  "status": "ok",
+  "version": "1.16.1",
+  "type": "navidrome",
+  "serverVersion": "0.65.0 (b2debbb3)",
+  "openSubsonic": true,
+  "starred2": {
+   "artist": [
+    {
+     "id": "40opqiyTRvIX5R96ih5pDL",
+     "name": "Natasha Beller",
+     "albumCount": 1,
+     "starred": "2026-12-01T06:26:50.227010218Z",
+     "musicBrainzId": "",
+     "sortName": "natasha beller",
+     "roles": [
+      "albumartist",
+      "artist",
+      "maincredit"
+     ]
+    },
+    {
+     "id": "3GSnSEURz17ltddsamzmSD",
+     "name": "Nine Inch Nails",
+     "coverArt": "ar-3GSnSEURz17ltddsamzmSD_628ac94e5b10c575",
+     "albumCount": 3,
+     "starred": "2026-11-30T00:47:39.639291205Z",
+     "musicBrainzId": "b7ffd2af-418f-4be2-bdd1-22f8b48613da",
+     "sortName": "nine inch nails",
+     "roles": [
+      "maincredit",
+      "albumartist",
+      "artist"
+     ]
+    }
+   ],
+   "album": [
+    {
+     "id": "6r0XHdU5h0fwwgWWV3x9Nf",
+     "name": "What I Tell Myself Vol. 1 and 2 (Instrumentals)",
+     "artist": "Forget the Whale",
+     "artistId": "4We5GCR5qWUG0TLWJqVBDi",
+     "coverArt": "al-6r0XHdU5h0fwwgWWV3x9Nf_bf01ff4c3c9c70da",
+     "songCount": 9,
+     "duration": 2703,
+     "playCount": 1251,
+     "created": "2025-03-26T22:26:40.922170942Z",
+     "starred": "2026-11-30T13:53:10.159685839Z",
+     "year": 2017,
+     "genre": "Rock",
+     "played": "2026-12-01T13:17:27.222857764Z",
+     "userRating": 2,
+     "averageRating": 2,
+     "musicBrainzId": "",
+     "isCompilation": false,
+     "sortName": "what i tell myself vol. 1 and 2 (instrumentals)",
+     "artists": [
+      {
+       "id": "4We5GCR5qWUG0TLWJqVBDi",
+       "name": "Forget the Whale"
+      }
+     ],
+     "displayArtist": "Forget the Whale",
+     "explicitStatus": "",
+     "version": ""
+    },
+    {
+     "id": "6qVa68sKTKahAuJabPcGQu",
+     "name": "Chrono Jigga",
+     "artist": "2 Mello",
+     "artistId": "33X3V2Xn7Cip7WqqfXNkL8",
+     "coverArt": "al-6qVa68sKTKahAuJabPcGQu_825fc09771059a72",
+     "songCount": 12,
+     "duration": 2536,
+     "playCount": 6310,
+     "created": "2025-03-26T22:26:37.106406049Z",
+     "starred": "2026-11-29T22:12:23.348277209Z",
+     "year": 2013,
+     "genre": "Hip-Hop",
+     "played": "2026-12-01T10:28:53.924064488Z",
+     "userRating": 4,
+     "averageRating": 4,
+     "musicBrainzId": "",
+     "isCompilation": false,
+     "sortName": "chrono jigga",
+     "artists": [
+      {
+       "id": "33X3V2Xn7Cip7WqqfXNkL8",
+       "name": "2 Mello"
+      }
+     ],
+     "displayArtist": "2 Mello",
+     "explicitStatus": "",
+     "version": ""
+    }
+   ],
+   "song": [
+    {
+     "id": "1WOas738c0uFTes5lQBnk3",
+     "parent": "5vRqqB2EpwWEbtWDnTwFT3",
+     "isDir": false,
+     "title": "Tokyomatrix 3000",
+     "album": "Robot Wars",
+     "artist": "Binaerpilot",
+     "track": 1,
+     "year": 2007,
+     "genre": "Electronic",
+     "coverArt": "mf-1WOas738c0uFTes5lQBnk3_58f295c25aee7227",
+     "size": 6811329,
+     "contentType": "audio/mpeg",
+     "suffix": "mp3",
+     "starred": "2026-12-01T09:25:28.125099284Z",
+     "duration": 284,
+     "bitRate": 191,
+     "path": "Binaerpilot/Robot Wars/01 - Tokyomatrix 3000.mp3",
+     "playCount": 351,
+     "created": "2025-03-26T22:26:35.666145605Z",
+     "albumId": "5vRqqB2EpwWEbtWDnTwFT3",
+     "artistId": "30YNjv3jIc6CC6EkI84uWi",
+     "type": "music",
+     "userRating": 3,
+     "averageRating": 3,
+     "played": "2026-11-29T20:22:06.306384688Z",
+     "bpm": 130,
+     "sortName": "tokyomatrix 3000",
+     "mediaType": "song",
+     "musicBrainzId": "",
+     "isrc": [],
+     "replayGain": {
+      "trackGain": 0,
+      "albumGain": 0,
+      "trackPeak": 1,
+      "albumPeak": 1
+     },
+     "channelCount": 2,
+     "samplingRate": 44100,
+     "bitDepth": 0,
+     "artists": [
+      {
+       "id": "30YNjv3jIc6CC6EkI84uWi",
+       "name": "Binaerpilot"
+      }
+     ],
+     "displayArtist": "Binaerpilot",
+     "albumArtists": [
+      {
+       "id": "30YNjv3jIc6CC6EkI84uWi",
+       "name": "Binaerpilot"
+      }
+     ],
+     "displayAlbumArtist": "Binaerpilot",
+     "displayComposer": "Binaerpilot",
+     "explicitStatus": ""
+    },
+    {
+     "id": "5F7PzncEVihD0YqtzhOHDZ",
+     "parent": "4ArIoYRbh0CaV7mFckEkXe",
+     "isDir": false,
+     "title": "Daniel",
+     "album": "Fairytale",
+     "artist": "Natasha Beller",
+     "track": 1,
+     "year": 2018,
+     "genre": "Trip-Hop",
+     "coverArt": "mf-5F7PzncEVihD0YqtzhOHDZ_e468b385c2afebf3",
+     "size": 6409934,
+     "contentType": "audio/mpeg",
+     "suffix": "mp3",
+     "starred": "2026-12-01T06:28:02.737351927Z",
+     "duration": 243,
+     "bitRate": 192,
+     "path": "Natasha Beller/Fairytale/01 - Daniel.mp3",
+     "playCount": 4685,
+     "created": "2025-03-26T22:26:49.217966733Z",
+     "albumId": "4ArIoYRbh0CaV7mFckEkXe",
+     "artistId": "40opqiyTRvIX5R96ih5pDL",
+     "type": "music",
+     "userRating": 5,
+     "averageRating": 5,
+     "played": "2026-12-01T12:35:11.493770839Z",
+     "bpm": 0,
+     "sortName": "daniel",
+     "mediaType": "song",
+     "musicBrainzId": "",
+     "isrc": [],
+     "replayGain": {
+      "trackGain": 0,
+      "albumGain": 0,
+      "trackPeak": 1,
+      "albumPeak": 1
+     },
+     "channelCount": 2,
+     "samplingRate": 44100,
+     "bitDepth": 0,
+     "artists": [
+      {
+       "id": "40opqiyTRvIX5R96ih5pDL",
+       "name": "Natasha Beller"
+      }
+     ],
+     "displayArtist": "Natasha Beller",
+     "albumArtists": [
+      {
+       "id": "40opqiyTRvIX5R96ih5pDL",
+       "name": "Natasha Beller"
+      }
+     ],
+     "displayAlbumArtist": "Natasha Beller",
+     "displayComposer": "",
+     "explicitStatus": ""
+    }
+   ]
+  }
+ }
+}

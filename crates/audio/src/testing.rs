@@ -38,6 +38,17 @@ impl Server {
 
 /// Serves `bytes` over HTTP with support for range requests.
 pub fn serve(bytes: Vec<u8>) -> Server {
+    serve_as(bytes, "audio.m4a", true)
+}
+
+/// Serves `bytes` over HTTP the way a server without range support does: every request, ranged
+/// or not, is answered with `200` and the whole file.
+pub fn serve_without_ranges(bytes: Vec<u8>) -> Server {
+    serve_as(bytes, "audio.m4a", false)
+}
+
+/// Serves `bytes` at a URL that ends in `name`, with or without range support.
+pub fn serve_as(bytes: Vec<u8>, name: &str, ranges: bool) -> Server {
     let bytes = Arc::new(bytes);
     let requests = Arc::new(AtomicUsize::new(0));
     let status = Arc::new(AtomicU16::new(0));
@@ -55,18 +66,18 @@ pub fn serve(bytes: Vec<u8>) -> Server {
                 let status = Arc::clone(&status);
                 std::thread::spawn(move || {
                     requests.fetch_add(1, Ordering::Relaxed);
-                    serve_one(stream, &bytes, status.load(Ordering::Relaxed));
+                    serve_one(stream, &bytes, status.load(Ordering::Relaxed), ranges);
                 });
             }
         })
     };
 
-    Server { url: format!("http://{address}/audio.m4a"), requests, status, _handle: handle }
+    Server { url: format!("http://{address}/{name}"), requests, status, _handle: handle }
 }
 
-/// Answers one request, honouring `Range: bytes=a-b`, or refuses it with `forced_status` when
-/// that is not 0.
-fn serve_one(mut stream: std::net::TcpStream, bytes: &[u8], forced_status: u16) {
+/// Answers one request, honouring `Range: bytes=a-b` (unless `ranges` is false: then it sends the
+/// whole file with `200`), or refuses it with `forced_status` when that is not 0.
+fn serve_one(mut stream: std::net::TcpStream, bytes: &[u8], forced_status: u16, ranges: bool) {
     let mut buffer = [0u8; 4096];
     let Ok(read) = stream.read(&mut buffer) else { return };
     if forced_status != 0 {
@@ -77,6 +88,18 @@ fn serve_one(mut stream: std::net::TcpStream, bytes: &[u8], forced_status: u16) 
         return;
     }
     let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+    if !ranges {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n",
+            bytes.len()
+        );
+        if stream.write_all(head.as_bytes()).is_ok() {
+            let _ = stream.write_all(bytes);
+            let _ = stream.flush();
+        }
+        return;
+    }
 
     let mut start = 0usize;
     let mut end = bytes.len().saturating_sub(1);

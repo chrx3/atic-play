@@ -1,0 +1,71 @@
+{
+ "subsonic-response": {
+  "status": "ok",
+  "version": "1.16.1",
+  "type": "navidrome",
+  "serverVersion": "0.65.0 (b2debbb3)",
+  "openSubsonic": true,
+  "artists": {
+   "index": [
+    {
+     "name": "#",
+     "artist": [
+      {
+       "id": "33X3V2Xn7Cip7WqqfXNkL8",
+       "name": "2 Mello",
+       "coverArt": "ar-33X3V2Xn7Cip7WqqfXNkL8_ff4f9b91900cbc98",
+       "albumCount": 1,
+       "userRating": 5,
+       "averageRating": 5,
+       "musicBrainzId": "",
+       "sortName": "2 mello",
+       "roles": [
+        "albumartist",
+        "artist",
+        "composer",
+        "maincredit"
+       ]
+      }
+     ]
+    },
+    {
+     "name": "B",
+     "artist": [
+      {
+       "id": "04HrSORpypcLGNUdQp37gn",
+       "name": "Back On Earth",
+       "coverArt": "ar-04HrSORpypcLGNUdQp37gn_cd791a083ebf42c2",
+       "albumCount": 3,
+       "userRating": 5,
+       "averageRating": 5,
+       "musicBrainzId": "",
+       "sortName": "back on earth",
+       "roles": [
+        "composer",
+        "maincredit",
+        "albumartist",
+        "artist"
+       ]
+      },
+      {
+       "id": "30YNjv3jIc6CC6EkI84uWi",
+       "name": "Binaerpilot",
+       "coverArt": "ar-30YNjv3jIc6CC6EkI84uWi_5ec75859be5c42f0",
+       "albumCount": 1,
+       "musicBrainzId": "",
+       "sortName": "binaerpilot",
+       "roles": [
+        "composer",
+        "maincredit",
+        "albumartist",
+        "artist"
+       ]
+      }
+     ]
+    }
+   ],
+   "lastModified": 1796041230000,
+   "ignoredArticles": "The El La Los Las Le Les Os As O A"
+  }
+ }
+}

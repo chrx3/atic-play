@@ -13,15 +13,20 @@ use rubato::{Async, FixedAsync, Resampler, SincInterpolationParameters};
 use symphonia::core::audio::AudioBufferRef;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
-use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
+use symphonia::core::codecs::{CODEC_TYPE_ALAC, CODEC_TYPE_OPUS, CodecParameters};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, SeekedTo};
+use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
-use symphonia::core::units::Time;
+use symphonia::core::units::{Time, TimeBase};
 
-use crate::http::HttpSource;
+use crate::http::{CancelHandle, HttpSource};
 use crate::queue::Block;
-use crate::{Shared, Source, dsp};
+use crate::{PlayedFormat, Shared, Track, dsp};
+
+/// A jump that lands more than this far before the target is not trimmed: a demuxer that is that
+/// coarse is better heard from where it landed than silently skipped over.
+const MAX_SEEK_TRIM_SECONDS: u64 = 30;
 
 /// How many frames the resampler produces at a time.
 const RESAMPLE_CHUNK: usize = 1024;
@@ -31,7 +36,7 @@ pub struct DecoderHandle {
     cancel: Arc<AtomicBool>,
     /// The download of the decoder, once it has one: cancelling it wakes a thread blocked on the
     /// network instead of leaving it until the stall timeout.
-    http: Arc<Mutex<Option<crate::http::CancelHandle>>>,
+    http: Arc<Mutex<Option<CancelHandle>>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -58,16 +63,22 @@ impl Drop for DecoderHandle {
     }
 }
 
-/// Starts a decoder for `source`. It begins at `start` (zero is the beginning of the track), and
+/// Starts a decoder for `track`. It begins at `start` (zero is the beginning of the track), and
 /// its audio belongs to `epoch`.
+///
+/// With `negotiate` set, a track whose sample rate is not the device's does not play: the decoder
+/// asks the engine (see `Shared::request_rate`) to try the device at the track's rate and stops.
+/// The engine then starts the track again, with or without that rate.
 pub fn spawn(
     shared: Arc<Shared>,
-    source: Source,
+    track: Track,
     epoch: u64,
     start: Duration,
     device_rate: u32,
     device_channels: usize,
+    negotiate: bool,
 ) -> Result<DecoderHandle, String> {
+    let generation = shared.next_decoder_generation();
     let cancel = Arc::new(AtomicBool::new(false));
     let http = Arc::new(Mutex::new(None));
     let thread_cancel = Arc::clone(&cancel);
@@ -77,10 +88,12 @@ pub fn spawn(
         .spawn(move || {
             let decoder = AudioDecoder {
                 shared,
+                generation,
                 device_rate,
                 device_channels,
+                negotiate,
             };
-            decoder.run(source, epoch, start, thread_cancel, thread_http);
+            decoder.run(track, epoch, start, thread_cancel, thread_http);
         })
         .map_err(|err| format!("no se pudo iniciar el decodificador: {err}"))?;
     Ok(DecoderHandle {
@@ -92,49 +105,117 @@ pub fn spawn(
 
 struct AudioDecoder {
     shared: Arc<Shared>,
+    /// Which decoder this is: only the newest one may publish the format or ask for a rate.
+    generation: u64,
     device_rate: u32,
     device_channels: usize,
+    negotiate: bool,
+}
+
+/// What a decoder reads from.
+struct Input {
+    stream: Box<dyn MediaSource>,
+    /// Stops a download that is still running. A file has nothing to stop.
+    feed: Feed,
+    /// The extension of the URL or the path, which helps the probe.
+    extension: Option<String>,
+}
+
+/// The download behind a stream, when there is one.
+#[derive(Clone)]
+struct Feed(Option<CancelHandle>);
+
+impl Feed {
+    fn cancel(&self) {
+        if let Some(handle) = &self.0 {
+            handle.cancel();
+        }
+    }
+
+    /// Why the download failed, if it did.
+    fn failure(&self) -> Option<String> {
+        self.0.as_ref().and_then(|handle| handle.failure())
+    }
 }
 
 impl AudioDecoder {
+    /// Opens the track: a ranged download for a URL, the file itself for a path.
+    fn open(
+        &self,
+        track: Track,
+        http_slot: &Mutex<Option<CancelHandle>>,
+    ) -> Result<Input, String> {
+        match track {
+            Track::Http { source, .. } => {
+                let progress = self.shared.clone();
+                let http = HttpSource::new(
+                    &source.url,
+                    &source.headers,
+                    source.content_length,
+                    move || {
+                        progress.note_progress();
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+                let cancel_http = http.cancel_handle();
+                // The engine can stop this thread even while it is blocked on the network.
+                *http_slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(cancel_http.clone());
+                log::debug!("decoder: source ready");
+                Ok(Input {
+                    stream: Box::new(http),
+                    feed: Feed(Some(cancel_http)),
+                    extension: guess_extension(&source.url),
+                })
+            }
+            Track::File { path, .. } => {
+                let file = std::fs::File::open(&path).map_err(|err| {
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        format!("el archivo no existe: {}", path.display())
+                    } else {
+                        format!("no se pudo abrir {}: {err}", path.display())
+                    }
+                })?;
+                Ok(Input {
+                    stream: Box::new(file),
+                    feed: Feed(None),
+                    extension: path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .and_then(known_extension),
+                })
+            }
+        }
+    }
+
     fn run(
         &self,
-        source: Source,
+        track: Track,
         mut epoch: u64,
         start: Duration,
         cancel: Arc<AtomicBool>,
-        http_slot: Arc<Mutex<Option<crate::http::CancelHandle>>>,
+        http_slot: Arc<Mutex<Option<CancelHandle>>>,
     ) {
-        let progress = self.shared.clone();
-        let http = match HttpSource::new(
-            &source.url,
-            &source.headers,
-            source.content_length,
-            move || {
-                progress.note_progress();
-            },
-        ) {
-            Ok(http) => http,
-            Err(err) => {
-                self.shared.report_error(err.to_string());
+        let input = match self.open(track, &http_slot) {
+            Ok(input) => input,
+            Err(message) => {
+                self.shared.report_error(message);
                 return;
             }
         };
-        let cancel_http = http.cancel_handle();
-        // The engine can stop this thread even while it is blocked on the network.
-        *http_slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(cancel_http.clone());
-        log::debug!("decoder: source ready");
+        let feed = input.feed.clone();
 
         let mut hint = Hint::new();
-        if let Some(extension) = guess_extension(&source.url) {
-            hint.with_extension(&extension);
+        if let Some(extension) = &input.extension {
+            hint.with_extension(extension);
         }
 
-        let stream = MediaSourceStream::new(Box::new(http), MediaSourceStreamOptions::default());
+        let stream = MediaSourceStream::new(input.stream, MediaSourceStreamOptions::default());
         let probed = symphonia::default::get_probe().format(
             &hint,
             stream,
-            &FormatOptions::default(),
+            // Gapless: drop the padding the encoder added at the ends of an MP3 or Ogg file, so
+            // the track has its real length and albums do not click between songs.
+            &FormatOptions { enable_gapless: true, ..FormatOptions::default() },
             &MetadataOptions::default(),
         );
         let mut format = match probed {
@@ -146,8 +227,8 @@ impl AudioDecoder {
                 probed.format
             }
             Err(err) => {
-                let message = describe("no se pudo leer el archivo de audio", &err, cancel_http.failure());
-                cancel_http.cancel();
+                let message = describe("no se pudo leer el archivo de audio", &err, feed.failure());
+                feed.cancel();
                 self.shared.report_error(message);
                 return;
             }
@@ -163,7 +244,7 @@ impl AudioDecoder {
             match track {
                 Some(track) => (track.id, track.codec_params.clone()),
                 None => {
-                    cancel_http.cancel();
+                    feed.cancel();
                     self.shared
                         .report_error("el archivo no tiene pistas de audio".into());
                     return;
@@ -178,6 +259,18 @@ impl AudioDecoder {
             .unwrap_or(2)
             .max(1);
 
+        if self.negotiate && file_rate != self.device_rate {
+            // Let the engine try the device at the rate of the file before anything is resampled.
+            // It starts the track again, so nothing is published from this decoder.
+            log::debug!(
+                "decoder: the file runs at {file_rate} Hz, the device at {} Hz: asking for the file's rate",
+                self.device_rate
+            );
+            feed.cancel();
+            self.shared.request_rate(self.generation, file_rate);
+            return;
+        }
+
         if let (Some(frames), Some(rate)) = (params.n_frames, params.sample_rate)
             && rate > 0
         {
@@ -189,23 +282,34 @@ impl AudioDecoder {
             match symphonia::default::get_codecs().make(&params, &DecoderOptions::default()) {
                 Ok(decoder) => decoder,
                 Err(err) => {
-                    cancel_http.cancel();
-                    self.shared
-                        .report_error(format!("no se pudo crear el decodificador: {err}"));
+                    feed.cancel();
+                    let message = if params.codec == CODEC_TYPE_OPUS {
+                        "el audio está en Opus, un formato que el reproductor aún no soporta".to_string()
+                    } else {
+                        format!("no se pudo crear el decodificador: {err}")
+                    };
+                    self.shared.report_error(message);
                     return;
                 }
             };
+        self.shared.set_format(
+            self.generation,
+            played_format(&params, file_rate, file_channels, self.device_rate),
+        );
 
-        let mut resampler: Option<Async<f32>> = None;
-        let mut pending: Vec<f32> = Vec::new();
-        let mut pending_frames = 0usize;
+        let mut resampling: Option<Resampling> = None;
         let mut interleaved: Vec<f32> = Vec::new();
         let mut block: Vec<f32> = Vec::new();
         let mut started = false;
         let mut failed = false;
+        // Whether the file ran out of packets (as opposed to a stop, a failure or a jump to the end).
+        let mut reached_the_end = false;
         // Where this decoder was asked to begin: it is applied like a jump, before the first
         // packet. A jump the app requests later takes precedence.
         let mut first_seek = (!start.is_zero()).then_some(start);
+        // Frames at the start of the next packets to drop: a jump lands on the packet that holds
+        // the target, which can start a little before it.
+        let mut skip_frames = 0usize;
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -216,12 +320,11 @@ impl AudioDecoder {
             let first_seek = first_seek.take().map(|target| (epoch, target));
             if let Some((new_epoch, target)) = self.shared.take_seek().or(first_seek) {
                 epoch = new_epoch;
-                match seek(&mut format, target) {
-                    Ok(()) => {
+                match seek(&mut format, target, track_id, params.time_base, file_rate) {
+                    Ok(skip) => {
+                        skip_frames = skip;
                         decoder.reset();
-                        resampler = None;
-                        pending.clear();
-                        pending_frames = 0;
+                        resampling = None;
                     }
                     Err(err) if is_past_the_end(&err) => {
                         // A jump to the end (or beyond) is the end of the track, not a failure.
@@ -237,7 +340,7 @@ impl AudioDecoder {
                         self.shared.report_error(describe(
                             &format!("no se pudo saltar a {target:?}"),
                             &err,
-                            cancel_http.failure(),
+                            feed.failure(),
                         ));
                         break;
                     }
@@ -249,6 +352,7 @@ impl AudioDecoder {
                 Err(SymphoniaError::IoError(err))
                     if err.kind() == std::io::ErrorKind::UnexpectedEof =>
                 {
+                    reached_the_end = true;
                     break;
                 }
                 Err(err) => {
@@ -259,7 +363,7 @@ impl AudioDecoder {
                     self.shared.report_error(describe(
                         "error leyendo el archivo",
                         &err,
-                        cancel_http.failure(),
+                        feed.failure(),
                     ));
                     break;
                 }
@@ -281,7 +385,14 @@ impl AudioDecoder {
                 }
             };
 
-            let planes = to_planar(&decoded);
+            let mut planes = to_planar(&decoded);
+            if skip_frames > 0 {
+                let dropped = skip_frames.min(planes.first().map_or(0, |plane| plane.len()));
+                for plane in planes.iter_mut() {
+                    plane.drain(..dropped);
+                }
+                skip_frames -= dropped;
+            }
             let frames = planes.first().map_or(0, |plane| plane.len());
             if frames == 0 {
                 continue;
@@ -308,60 +419,39 @@ impl AudioDecoder {
                 continue;
             }
 
-            if resampler.is_none() {
-                match Async::<f32>::new_sinc(
-                    self.device_rate as f64 / file_rate as f64,
-                    1.0,
-                    &SincInterpolationParameters::default(),
-                    RESAMPLE_CHUNK,
-                    file_channels,
-                    FixedAsync::Output,
-                ) {
-                    Ok(created) => resampler = Some(created),
-                    Err(err) => {
-                        self.shared
-                            .report_error(format!("no se pudo crear el conversor de audio: {err}"));
+            if resampling.is_none() {
+                match Resampling::new(file_rate, self.device_rate, file_channels) {
+                    Ok(created) => resampling = Some(created),
+                    Err(message) => {
+                        failed = true;
+                        self.shared.report_error(message);
                         break;
                     }
                 }
             }
 
-            let resampler = resampler.as_mut().expect("the resampler is there");
-            pending.extend_from_slice(&interleaved);
-            pending_frames += frames;
+            let resampling_now = resampling.as_mut().expect("the resampler is there");
+            resampling_now.feed(&interleaved, frames);
 
             let mut stale = false;
             loop {
-                let needed = resampler.input_frames_next();
-                if pending_frames < needed {
-                    break;
-                }
-                let out_frames = resampler.output_frames_next();
-                let mut resampled = vec![0.0f32; out_frames * file_channels];
-                {
-                    let input = InterleavedSlice::new(&pending, file_channels, pending_frames)
-                        .expect("the input buffer has the frames it should");
-                    let mut output =
-                        InterleavedSlice::new_mut(&mut resampled, file_channels, out_frames)
-                            .expect("the output buffer has the frames it should");
-                    if let Err(err) = resampler.process_into_buffer(&input, &mut output, None) {
-                        self.shared.report_error(format!(
-                            "no se pudo convertir la tasa de muestreo: {err}"
-                        ));
-                        stale = true;
+                match resampling_now.next_chunk(false) {
+                    Ok(Some(chunk)) => {
+                        if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut started) {
+                            stale = true;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(message) => {
+                        failed = true;
+                        self.shared.report_error(message);
                         break;
                     }
                 }
-                pending.drain(..needed * file_channels);
-                pending_frames -= needed;
-
-                block.clear();
-                dsp::remix(&resampled, file_channels, self.device_channels, &mut block);
-                let frames = block.len() / self.device_channels;
-                if !self.push(epoch, std::mem::take(&mut block), frames, &mut started) {
-                    stale = true;
-                    break;
-                }
+            }
+            if failed {
+                break;
             }
 
             if stale {
@@ -372,7 +462,29 @@ impl AudioDecoder {
             }
         }
 
-        cancel_http.cancel();
+        // The end of the file: what the resampler still holds is part of the track.
+        if reached_the_end
+            && !failed
+            && !cancel.load(Ordering::Relaxed)
+            && let Some(resampling) = resampling.as_mut()
+        {
+            loop {
+                match resampling.next_chunk(true) {
+                    Ok(Some(chunk)) => {
+                        if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut started) {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(message) => {
+                        log::warn!("{message}");
+                        break;
+                    }
+                }
+            }
+        }
+
+        feed.cancel();
         self.shared.queue.finish(epoch);
 
         if !failed && !started && !cancel.load(Ordering::Relaxed) {
@@ -380,6 +492,22 @@ impl AudioDecoder {
             self.shared
                 .report_error("el archivo no tiene audio que reproducir".into());
         }
+    }
+
+    /// Turns audio with `channels` channels into the device's channels and hands it over. Returns
+    /// false when it was too old.
+    fn push_remixed(
+        &self,
+        epoch: u64,
+        audio: &[f32],
+        channels: usize,
+        block: &mut Vec<f32>,
+        started: &mut bool,
+    ) -> bool {
+        block.clear();
+        dsp::remix(audio, channels, self.device_channels, block);
+        let frames = block.len() / self.device_channels;
+        self.push(epoch, std::mem::take(block), frames, started)
     }
 
     /// Hands a block of audio to the device. Returns false when the block was too old.
@@ -405,6 +533,104 @@ impl AudioDecoder {
     }
 }
 
+/// Converts the sample rate of the decoded audio, chunk by chunk.
+///
+/// The filter of the resampler delays the sound by a few milliseconds, so the first
+/// `output_delay` frames it produces are dropped, and at the end of the file it is fed silence
+/// until the audio it held back has come out: the track keeps its exact length and the position
+/// is not ahead of the sound.
+struct Resampling {
+    resampler: Async<f32>,
+    channels: usize,
+    /// Output frames per input frame.
+    ratio: f64,
+    /// Input that is waiting for a whole chunk.
+    pending: Vec<f32>,
+    pending_frames: usize,
+    /// Output frames still to drop: the delay of the filter.
+    delay_left: usize,
+    /// Input frames received and output frames handed out (after the delay).
+    frames_in: u64,
+    frames_out: u64,
+}
+
+impl Resampling {
+    fn new(file_rate: u32, device_rate: u32, channels: usize) -> Result<Self, String> {
+        let ratio = device_rate as f64 / file_rate as f64;
+        let resampler = Async::<f32>::new_sinc(
+            ratio,
+            1.0,
+            &SincInterpolationParameters::default(),
+            RESAMPLE_CHUNK,
+            channels,
+            FixedAsync::Output,
+        )
+        .map_err(|err| format!("no se pudo crear el conversor de audio: {err}"))?;
+        let delay_left = resampler.output_delay();
+        Ok(Resampling {
+            resampler,
+            channels,
+            ratio,
+            pending: Vec::new(),
+            pending_frames: 0,
+            delay_left,
+            frames_in: 0,
+            frames_out: 0,
+        })
+    }
+
+    /// Adds `frames` frames of interleaved input.
+    fn feed(&mut self, interleaved: &[f32], frames: usize) {
+        self.pending.extend_from_slice(interleaved);
+        self.pending_frames += frames;
+        self.frames_in += frames as u64;
+    }
+
+    /// The next chunk of converted audio (interleaved), if the input holds enough for one. With
+    /// `flush` the input is padded with silence instead, until all of the track has come out.
+    fn next_chunk(&mut self, flush: bool) -> Result<Option<Vec<f32>>, String> {
+        let needed = self.resampler.input_frames_next();
+        let expected = (self.frames_in as f64 * self.ratio).round() as u64;
+        if flush {
+            if self.frames_out >= expected {
+                return Ok(None);
+            }
+            if self.pending_frames < needed {
+                self.pending.resize(needed * self.channels, 0.0);
+                self.pending_frames = needed;
+            }
+        } else if self.pending_frames < needed {
+            return Ok(None);
+        }
+
+        let out_frames = self.resampler.output_frames_next();
+        let mut resampled = vec![0.0f32; out_frames * self.channels];
+        {
+            let input = InterleavedSlice::new(&self.pending, self.channels, self.pending_frames)
+                .expect("the input buffer has the frames it should");
+            let mut output = InterleavedSlice::new_mut(&mut resampled, self.channels, out_frames)
+                .expect("the output buffer has the frames it should");
+            self.resampler
+                .process_into_buffer(&input, &mut output, None)
+                .map_err(|err| format!("no se pudo convertir la tasa de muestreo: {err}"))?;
+        }
+        self.pending.drain(..needed * self.channels);
+        self.pending_frames -= needed;
+
+        let dropped = self.delay_left.min(out_frames);
+        self.delay_left -= dropped;
+        resampled.drain(..dropped * self.channels);
+        let mut frames = out_frames - dropped;
+        if flush {
+            // Nothing past the end of the track.
+            frames = frames.min(expected.saturating_sub(self.frames_out) as usize);
+        }
+        resampled.truncate(frames * self.channels);
+        self.frames_out += frames as u64;
+        Ok(Some(resampled))
+    }
+}
+
 /// Builds the message for a failure while reading the file. `download` is what the download
 /// itself said, when it failed: it is the real reason, while the demuxer's error can be vague.
 /// When the cause is an expired URL the message is exactly [`crate::SOURCE_EXPIRED_MESSAGE`], so
@@ -418,21 +644,92 @@ fn describe(what: &str, err: &dyn std::fmt::Display, download: Option<String>) -
     }
 }
 
-/// Moves the demuxer to `target`.
-fn seek(format: &mut Box<dyn FormatReader>, target: Duration) -> Result<(), SymphoniaError> {
+/// Moves the demuxer to `target`. Returns how many frames (at `rate`) the first packets hold
+/// before the target and have to be dropped.
+fn seek(
+    format: &mut Box<dyn FormatReader>,
+    target: Duration,
+    track_id: u32,
+    time_base: Option<TimeBase>,
+    rate: u32,
+) -> Result<usize, SymphoniaError> {
     let seconds = target.as_secs_f64();
     let time = Time::new(seconds as u64, seconds.fract());
-    seek_with_fallback(|mode| {
-        format
-            .seek(
-                mode,
-                SeekTo::Time {
-                    time,
-                    track_id: None,
-                },
-            )
-            .map(|_| ())
-    })
+    let seeked: SeekedTo = seek_with_fallback(|mode| {
+        format.seek(
+            mode,
+            SeekTo::Time {
+                time,
+                track_id: Some(track_id),
+            },
+        )
+    })?;
+    Ok(frames_to_skip(seeked.required_ts, seeked.actual_ts, time_base, rate))
+}
+
+/// How many frames lie between where a jump landed (`actual`) and where it was asked to go
+/// (`required`), both in the units of the track's time base (frames when it has none).
+fn frames_to_skip(required: u64, actual: u64, time_base: Option<TimeBase>, rate: u32) -> usize {
+    let early = required.saturating_sub(actual);
+    let frames = match time_base {
+        Some(base) => {
+            let time = base.calc_time(early);
+            (time.seconds as f64 + time.frac) * rate as f64
+        }
+        None => early as f64,
+    };
+    if frames > (MAX_SEEK_TRIM_SECONDS * rate as u64) as f64 {
+        return 0;
+    }
+    frames.round() as usize
+}
+
+/// Describes what is being played, from what the demuxer says about the track.
+fn played_format(
+    params: &CodecParameters,
+    file_rate: u32,
+    file_channels: usize,
+    device_rate: u32,
+) -> PlayedFormat {
+    PlayedFormat {
+        codec: codec_name(params),
+        sample_rate: file_rate,
+        bits_per_sample: params
+            .bits_per_sample
+            .or(params.bits_per_coded_sample)
+            .or_else(|| alac_bit_depth(params)),
+        channels: file_channels as u16,
+        output_rate: device_rate,
+        resampled: file_rate != device_rate,
+    }
+}
+
+/// MP4 does not say how many bits an ALAC track has; its codec setup (the "magic cookie") does:
+/// a 32-bit frame length, a version byte and then the bit depth.
+fn alac_bit_depth(params: &CodecParameters) -> Option<u32> {
+    if params.codec != CODEC_TYPE_ALAC {
+        return None;
+    }
+    params.extra_data.as_ref()?.get(5).map(|&bits| u32::from(bits))
+}
+
+/// The name of the codec as a person would write it: "FLAC", "AAC", "PCM"...
+fn codec_name(params: &CodecParameters) -> String {
+    let short = symphonia::default::get_codecs()
+        .get_codec(params.codec)
+        .map(|descriptor| descriptor.short_name)
+        .unwrap_or("");
+    match short {
+        "flac" => "FLAC".into(),
+        "alac" => "ALAC".into(),
+        "aac" => "AAC".into(),
+        "mp3" => "MP3".into(),
+        "vorbis" => "Vorbis".into(),
+        name if name.starts_with("pcm") => "PCM".into(),
+        name if name.starts_with("adpcm") => "ADPCM".into(),
+        "" => "desconocido".into(),
+        name => name.to_ascii_uppercase(),
+    }
 }
 
 /// Whether a failed seek only means the target is at or beyond the end of the track.
@@ -448,11 +745,11 @@ fn is_past_the_end(err: &SymphoniaError) -> bool {
 
 /// Tries an accurate jump and, if the demuxer cannot do it, a coarse one (to the nearest point
 /// it can reach) before giving up: landing a little early beats an error.
-fn seek_with_fallback(
-    mut attempt: impl FnMut(SeekMode) -> Result<(), SymphoniaError>,
-) -> Result<(), SymphoniaError> {
+fn seek_with_fallback<T>(
+    mut attempt: impl FnMut(SeekMode) -> Result<T, SymphoniaError>,
+) -> Result<T, SymphoniaError> {
     match attempt(SeekMode::Accurate) {
-        Ok(()) => Ok(()),
+        Ok(done) => Ok(done),
         Err(err) => {
             log::debug!("decoder: accurate seek failed ({err}), trying a coarse one");
             attempt(SeekMode::Coarse)
@@ -517,28 +814,35 @@ fn fit_channels(planes: Vec<Vec<f32>>, channels: usize) -> Vec<Vec<f32>> {
     out
 }
 
+/// The extensions that tell the probe which container to try first. Anything else is probed by
+/// its content alone.
+const KNOWN_EXTENSIONS: [&str; 17] = [
+    "m4a", "mp4", "m4b", "m4v", "mov", "aac", "mp3", "flac", "wav", "wave", "aif", "aiff", "aifc",
+    "caf", "ogg", "oga", "ogx",
+];
+
+/// The extension, in lower case, when it is one the probe knows.
+fn known_extension(extension: &str) -> Option<String> {
+    let extension = extension.to_ascii_lowercase();
+    KNOWN_EXTENSIONS.contains(&extension.as_str()).then_some(extension)
+}
+
 /// Guesses the container from the extension of the URL.
 fn guess_extension(url: &str) -> Option<String> {
-    const KNOWN: [&str; 7] = ["m4a", "mp4", "m4b", "m4v", "mov", "aac", "mp3"];
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let extension = path
         .rsplit('/')
         .next()?
         .rsplit_once('.')
         .map(|(_, ext)| ext)?;
-    let extension = extension.to_ascii_lowercase();
-    if KNOWN.contains(&extension.as_str()) {
-        Some(extension)
-    } else {
-        None
-    }
+    known_extension(extension)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::State;
     use crate::testing;
+    use crate::{Source, State};
     use std::time::Instant;
 
     /// The extension comes from the URL.
@@ -555,6 +859,34 @@ mod tests {
         assert_eq!(guess_extension("https://x.test/audio"), None);
         assert_eq!(guess_extension("https://x.test/audio."), None);
         assert_eq!(guess_extension("https://x.test/audio.exe"), None);
+        assert_eq!(guess_extension("https://x.test/audio.flac"), Some("flac".into()));
+    }
+
+    #[test]
+    fn the_extension_of_every_supported_container_is_known() {
+        for extension in ["flac", "wav", "WAVE", "aif", "aiff", "aifc", "caf", "ogg", "oga", "mp3", "m4a"] {
+            let url = format!("https://x.test/song.{extension}?id=1");
+            assert_eq!(guess_extension(&url), Some(extension.to_ascii_lowercase()), "{url}");
+        }
+        // Opus is not decoded, so its extension is no hint for anything.
+        assert_eq!(guess_extension("https://x.test/song.opus"), None);
+        assert_eq!(known_extension("webm"), None);
+    }
+
+    /// A jump lands on the packet that holds the target: the frames before it are dropped.
+    #[test]
+    fn the_start_of_the_packet_before_the_target_is_skipped() {
+        // In frames (no time base): 1000 early.
+        assert_eq!(frames_to_skip(5000, 4000, None, 44_100), 1000);
+        // Landing exactly, or after (a coarse jump): nothing to drop.
+        assert_eq!(frames_to_skip(4000, 4000, None, 44_100), 0);
+        assert_eq!(frames_to_skip(4000, 5000, None, 44_100), 0);
+        // In the units of a time base of 1/1000 s: 100 ms is 4410 frames at 44.1 kHz.
+        let millis = TimeBase::new(1, 1000);
+        assert_eq!(frames_to_skip(1100, 1000, Some(millis), 44_100), 4410);
+        // A demuxer that lands more than half a minute early is not trimmed: it would skip a
+        // whole stretch of the song.
+        assert_eq!(frames_to_skip(60 * 44_100, 0, None, 44_100), 0);
     }
 
     #[test]
@@ -601,7 +933,7 @@ mod tests {
 
     #[test]
     fn if_both_seeks_fail_the_error_comes_out() {
-        let result = seek_with_fallback(|_| {
+        let result = seek_with_fallback::<()>(|_| {
             Err(SymphoniaError::SeekError(
                 symphonia::core::errors::SeekErrorKind::Unseekable,
             ))
@@ -656,11 +988,13 @@ mod tests {
                 headers: Vec::new(),
                 content_length: None,
                 gain_db: 0.0,
-            },
+            }
+            .into(),
             epoch,
             Duration::ZERO,
             44_100,
             2,
+            false,
         )
         .expect("el decodificador arranca");
 
@@ -727,11 +1061,13 @@ mod tests {
                 headers: Vec::new(),
                 content_length: None,
                 gain_db: 0.0,
-            },
+            }
+            .into(),
             epoch,
             Duration::ZERO,
             44_100,
             2,
+            false,
         )
         .expect("el decodificador arranca");
 

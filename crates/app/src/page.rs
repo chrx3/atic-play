@@ -476,10 +476,10 @@ impl Page {
                 let mut songs: Vec<Track> = Vec::new();
                 for shelf in shelves.iter() {
                     for card in &shelf.cards {
-                        if let Card::Song(track) = card {
-                            if !songs.iter().any(|t| t.id == track.id) {
-                                songs.push(track.clone());
-                            }
+                        if let Card::Song(track) = card
+                            && !songs.iter().any(|t| t.id == track.id)
+                        {
+                            songs.push(track.clone());
                         }
                     }
                 }
@@ -806,16 +806,16 @@ impl Page {
             .p(px(8.))
             .rounded(px(28.))
             .bg(s.surface_container_low);
-        if let Some(row_h) = row_h {
-            if range.start > 0 {
-                list = list.child(div().h(px(range.start as f32 * (row_h + ROW_GAP))));
-            }
+        if let Some(row_h) = row_h
+            && range.start > 0
+        {
+            list = list.child(div().h(px(range.start as f32 * (row_h + ROW_GAP))));
         }
         list = list.child(rows);
-        if let Some(row_h) = row_h {
-            if range.end < count {
-                list = list.child(div().h(px((count - range.end) as f32 * (row_h + ROW_GAP))));
-            }
+        if let Some(row_h) = row_h
+            && range.end < count
+        {
+            list = list.child(div().h(px((count - range.end) as f32 * (row_h + ROW_GAP))));
         }
         list.into_any_element()
     }
@@ -857,15 +857,13 @@ impl Page {
             .flex()
             .items_center()
             .gap(px(14.))
-            // The menu of the song (Me gusta, agregar a lista) was only reachable from the queue
-            // sheet; rows get their own button.
-            .when(!as_queue, |d| {
-                d.child(crate::dialogs::song_menu_button(
-                    &self.model,
-                    track.clone(),
-                    format!("row-menu-{slot}-{index}-{}", track.id),
-                ))
-            })
+            // The menu of the song (Me gusta, agregar a lista, a la cola) is on every row: albums,
+            // playlists, Me gusta and Historial play as a queue, and need it as much as search does.
+            .child(crate::dialogs::song_menu_button(
+                &self.model,
+                track.clone(),
+                format!("row-menu-{slot}-{index}-{}", track.id),
+            ))
             .when(is_current, |d| {
                 // The current song keeps its mark when paused; a pause icon instead of the waves.
                 d.child(
@@ -2378,27 +2376,26 @@ pub(crate) fn error_block(
         .into_any_element()
 }
 
-/// One of a few human sentences instead of the layer's technical string; the detail goes to the
-/// log, where it is useful.
+/// One of a few human sentences instead of the layer's technical string. The detail is already in
+/// the log: every load logs its own failure, so this does not (it runs on every frame).
 pub(crate) fn human_error(error: &str) -> String {
-    log::warn!("page: {error}");
-    let detail = error.to_lowercase();
-    let offline = [
-        "connect",
-        "dns",
-        "network",
-        "timed out",
-        "timeout",
-        "offline",
-        "unreachable",
-        "reset",
-        "eof",
-    ];
-    if offline.iter().any(|needle| detail.contains(needle)) {
-        "Parece que no hay conexión. Revisa tu red y vuelve a intentarlo.".to_string()
-    } else if detail.contains("http") || detail.contains("status") {
-        "YouTube Music no respondió. Prueba de nuevo en un momento.".to_string()
-    } else {
-        "No se pudo cargar esta página. Prueba de nuevo en un momento.".to_string()
+    crate::source::friendly(error)
+        .unwrap_or("No se pudo cargar esta página. Prueba de nuevo en un momento.")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_become_sentences_without_the_technical_detail() {
+        assert!(human_error("network error: dns lookup failed").contains("conexión"));
+        assert!(human_error("blocked: YouTube Music refused the request (HTTP 403)").contains("rechazó"));
+        assert!(human_error("rate-limited: slow down").contains("limitando"));
+        assert!(human_error("timed-out: read").contains("tardó"));
+        let generic = human_error("something nobody planned for");
+        assert!(generic.starts_with("No se pudo cargar"));
+        assert!(!generic.contains("planned"));
     }
 }

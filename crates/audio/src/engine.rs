@@ -7,7 +7,7 @@
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use crate::{decode, state, Command, Shared, Source, State, LOAD_TIMEOUT};
+use crate::{decode, state, Command, Shared, State, Track, LOAD_TIMEOUT};
 
 /// How the device wants its audio.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +33,13 @@ pub trait Output {
     fn pause(&mut self);
     /// Called on every round of the engine. Says if the device changed since the last time.
     fn poll(&mut self) -> Option<DeviceChange>;
+    /// Use another device (`None`: the system default). The change is announced by a later
+    /// `poll`, like any other change of device.
+    fn select_device(&mut self, id: Option<String>);
+    /// Try to run the device at `rate`. When it can, the stream is rebuilt and the new format
+    /// comes back (the audio queued for the old one is no good any more). `None` leaves the
+    /// device as it was.
+    fn negotiate_rate(&mut self, rate: u32) -> Option<Format>;
 }
 
 /// What to do when the device comes back after it was lost.
@@ -49,7 +56,10 @@ pub struct Engine<O: Output> {
     format: Format,
     decoder: Option<decode::DecoderHandle>,
     /// The track that is loaded, kept after it ended or failed so it can be started again.
-    track: Option<Source>,
+    track: Option<Track>,
+    /// Whether the device was already asked to run at the rate of this track (it either did or
+    /// it could not): asking again would only start the track over.
+    rate_tried: bool,
     /// Whether the clock runs: the track is playing, or about to.
     running: bool,
     /// Whether there is an output device to play on.
@@ -80,6 +90,7 @@ impl<O: Output> Engine<O> {
             format,
             decoder: None,
             track: None,
+            rate_tried: false,
             running: false,
             device_ok: failure.is_none(),
             parked: None,
@@ -94,6 +105,11 @@ impl<O: Output> Engine<O> {
     pub fn tick(&mut self) {
         if let Some(change) = self.output.poll() {
             self.device_changed(change);
+        }
+
+        // The decoder found a file whose rate is not the device's and asks to try that rate.
+        if let Some(rate) = self.shared.take_rate_request() {
+            self.switch_rate(rate);
         }
 
         // Did the song finish? Only a track that was playing can end: an error also empties the
@@ -121,18 +137,19 @@ impl<O: Output> Engine<O> {
     }
 
     pub fn handle(&mut self, command: Command) {
+        // The choice of device is for the output to take, with a device or without one.
+        if let Command::SetDevice(id) = command {
+            self.output.select_device(id);
+            return;
+        }
         if !self.device_ok {
             self.handle_without_device(command);
             return;
         }
         match command {
-            Command::Load(source, start) => {
-                self.stop_decoder();
-                self.shared.set_gain_db(source.gain_db);
-                self.shared.clear_resume_at();
-                self.track = Some(source);
-                self.restart(start, true);
-            }
+            Command::Load(source, start) => self.load(Track::from(source), start),
+            Command::LoadTrack(track, start) => self.load(track, start),
+            Command::SetDevice(_) => {}
             Command::Play => self.play(),
             Command::Pause => {
                 // There is nothing to pause once the track ended or failed.
@@ -149,6 +166,17 @@ impl<O: Output> Engine<O> {
         }
     }
 
+    /// Starts a new track, from `start`.
+    fn load(&mut self, track: Track, start: Duration) {
+        self.stop_decoder();
+        self.shared.clear_format();
+        self.shared.set_normalization(track.gain_db(), track.peak());
+        self.shared.clear_resume_at();
+        self.track = Some(track);
+        self.rate_tried = false;
+        self.restart(start, true);
+    }
+
     /// The track ended, or failed and went back to idle: nothing is playing and nothing is
     /// queued.
     fn is_stopped(&self) -> bool {
@@ -163,6 +191,7 @@ impl<O: Output> Engine<O> {
 
     fn stop(&mut self) {
         self.stop_decoder();
+        self.shared.clear_format();
         self.track = None;
         self.parked = None;
         self.shared.clear_resume_at();
@@ -220,7 +249,7 @@ impl<O: Output> Engine<O> {
     /// through `Loading` and playback starts; otherwise the state stays as it is (a paused track
     /// stays paused). Returns whether the decoder started.
     fn restart(&mut self, start: Duration, loading: bool) -> bool {
-        let Some(source) = self.track.clone() else { return false };
+        let Some(track) = self.track.clone() else { return false };
         self.stop_decoder();
         if !self.device_ok {
             self.parked = Some(Parked { at: start, play: true });
@@ -235,13 +264,15 @@ impl<O: Output> Engine<O> {
         }
         self.shared.note_progress();
 
+        let negotiate = self.shared.native_rate() && !self.rate_tried;
         match decode::spawn(
             self.shared.clone(),
-            source,
+            track,
             epoch,
             start,
             self.format.rate,
             self.format.channels,
+            negotiate,
         ) {
             Ok(handle) => self.decoder = Some(handle),
             Err(err) => {
@@ -260,6 +291,21 @@ impl<O: Output> Engine<O> {
             self.running = true;
         }
         true
+    }
+
+    /// A decoder wants the device to run at `rate`, the rate of the track. Asks the output and
+    /// starts the track again from where it is: at the new rate when the device took it, or
+    /// resampled as before when it did not.
+    fn switch_rate(&mut self, rate: u32) {
+        self.rate_tried = true;
+        // Read the position before the clock changes its rate.
+        let at = self.shared.position();
+        if let Some(format) = self.output.negotiate_rate(rate) {
+            log::debug!("engine: the device now runs at {} Hz", format.rate);
+            self.format = format;
+            self.shared.set_rate(format.rate);
+        }
+        self.restart(at, false);
     }
 
     /// The output device went away or changed.
@@ -284,6 +330,8 @@ impl<O: Output> Engine<O> {
                 self.shared.set_rate(format.rate);
                 let was_ok = self.device_ok;
                 self.device_ok = true;
+                // Another device may take the rate of the track.
+                self.rate_tried = false;
 
                 if let Some(parked) = self.parked.take() {
                     if !parked.play {
@@ -302,18 +350,23 @@ impl<O: Output> Engine<O> {
         }
     }
 
+    fn load_without_device(&mut self, track: Track, start: Duration) {
+        self.stop_decoder();
+        self.shared.clear_format();
+        self.shared.set_normalization(track.gain_db(), track.peak());
+        self.track = Some(track);
+        self.parked = Some(Parked { at: start, play: true });
+        self.shared.seek_clock(start);
+        self.shared.report_error("no hay salida de audio disponible; se vuelve a intentar cada 2 s".into());
+    }
+
     /// What the app asks for while there is no output device: the engine remembers it and does
     /// it when a device comes back.
     fn handle_without_device(&mut self, command: Command) {
         match command {
-            Command::Load(source, start) => {
-                self.stop_decoder();
-                self.shared.set_gain_db(source.gain_db);
-                self.track = Some(source);
-                self.parked = Some(Parked { at: start, play: true });
-                self.shared.seek_clock(start);
-                self.shared.report_error("no hay salida de audio disponible; se vuelve a intentar cada 2 s".into());
-            }
+            Command::Load(source, start) => self.load_without_device(Track::from(source), start),
+            Command::LoadTrack(track, start) => self.load_without_device(track, start),
+            Command::SetDevice(_) => {}
             Command::Play => {
                 if let Some(parked) = &mut self.parked {
                     parked.play = true;
@@ -341,17 +394,24 @@ impl<O: Output> Engine<O> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{testing, Event};
+    use crate::{testing, Event, Source, TrackOptions};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::rc::Rc;
     use std::time::Instant;
 
     /// A fake sound card: it records what the engine asks of it, and the tests make it change.
-    #[derive(Default)]
     struct FakeState {
         playing: bool,
         changes: VecDeque<DeviceChange>,
+        /// The format the fake device runs at.
+        format: Format,
+        /// The rates the fake device can be asked for.
+        rates: Vec<u32>,
+        /// Every device the engine chose.
+        selected: Vec<Option<String>>,
+        /// Every rate the engine asked for.
+        asked: Vec<u32>,
     }
 
     struct FakeOutput(Rc<RefCell<FakeState>>);
@@ -365,6 +425,22 @@ mod tests {
         }
         fn poll(&mut self) -> Option<DeviceChange> {
             self.0.borrow_mut().changes.pop_front()
+        }
+        fn select_device(&mut self, id: Option<String>) {
+            let mut state = self.0.borrow_mut();
+            state.selected.push(id);
+            // The real output closes the stream and opens the new device on the next poll.
+            let format = state.format;
+            state.changes.push_back(DeviceChange::Rebuilt(format));
+        }
+        fn negotiate_rate(&mut self, rate: u32) -> Option<Format> {
+            let mut state = self.0.borrow_mut();
+            state.asked.push(rate);
+            if !state.rates.contains(&rate) {
+                return None;
+            }
+            state.format.rate = rate;
+            Some(state.format)
         }
     }
 
@@ -390,7 +466,14 @@ mod tests {
 
         fn with_format(format: Format) -> Self {
             let shared = Arc::new(Shared::new(format.rate as f64));
-            let device = Rc::new(RefCell::new(FakeState::default()));
+            let device = Rc::new(RefCell::new(FakeState {
+                playing: false,
+                changes: VecDeque::new(),
+                format,
+                rates: Vec::new(),
+                selected: Vec::new(),
+                asked: Vec::new(),
+            }));
             let engine = Engine::new(shared.clone(), FakeOutput(device.clone()), format, None);
             Harness { engine, shared, device, channels: format.channels, heard: 0, events: Vec::new() }
         }
@@ -812,5 +895,344 @@ mod tests {
         h.run_until("el dispositivo", |h| h.engine.device_ok);
         assert_eq!(h.state(), State::Idle);
         assert!(h.engine.decoder.is_none());
+    }
+
+    // ---- local files ----
+
+    fn file(name: &str) -> Track {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        Track::File { path: path.into(), options: TrackOptions::default() }
+    }
+
+    fn load_file(h: &mut Harness, name: &str, start: Duration) {
+        h.engine.handle(Command::LoadTrack(file(name), start));
+    }
+
+    /// The fixture is one second long.
+    const FILE_SECONDS: f64 = 1.0;
+
+    fn assert_near(value: f64, expected: f64) {
+        assert!((value - expected).abs() < 0.05, "{value:.3} s, se esperaba cerca de {expected:.3} s");
+    }
+
+    #[test]
+    fn a_local_file_plays_to_the_end() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), FILE_SECONDS);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+        let format = h.shared.format().expect("the format of the track");
+        assert_eq!((format.codec.as_str(), format.sample_rate, format.bits_per_sample), ("FLAC", 44_100, Some(16)));
+        assert!(!format.resampled);
+    }
+
+    #[test]
+    fn a_local_file_plays_again_after_the_end() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        let before = h.heard;
+        h.engine.handle(Command::Play);
+        h.run_until("audio otra vez", |h| h.heard > before);
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), 2.0 * FILE_SECONDS);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn seeking_a_local_file_after_the_end_plays_from_there() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        let before = h.seconds_heard();
+        h.engine.handle(Command::Seek(Duration::from_millis(600)));
+        h.play_to_the_end();
+        assert_near(h.seconds_heard() - before, 0.4);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn seeking_a_local_file_while_it_plays_jumps() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        h.engine.handle(Command::Seek(Duration::from_millis(800)));
+        let before = h.seconds_heard();
+        h.play_to_the_end();
+        assert_near(h.seconds_heard() - before, 0.2);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn a_local_file_can_start_in_the_middle() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44_alac.m4a", Duration::from_millis(500));
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), 0.5);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn a_missing_file_is_an_error_and_play_tries_again() {
+        let mut h = Harness::new();
+        load_file(&mut h, "no_such_file.flac", Duration::ZERO);
+        h.run_until("el error", |h| h.state() == State::Idle && !h.errors().is_empty());
+        assert!(h.errors()[0].contains("no existe"), "{:?}", h.errors());
+        h.engine.handle(Command::Play);
+        h.run_until("otro error", |h| h.errors().len() == 2);
+        assert_eq!(h.state(), State::Idle);
+    }
+
+    #[test]
+    fn a_local_file_carries_on_after_a_device_change() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("un cuarto de segundo", |h| h.state() == State::Playing && h.heard > (RATE as u64) / 4);
+        let heard_before = h.seconds_heard();
+
+        let format = Format { rate: 48_000, channels: 1 };
+        h.device.borrow_mut().changes.push_back(DeviceChange::Rebuilt(format));
+        h.channels = 1;
+        h.run_until("el cambio", |h| h.engine.format == format);
+        h.play_to_the_end();
+        // The rest of the second plays at the new rate.
+        let new_frames = h.heard as f64 - heard_before * RATE as f64;
+        assert!((new_frames / 48_000.0 - (FILE_SECONDS - heard_before)).abs() < 0.15, "{new_frames}");
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+        assert!(h.shared.format().expect("a format").resampled);
+    }
+
+    // ---- choosing the device ----
+
+    #[test]
+    fn choosing_a_device_carries_on_from_the_same_position() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("un cuarto de segundo", |h| h.state() == State::Playing && h.heard > (RATE as u64) / 4);
+        let heard_before = h.seconds_heard();
+
+        h.engine.handle(Command::SetDevice(Some("usb dac".into())));
+        assert_eq!(h.device.borrow().selected, [Some("usb dac".to_string())]);
+        h.play_to_the_end();
+        // It did not start over (that would add what was heard before) and it did not skip: what
+        // was heard before plus what is left is the whole track.
+        assert!(heard_before > 0.2);
+        assert_near(h.seconds_heard(), FILE_SECONDS);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+
+        // Back to the system default.
+        h.engine.handle(Command::SetDevice(None));
+        assert_eq!(h.device.borrow().selected.last(), Some(&None));
+    }
+
+    #[test]
+    fn choosing_a_device_while_paused_keeps_it_paused() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        h.engine.handle(Command::Pause);
+        h.engine.handle(Command::SetDevice(Some("usb dac".into())));
+        for _ in 0..30 {
+            h.round();
+        }
+        assert_eq!(h.state(), State::Paused);
+        assert!(!h.device.borrow().playing);
+    }
+
+    #[test]
+    fn a_device_can_be_chosen_when_there_is_none() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        h.device.borrow_mut().changes.push_back(DeviceChange::Lost("sin dispositivo".into()));
+        h.run_until("el error", |h| !h.errors().is_empty());
+        h.engine.handle(Command::SetDevice(Some("usb dac".into())));
+        assert_eq!(h.device.borrow().selected, [Some("usb dac".to_string())]);
+        h.play_to_the_end();
+        assert_eq!(h.state(), State::Ended);
+    }
+
+    // ---- the rate of the track ----
+
+    /// A 48 kHz device with a 44.1 kHz file and the engine asked to match rates.
+    fn native_rate_harness(rates: Vec<u32>, native: bool) -> Harness {
+        let h = Harness::with_format(Format { rate: 48_000, channels: 2 });
+        h.device.borrow_mut().rates = rates;
+        h.shared.native_rate.store(native, std::sync::atomic::Ordering::Relaxed);
+        h
+    }
+
+    #[test]
+    fn the_device_is_asked_for_the_rate_of_the_track() {
+        let mut h = native_rate_harness(vec![44_100], true);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_eq!(h.device.borrow().asked, [44_100]);
+        assert_eq!(h.engine.format.rate, 44_100);
+        // Nothing was resampled: one second of the file is one second of the device.
+        assert_near(h.heard as f64 / 44_100.0, FILE_SECONDS);
+        let format = h.shared.format().expect("a format");
+        assert_eq!((format.sample_rate, format.output_rate, format.resampled), (44_100, 44_100, false));
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn a_device_that_cannot_take_the_rate_gets_resampled_audio() {
+        let mut h = native_rate_harness(Vec::new(), true);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        // It asked once and gave up: no loop of restarts.
+        assert_eq!(h.device.borrow().asked, [44_100]);
+        assert_eq!(h.engine.format.rate, 48_000);
+        assert_near(h.heard as f64 / 48_000.0, FILE_SECONDS);
+        let format = h.shared.format().expect("a format");
+        assert_eq!((format.sample_rate, format.output_rate, format.resampled), (44_100, 48_000, true));
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn the_rate_of_the_device_is_left_alone_unless_asked() {
+        let mut h = native_rate_harness(vec![44_100], false);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert!(h.device.borrow().asked.is_empty());
+        assert_eq!(h.engine.format.rate, 48_000);
+        assert!(h.shared.format().expect("a format").resampled);
+    }
+
+    #[test]
+    fn a_track_at_the_rate_of_the_device_does_not_ask() {
+        let mut h = native_rate_harness(vec![44_100], true);
+        h.engine.format = Format { rate: 44_100, channels: 2 };
+        h.shared.set_rate(44_100);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert!(h.device.borrow().asked.is_empty());
+    }
+
+    /// The position after the switch is the position before it: a jump (or `load_at`) made while
+    /// the rate is being negotiated is not lost.
+    #[test]
+    fn a_start_position_survives_the_change_of_rate() {
+        let mut h = native_rate_harness(vec![44_100], true);
+        load_file(&mut h, "chirp_16_44.flac", Duration::from_millis(500));
+        h.play_to_the_end();
+        assert_eq!(h.engine.format.rate, 44_100);
+        assert_near(h.heard as f64 / 44_100.0, 0.5);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    fn the_next_track_asks_for_its_own_rate() {
+        let mut h = native_rate_harness(vec![44_100, 96_000], true);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_eq!(h.engine.format.rate, 44_100);
+
+        load_file(&mut h, "tone_24_96.flac", Duration::ZERO);
+        h.play_to_the_end();
+        assert_eq!(h.device.borrow().asked, [44_100, 96_000]);
+        assert_eq!(h.engine.format.rate, 96_000);
+        assert!(!h.shared.format().expect("a format").resampled);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    // ---- normalization and format ----
+
+    #[test]
+    fn the_options_of_a_track_set_its_gain() {
+        let mut h = Harness::new();
+        let options = TrackOptions { gain_db: -6.0, peak: Some(0.9) };
+        let path = format!("{}/tests/fixtures/chirp_16_44.flac", env!("CARGO_MANIFEST_DIR"));
+        h.engine.handle(Command::LoadTrack(Track::File { path: path.into(), options }, Duration::ZERO));
+        assert!((h.shared.target_gain() - 0.501_187).abs() < 1e-4);
+
+        // A peak above full scale turns a track with no gain down.
+        let options = TrackOptions { gain_db: 0.0, peak: Some(2.0) };
+        let path = format!("{}/tests/fixtures/chirp_16_44.flac", env!("CARGO_MANIFEST_DIR"));
+        h.engine.handle(Command::LoadTrack(Track::File { path: path.into(), options }, Duration::ZERO));
+        assert!((h.shared.target_gain() - 0.5).abs() < 1e-6);
+
+        // The next track does not inherit the peak of the last one.
+        h.engine.handle(Command::LoadTrack(file("chirp_16_44.flac"), Duration::ZERO));
+        assert_eq!(h.shared.target_gain(), 1.0);
+    }
+
+    #[test]
+    fn stopping_forgets_the_format() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing);
+        assert!(h.shared.format().is_some());
+        h.engine.handle(Command::Stop);
+        assert!(h.shared.format().is_none());
+    }
+
+    #[test]
+    fn loading_a_new_track_forgets_the_old_format() {
+        let mut h = Harness::new();
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing);
+        load_file(&mut h, "no_such_file.flac", Duration::ZERO);
+        h.run_until("el error", |h| !h.errors().is_empty());
+        assert!(h.shared.format().is_none());
+    }
+
+    // ---- lossless over HTTP ----
+
+    #[test]
+    #[ignore = "needs a local socket: run it with --ignored"]
+    fn flac_plays_over_http_and_reports_its_format() {
+        let server = testing::serve_as(testing::fixture("tone_24_96.flac"), "track.flac", true);
+        let mut h = Harness::with_format(Format { rate: 48_000, channels: 2 });
+        h.engine.handle(Command::Load(Harness::source(&server), Duration::ZERO));
+        h.run_until("la pista sonando", |h| h.state() == State::Playing);
+        let format = h.shared.format().expect("the format of the track");
+        assert_eq!(
+            (format.codec.as_str(), format.sample_rate, format.bits_per_sample, format.output_rate, format.resampled),
+            ("FLAC", 96_000, Some(24), 48_000, true)
+        );
+        h.play_to_the_end();
+        assert_near(h.heard as f64 / 48_000.0, 1.0);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    #[test]
+    #[ignore = "needs a local socket: run it with --ignored"]
+    fn flac_over_http_can_be_jumped() {
+        let server = testing::serve_as(testing::fixture("chirp_16_44.flac"), "track.flac", true);
+        let mut h = Harness::new();
+        h.engine.handle(Command::Load(Harness::source(&server), Duration::from_millis(400)));
+        h.play_to_the_end();
+        assert_near(h.seconds_heard(), 0.6);
+        let before = h.seconds_heard();
+        h.engine.handle(Command::Seek(Duration::from_millis(100)));
+        h.play_to_the_end();
+        assert_near(h.seconds_heard() - before, 0.9);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// A server that ignores `Range` plays and can be jumped, forwards and backwards.
+    #[test]
+    #[ignore = "needs a local socket: run it with --ignored"]
+    fn a_server_without_ranges_plays_and_jumps() {
+        for (name, bytes) in [
+            ("track.flac", testing::fixture("chirp_16_44.flac")),
+            ("track.m4a", testing::fixture("fragmented.m4a")),
+        ] {
+            let seconds = if name.ends_with("flac") { 1.0 } else { TRACK };
+            let server = testing::serve_as(bytes, name, false);
+            let mut h = Harness::new();
+            h.engine.handle(Command::Load(Harness::source(&server), Duration::ZERO));
+            h.play_to_the_end();
+            assert_near(h.seconds_heard(), seconds);
+            let before = h.seconds_heard();
+
+            h.engine.handle(Command::Seek(Duration::from_millis(500)));
+            h.play_to_the_end();
+            assert_near(h.seconds_heard() - before, seconds - 0.5);
+            assert!(h.errors().is_empty(), "{name}: {:?}", h.errors());
+        }
     }
 }

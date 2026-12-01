@@ -1,0 +1,69 @@
+{
+ "subsonic-response": {
+  "status": "ok",
+  "version": "1.16.1",
+  "type": "navidrome",
+  "serverVersion": "0.65.0 (b2debbb3)",
+  "openSubsonic": true,
+  "albumList2": {
+   "album": [
+    {
+     "id": "6dGMsiesuYw9lti9yGIGWY",
+     "name": "netBloc Vol. 42: Live, The Universe & Everything",
+     "artist": "Various Artists",
+     "artistId": "63sqASlAfjbGMuLP4JhnZU",
+     "coverArt": "al-6dGMsiesuYw9lti9yGIGWY_ebbb154f246c04a5",
+     "songCount": 11,
+     "duration": 2954,
+     "playCount": 10502,
+     "created": "2025-03-26T22:26:49.337934811Z",
+     "starred": "2026-11-29T09:52:32.76996312Z",
+     "year": 2013,
+     "played": "2026-12-01T03:33:58.212567137Z",
+     "userRating": 5,
+     "averageRating": 5,
+     "musicBrainzId": "",
+     "isCompilation": true,
+     "sortName": "netbloc vol. 42: live, the universe & everything",
+     "artists": [
+      {
+       "id": "63sqASlAfjbGMuLP4JhnZU",
+       "name": "Various Artists"
+      }
+     ],
+     "displayArtist": "Various Artists",
+     "explicitStatus": "",
+     "version": ""
+    },
+    {
+     "id": "6oq0g9th4iTM8a0y0T88tr",
+     "name": "netBloc Vol. 24: tiuqottigeloot",
+     "artist": "Various Artists",
+     "artistId": "63sqASlAfjbGMuLP4JhnZU",
+     "coverArt": "al-6oq0g9th4iTM8a0y0T88tr_de1d39e3b5f3cf8c",
+     "songCount": 12,
+     "duration": 2615,
+     "playCount": 3711,
+     "created": "2025-03-26T22:26:49.251317085Z",
+     "year": 2009,
+     "genre": "Netlabel",
+     "played": "2026-11-30T12:09:09.807330847Z",
+     "userRating": 4,
+     "averageRating": 4,
+     "musicBrainzId": "",
+     "isCompilation": true,
+     "sortName": "netbloc vol. 24: tiuqottigeloot",
+     "artists": [
+      {
+       "id": "63sqASlAfjbGMuLP4JhnZU",
+       "name": "Various Artists"
+      }
+     ],
+     "displayArtist": "Various Artists",
+     "explicitStatus": "",
+     "version": ""
+    }
+   ]
+  }
+ }
+}

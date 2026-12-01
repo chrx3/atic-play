@@ -91,12 +91,15 @@ cierran con `Esc` y el campo de «nueva lista» recibe el foco al abrirse.
 
 ## Atajos
 
-En macOS, `⌘`; en Windows y Linux, `Ctrl`.
+En macOS, `⌘`; en Windows y Linux, `Ctrl`. Las teclas sin modificador (`Espacio`, `←` `→`, `M`, `S`, `R`)
+no actúan mientras escribes en un campo de texto.
 
 | Tecla | Qué hace |
 |---|---|
 | `Espacio` | Reproducir o pausar |
 | `←` / `→` | Retroceder o avanzar 5 s |
+| `M` | Silenciar o activar el sonido |
+| `S` / `R` | Aleatorio / Repetir (no, toda la lista, una canción) |
 | `⌘←` / `⌘→` | Canción anterior / siguiente |
 | `⌘↑` / `⌘↓` | Subir / bajar el volumen |
 | `⌘F` | Buscar |
@@ -120,12 +123,17 @@ tocar el mouse:
 
 ## Datos y privacidad
 
-- Ajustes, historial y la sesión: `~/Library/Application Support/atic-play/`.
+- Ajustes y sesión de escucha (la canción, la cola, la posición, aleatorio y repetir, para seguir
+  donde lo dejaste, en pausa): `settings.json` en `~/Library/Application Support/atic-play/`. El
+  historial de reproducción lo guarda tu cuenta de YouTube Music, no Atic Play. La sesión de Google
+  vive aparte, en su propio archivo (ver más abajo).
 - Portadas para el panel del sistema y otros cachés: `~/Library/Caches/atic-play/`.
 - Registros: `~/Library/Logs/atic-play/`.
 - La sesión vive en un archivo privado (`0600`) en macOS; en Windows y Linux, en el llavero del
   sistema. Nunca se escribe en los registros.
-- Las letras se piden a LRCLIB con el título, el artista y la duración. No hay telemetría.
+- Las letras se piden a LRCLIB con el título, el artista y la duración, solo cuando abres la letra, y
+  se recuerdan mientras la app está abierta. No hay telemetría.
+- Si el inicio de sesión de Google no te deja entrar, la hoja de cuenta tiene «Pegar cookies a mano».
 
 ## Pruebas
 

@@ -1,0 +1,197 @@
+{
+ "subsonic-response": {
+  "status": "ok",
+  "version": "1.16.1",
+  "type": "navidrome",
+  "serverVersion": "0.65.0 (b2debbb3)",
+  "openSubsonic": true,
+  "searchResult3": {
+   "artist": [
+    {
+     "id": "3GSnSEURz17ltddsamzmSD",
+     "name": "Nine Inch Nails",
+     "coverArt": "ar-3GSnSEURz17ltddsamzmSD_628ac94e5b10c575",
+     "albumCount": 3,
+     "starred": "2026-11-30T00:47:39.639291205Z",
+     "musicBrainzId": "b7ffd2af-418f-4be2-bdd1-22f8b48613da",
+     "sortName": "nine inch nails",
+     "roles": [
+      "albumartist",
+      "artist",
+      "maincredit"
+     ]
+    }
+   ],
+   "album": [
+    {
+     "id": "3eQTMlSmKBB63P4U2fEELP",
+     "name": "Ghosts V: Together",
+     "artist": "Nine Inch Nails",
+     "artistId": "3GSnSEURz17ltddsamzmSD",
+     "coverArt": "al-3eQTMlSmKBB63P4U2fEELP_710a5ccd7147190f",
+     "songCount": 8,
+     "duration": 4218,
+     "playCount": 1254,
+     "created": "2025-03-26T22:26:45.011960205Z",
+     "year": 2020,
+     "played": "2026-12-01T06:33:09.942Z",
+     "userRating": 5,
+     "averageRating": 5,
+     "musicBrainzId": "",
+     "isCompilation": false,
+     "sortName": "ghosts v: together",
+     "artists": [
+      {
+       "id": "3GSnSEURz17ltddsamzmSD",
+       "name": "Nine Inch Nails"
+      }
+     ],
+     "displayArtist": "Nine Inch Nails",
+     "explicitStatus": "",
+     "version": ""
+    },
+    {
+     "id": "6IBIiCkWECDiUQQUaQ8X7u",
+     "name": "Ghosts VI: Locusts",
+     "artist": "Nine Inch Nails",
+     "artistId": "3GSnSEURz17ltddsamzmSD",
+     "coverArt": "al-6IBIiCkWECDiUQQUaQ8X7u_cdeb216e744f0545",
+     "songCount": 15,
+     "duration": 4984,
+     "playCount": 2123,
+     "created": "2025-03-26T22:26:47.64261444Z",
+     "year": 2020,
+     "played": "2026-12-01T06:18:20.822925806Z",
+     "userRating": 5,
+     "averageRating": 5,
+     "musicBrainzId": "",
+     "isCompilation": false,
+     "sortName": "ghosts vi: locusts",
+     "artists": [
+      {
+       "id": "3GSnSEURz17ltddsamzmSD",
+       "name": "Nine Inch Nails"
+      }
+     ],
+     "displayArtist": "Nine Inch Nails",
+     "explicitStatus": "",
+     "version": ""
+    }
+   ],
+   "song": [
+    {
+     "id": "3D8arQZwKyxzE51KE7os0V",
+     "parent": "3eQTMlSmKBB63P4U2fEELP",
+     "isDir": false,
+     "title": "Apart",
+     "album": "Ghosts V: Together",
+     "artist": "Nine Inch Nails",
+     "track": 5,
+     "year": 2020,
+     "coverArt": "mf-3D8arQZwKyxzE51KE7os0V_8dfc2e2a3dbb6aa8",
+     "size": 35776360,
+     "contentType": "audio/mpeg",
+     "suffix": "mp3",
+     "duration": 815,
+     "bitRate": 320,
+     "path": "Nine Inch Nails/Ghosts V: Together/05 - Apart.mp3",
+     "playCount": 139,
+     "created": "2025-03-26T22:26:45.018645993Z",
+     "albumId": "3eQTMlSmKBB63P4U2fEELP",
+     "artistId": "3GSnSEURz17ltddsamzmSD",
+     "type": "music",
+     "played": "2026-11-26T18:49:23.694Z",
+     "bpm": 0,
+     "sortName": "apart",
+     "mediaType": "song",
+     "musicBrainzId": "",
+     "isrc": [
+      "TCAES2061968"
+     ],
+     "replayGain": {
+      "trackGain": 0,
+      "albumGain": 0,
+      "trackPeak": 1,
+      "albumPeak": 1
+     },
+     "channelCount": 2,
+     "samplingRate": 48000,
+     "bitDepth": 0,
+     "artists": [
+      {
+       "id": "3GSnSEURz17ltddsamzmSD",
+       "name": "Nine Inch Nails"
+      }
+     ],
+     "displayArtist": "Nine Inch Nails",
+     "albumArtists": [
+      {
+       "id": "3GSnSEURz17ltddsamzmSD",
+       "name": "Nine Inch Nails"
+      }
+     ],
+     "displayAlbumArtist": "Nine Inch Nails",
+     "displayComposer": "",
+     "explicitStatus": ""
+    },
+    {
+     "id": "3xa0B5srxUbKHPOaxUXxhS",
+     "parent": "3eQTMlSmKBB63P4U2fEELP",
+     "isDir": false,
+     "title": "Together",
+     "album": "Ghosts V: Together",
+     "artist": "Nine Inch Nails",
+     "track": 2,
+     "year": 2020,
+     "coverArt": "mf-3xa0B5srxUbKHPOaxUXxhS_8dfc2e2a3dbb6aa8",
+     "size": 27305323,
+     "contentType": "audio/mpeg",
+     "suffix": "mp3",
+     "duration": 603,
+     "bitRate": 320,
+     "path": "Nine Inch Nails/Ghosts V: Together/02 - Together.mp3",
+     "playCount": 196,
+     "created": "2025-03-26T22:26:45.028588126Z",
+     "albumId": "3eQTMlSmKBB63P4U2fEELP",
+     "artistId": "3GSnSEURz17ltddsamzmSD",
+     "type": "music",
+     "userRating": 5,
+     "averageRating": 5,
+     "played": "2026-12-01T06:33:09.942Z",
+     "bpm": 0,
+     "sortName": "together",
+     "mediaType": "song",
+     "musicBrainzId": "",
+     "isrc": [
+      "TCAES2061964"
+     ],
+     "replayGain": {
+      "trackGain": 0,
+      "albumGain": 0,
+      "trackPeak": 1,
+      "albumPeak": 1
+     },
+     "channelCount": 2,
+     "samplingRate": 48000,
+     "bitDepth": 0,
+     "artists": [
+      {
+       "id": "3GSnSEURz17ltddsamzmSD",
+       "name": "Nine Inch Nails"
+      }
+     ],
+     "displayArtist": "Nine Inch Nails",
+     "albumArtists": [
+      {
+       "id": "3GSnSEURz17ltddsamzmSD",
+       "name": "Nine Inch Nails"
+      }
+     ],
+     "displayAlbumArtist": "Nine Inch Nails",
+     "displayComposer": "",
+     "explicitStatus": ""
+    }
+   ]
+  }
+ }
+}

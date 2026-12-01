@@ -165,6 +165,47 @@ pub fn is_signed_out(message: &str) -> bool {
     message.contains(SIGNED_OUT)
 }
 
+/// Markers the errors of the client carry so the UI can say something specific. The text after
+/// the marker is the technical detail, which only goes to the log.
+pub const RATE_LIMITED: &str = "rate-limited";
+pub const BLOCKED: &str = "blocked";
+pub const TIMED_OUT: &str = "timed-out";
+
+/// A sentence for the reader out of an error string of the source, when it is one the app can
+/// explain. `None` for anything else, so each place picks its own generic sentence.
+pub fn friendly(error: &str) -> Option<&'static str> {
+    let detail = error.to_lowercase();
+    if error.contains(RATE_LIMITED) {
+        return Some("YouTube Music está limitando las peticiones. Espera un momento y vuelve a intentarlo.");
+    }
+    if error.contains(BLOCKED) {
+        return Some(
+            "YouTube Music rechazó la conexión desde tu red; puede estar bloqueada o pidiendo una verificación. Prueba con otra red o más tarde.",
+        );
+    }
+    if error.contains(TIMED_OUT) {
+        return Some("YouTube Music tardó demasiado en responder. Prueba de nuevo en un momento.");
+    }
+    let offline = [
+        "connect",
+        "dns",
+        "network",
+        "timed out",
+        "timeout",
+        "offline",
+        "unreachable",
+        "reset",
+        "eof",
+    ];
+    if offline.iter().any(|needle| detail.contains(needle)) {
+        Some("Parece que no hay conexión. Revisa tu red y vuelve a intentarlo.")
+    } else if detail.contains("http") || detail.contains("status") {
+        Some("YouTube Music no respondió. Prueba de nuevo en un momento.")
+    } else {
+        None
+    }
+}
+
 /// A playable stream, ready for [`play_audio`].
 #[derive(Clone, Debug)]
 pub struct StreamInfo {
@@ -375,9 +416,12 @@ impl YtMusicSource {
 
     /// Turns the client's errors into the strings the UI shows, keeping [`SIGNED_OUT`] apart.
     fn describe(err: play_ytmusic::Error) -> String {
-        match err {
+        match &err {
             play_ytmusic::Error::SignedOut => SIGNED_OUT.to_string(),
-            other => other.to_string(),
+            play_ytmusic::Error::RateLimited { .. } => format!("{RATE_LIMITED}: {err}"),
+            play_ytmusic::Error::Blocked(_) => format!("{BLOCKED}: {err}"),
+            play_ytmusic::Error::Timeout(_) => format!("{TIMED_OUT}: {err}"),
+            _ => err.to_string(),
         }
     }
 
@@ -619,8 +663,7 @@ fn card_from_item(item: play_ytmusic::Item) -> Card {
 /// The biggest thumbnail that is still reasonable to decode, or the last one.
 fn best_thumbnail(list: &[play_ytmusic::Thumbnail]) -> Option<String> {
     list.iter()
-        .filter(|t| (200..=640).contains(&t.width))
-        .next_back()
+        .rfind(|t| (200..=640).contains(&t.width))
         .or_else(|| list.last())
         .map(|t| t.url.clone())
 }
@@ -1050,6 +1093,44 @@ mod tests {
         let history = client.history().expect("history reads");
         println!("history: {}", history.len());
         assert!(history.iter().all(|song| !song.video_id.is_empty()));
+    }
+
+    #[test]
+    fn client_errors_keep_their_kind_for_the_ui() {
+        use play_ytmusic::Error;
+        assert_eq!(YtMusicSource::describe(Error::SignedOut), SIGNED_OUT);
+        let limited = YtMusicSource::describe(Error::RateLimited { retry_after: None });
+        assert!(limited.starts_with(RATE_LIMITED));
+        let blocked = YtMusicSource::describe(Error::Blocked("HTTP 403".into()));
+        assert!(blocked.starts_with(BLOCKED));
+        let slow = YtMusicSource::describe(Error::Timeout("read".into()));
+        assert!(slow.starts_with(TIMED_OUT));
+        // The rest keep the client's own text.
+        let other = YtMusicSource::describe(Error::Parse("x".into()));
+        assert!(!other.starts_with(RATE_LIMITED) && !other.starts_with(BLOCKED));
+    }
+
+    #[test]
+    fn every_kind_of_error_has_a_sentence_in_spanish() {
+        use play_ytmusic::Error;
+        for error in [
+            Error::RateLimited { retry_after: None },
+            Error::Blocked("HTTP 403".into()),
+            Error::Timeout("read".into()),
+            Error::Network("connection reset".into()),
+        ] {
+            let text = YtMusicSource::describe(error);
+            let sentence = friendly(&text).unwrap_or_else(|| panic!("no sentence for {text}"));
+            assert!(!sentence.is_empty());
+        }
+        // The three new ones are told apart from each other and from a dead connection.
+        let rate = friendly(&YtMusicSource::describe(Error::RateLimited { retry_after: None }));
+        let blocked = friendly(&YtMusicSource::describe(Error::Blocked("HTTP 403".into())));
+        let slow = friendly(&YtMusicSource::describe(Error::Timeout("read".into())));
+        assert!(rate != blocked && blocked != slow && rate != slow);
+        assert!(slow.is_some_and(|text| text.contains("tardó")));
+        // What the app does not know how to explain stays `None`.
+        assert_eq!(friendly("something odd happened"), None);
     }
 
     #[test]

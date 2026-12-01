@@ -3,9 +3,10 @@
 //! Views read it and call its methods; they never talk to the network or the audio engine
 //! themselves. Everything slow happens in a spawned task that comes back with `this.update`.
 
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Hsla, SharedString, hsla};
 use gpui_m3::{TextFieldEvent,Scheme, SchemeVariant, animate_scheme};
@@ -13,6 +14,8 @@ use gpui_m3::{TextFieldEvent,Scheme, SchemeVariant, animate_scheme};
 use crate::audio::Engine;
 use crate::covers::CoverCache;
 use crate::dev;
+use crate::queue;
+use crate::settings;
 use crate::source::{
     AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, Card, MusicSource, PlaylistCard,
     SearchResults, Shelf, StreamInfo, Track,
@@ -120,7 +123,97 @@ impl RepeatMode {
     }
 }
 
+impl RepeatMode {
+    /// The word the settings file keeps.
+    fn saved_name(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "off",
+            RepeatMode::All => "all",
+            RepeatMode::One => "one",
+        }
+    }
+
+    /// Anything the file says that is not `all` or `one` reads as off.
+    fn from_saved(name: &str) -> Self {
+        match name {
+            "all" => RepeatMode::All,
+            "one" => RepeatMode::One,
+            _ => RepeatMode::Off,
+        }
+    }
+}
+
 const MAX_BACK: usize = 24;
+
+/// How many times the same song may ask for a fresh stream after its URL expired.
+const MAX_EXPIRED_RETRIES: u8 = 2;
+
+/// How many songs in a row may fail before the app stops skipping and says so.
+const MAX_FAILED_SKIPS: u8 = 5;
+
+/// How many songs of lyrics are kept in memory.
+const LYRICS_CACHE_SONGS: usize = 48;
+
+/// The listening session is written this long after something changed...
+const SESSION_SAVE_DELAY: Duration = Duration::from_millis(1500);
+/// ...and, while a song plays, this often, so the position survives a crash.
+const SESSION_POSITION_EVERY: Duration = Duration::from_secs(15);
+
+/// What an error of the audio engine means for the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioFailure {
+    /// The signed URL of the stream stopped working: ask for a new one.
+    Expired,
+    /// There is no output device. The engine retries by itself, so skipping would only burn
+    /// through the queue.
+    NoDevice,
+    /// The song itself cannot be played.
+    Other,
+}
+
+fn classify_audio_error(message: &str) -> AudioFailure {
+    if play_audio::is_source_expired(message) {
+        AudioFailure::Expired
+    } else if message.contains("salida de audio") {
+        AudioFailure::NoDevice
+    } else {
+        AudioFailure::Other
+    }
+}
+
+/// Whether a song whose stream expired may ask for another one.
+fn may_retry_expired(retries: u8) -> bool {
+    retries < MAX_EXPIRED_RETRIES
+}
+
+/// Whether the app may skip one more failed song, given how many failed in a row.
+fn may_skip_failed(streak: u8) -> bool {
+    streak < MAX_FAILED_SKIPS
+}
+
+/// Where a jump of `delta` seconds from `position` lands, inside the song.
+pub fn seek_target(position: f32, delta: f32, duration: f32) -> f32 {
+    let target = (position + delta).max(0.);
+    if duration > 0. {
+        // Not right at the end: that would only end the song.
+        target.min((duration - 0.5).max(0.))
+    } else {
+        target
+    }
+}
+
+/// Whether two playlist ids are the same list. The page and the library write the id with or
+/// without the `VL` prefix YouTube puts in front of browse ids.
+pub fn same_playlist(a: &str, b: &str) -> bool {
+    let bare = |id: &str| id.strip_prefix("VL").unwrap_or(id).to_string();
+    !a.is_empty() && bare(a) == bare(b)
+}
+
+/// What the lyrics cache is keyed by: the song and its length, since the same title can be a
+/// different version.
+fn lyrics_key(track: &Track) -> String {
+    format!("{}|{}", track.id, track.duration.map_or(0, |d| d.as_secs()))
+}
 
 /// Where a page load should go, once the borrow of the view has ended.
 enum Pending {
@@ -161,10 +254,23 @@ pub struct Model {
     pub current: Option<Track>,
     pub queue: Vec<Track>,
     pub history: Vec<Track>,
+    /// The whole list of the session in play order, current song included: what repeat-all starts
+    /// over from.
     seed_queue: Vec<Track>,
+    /// The queue before "Vaciar", while bringing it back still makes sense.
+    cleared_queue: Option<queue::ClearedQueue>,
     pub playing: bool,
     pub loading_audio: bool,
     pub audio_ready: bool,
+    /// A stream is being resolved for the current song. Until it arrives the engine's events
+    /// belong to the song before, so they are ignored.
+    resolving: bool,
+    /// How many fresh streams the current song asked for after its URL expired.
+    expired_retries: u8,
+    /// Songs that failed one after the other, skipped on the way.
+    failed_streak: u8,
+    /// Where a restored session picks the song up on the first play.
+    restored_position: Option<Duration>,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub volume: f32,
@@ -173,6 +279,9 @@ pub struct Model {
 
     pub lyrics: LyricsState,
     lyrics_generation: u64,
+    lyrics_cache: HashMap<String, Option<Arc<play_lyrics::Lyrics>>>,
+    /// Which tab of the "Reproduciendo" sheet is up: 0 Ahora, 1 Letra.
+    pub now_tab: usize,
 
     pub queue_open: bool,
     pub now_open: bool,
@@ -180,6 +289,12 @@ pub struct Model {
     pub dark: bool,
     seed: Hsla,
     random_state: u64,
+    /// The volume before muting, to give it back.
+    premute_volume: Option<f32>,
+    /// Whether the listening session is saved: not for the fake catalog or the review states.
+    persist_session: bool,
+    session_dirty: bool,
+    session_saved: (Instant, f32),
 }
 
 impl Model {
@@ -212,9 +327,14 @@ impl Model {
             queue: Vec::new(),
             history: Vec::new(),
             seed_queue: Vec::new(),
+            cleared_queue: None,
             playing: false,
             loading_audio: false,
             audio_ready: false,
+            resolving: false,
+            expired_retries: 0,
+            failed_streak: 0,
+            restored_position: None,
             shuffle: false,
             repeat: RepeatMode::Off,
             volume: 72.,
@@ -222,6 +342,8 @@ impl Model {
             queue_generation: 0,
             lyrics: LyricsState::Idle,
             lyrics_generation: 0,
+            lyrics_cache: HashMap::new(),
+            now_tab: 0,
             queue_open: false,
             now_open: false,
             toast: None,
@@ -230,7 +352,14 @@ impl Model {
             random_state: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0x9e37_79b9, |d| d.as_nanos() as u64),
+            premute_volume: None,
+            persist_session: false,
+            session_dirty: false,
+            session_saved: (Instant::now(), 0.),
         };
+        model.persist_session = model.source.name() == "YouTube Music"
+            && std::env::var_os("ATIC_PLAY_OPEN").is_none()
+            && std::env::var_os("ATIC_PLAY_SEED").is_none();
         cx.observe(&covers, |model, covers, cx| {
             let Some(track) = model.current.clone() else {
                 return;
@@ -262,6 +391,14 @@ impl Model {
             TextFieldEvent::Changed(_) => {}
         })
         .detach();
+        model.watch_cookie_field(cx);
+        // The session is written when the app quits too, so the last seconds are not lost.
+        cx.on_app_quit(|model, cx| {
+            model.save_session_now(cx);
+            std::future::ready(())
+        })
+        .detach();
+        model.restore_session(cx);
         model.refresh_home(cx);
         model.start_account(cx);
         model
@@ -518,10 +655,10 @@ impl Model {
     fn load_album(&mut self, id: String, cx: &mut Context<Self>) {
         let generation = self.nav_generation + 1;
         self.nav_generation = generation;
-        if let View::Album { id: current, load } = &mut self.view {
-            if current == &id {
-                *load = Load::Loading;
-            }
+        if let View::Album { id: current, load } = &mut self.view
+            && current == &id
+        {
+            *load = Load::Loading;
         }
         cx.notify();
         let source = self.source.clone();
@@ -551,10 +688,10 @@ impl Model {
     fn load_artist(&mut self, id: String, cx: &mut Context<Self>) {
         let generation = self.nav_generation + 1;
         self.nav_generation = generation;
-        if let View::Artist { id: current, load } = &mut self.view {
-            if current == &id {
-                *load = Load::Loading;
-            }
+        if let View::Artist { id: current, load } = &mut self.view
+            && current == &id
+        {
+            *load = Load::Loading;
         }
         cx.notify();
         let source = self.source.clone();
@@ -587,10 +724,9 @@ impl Model {
         if let View::Playlist {
             id: current, load, ..
         } = &mut self.view
+            && current == &id
         {
-            if current == &id {
-                *load = Load::Loading;
-            }
+            *load = Load::Loading;
         }
         cx.notify();
         let source = self.source.clone();
@@ -827,16 +963,18 @@ impl Model {
     }
 
     /// Plays `tracks[index]` and keeps the rest of the list as the queue.
-    pub fn play_list(&mut self, mut tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
+    pub fn play_list(&mut self, tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
         if tracks.is_empty() {
             return;
         }
         let index = index.min(tracks.len() - 1);
-        let rest = tracks.split_off(index + 1);
         let current = tracks[index].clone();
         self.history.clear();
+        self.queue = tracks[index + 1..].to_vec();
         self.seed_queue = tracks;
-        self.queue = rest;
+        self.cleared_queue = None;
+        // A radio still on its way belongs to the song before this list.
+        self.queue_generation += 1;
         self.start_track(current, cx);
     }
 
@@ -861,17 +999,41 @@ impl Model {
         self.random_state >> 17
     }
 
+    /// Starts a song somebody chose (or the end of the one before moved on to).
     fn start_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        self.start_track_at(track, None, cx);
+    }
+
+    fn start_track_at(&mut self, track: Track, resume: Option<Duration>, cx: &mut Context<Self>) {
+        self.failed_streak = 0;
+        self.begin_track(track, resume, cx);
+    }
+
+    /// Shows `track`, silences the song before and asks for the new stream. `resume` is where in
+    /// the song to start (a restored session).
+    fn begin_track(&mut self, track: Track, resume: Option<Duration>, cx: &mut Context<Self>) {
         log::info!("play {} «{}» — {}", track.id, track.title, track.artist);
         self.show_track(track.clone(), cx);
-        let generation = self.playback_generation;
+        // The song before must not go on sounding while the new stream resolves, and what the
+        // engine still has to say about it (an `Ended`) must not skip this one.
+        self.audio.stop();
+        let _ = self.audio.poll_events();
         self.playing = true;
         self.loading_audio = true;
+        self.resolving = true;
+        if let Some(position) = resume {
+            self.clock.update(cx, |clock, cx| {
+                clock.position = position.as_secs_f32();
+                cx.notify();
+            });
+        }
+        self.session_dirty = true;
         cx.notify();
 
         if !self.audio.available() {
             self.playing = false;
             self.loading_audio = false;
+            self.resolving = false;
             let reason = self
                 .audio
                 .error()
@@ -881,7 +1043,13 @@ impl Model {
             self.say(format!("Sin sonido: {reason}"), cx);
             return;
         }
+        self.resolve_stream(track, resume, cx);
+    }
 
+    /// Asks the source for the stream of `track` and loads it, unless the user moved on to
+    /// another song meanwhile (the generation tells).
+    fn resolve_stream(&mut self, track: Track, resume: Option<Duration>, cx: &mut Context<Self>) {
+        let generation = self.playback_generation;
         let source = self.source.clone();
         let id = track.id.clone();
         cx.spawn(async move |this, cx| {
@@ -904,13 +1072,11 @@ impl Model {
                 if model.playback_generation != generation {
                     return;
                 }
+                model.resolving = false;
                 model.loading_audio = false;
                 match stream {
-                    Ok(info) => model.load_stream(info, cx),
-                    Err(err) => {
-                        model.playing = false;
-                        model.say(format!("No se pudo reproducir: {err}"), cx);
-                    }
+                    Ok(info) => model.load_stream(info, resume, cx),
+                    Err(err) => model.skip_failed_track(&err, cx),
                 }
                 cx.notify();
             })
@@ -920,9 +1086,11 @@ impl Model {
     }
 
     /// Makes `track` the current one — title, clock, theme seed and lyrics — without any sound.
-    /// It also cancels whatever the engine was loading for the previous song.
+    /// It also cancels whatever was being resolved for the previous song.
     fn show_track(&mut self, track: Track, cx: &mut Context<Self>) {
         self.playback_generation += 1;
+        self.expired_retries = 0;
+        self.restored_position = None;
         self.current = Some(track.clone());
         self.audio_ready = false;
         self.clock.update(cx, |clock, cx| {
@@ -930,9 +1098,16 @@ impl Model {
             clock.duration = track.secs();
             cx.notify();
         });
-        self.seed = self.seed_for(&track, cx);
-        self.apply_theme(cx);
-        self.load_lyrics(cx);
+        // The theme waits for the cover: a colour made up from the title now and the real one a
+        // moment later would be two transitions for one song. Without art there is nothing to
+        // wait for.
+        if let Some(seed) = self.instant_seed(&track, cx)
+            && seed != self.seed
+        {
+            self.seed = seed;
+            self.apply_theme(cx);
+        }
+        self.reset_lyrics(&track);
         cx.notify();
     }
 
@@ -952,12 +1127,18 @@ impl Model {
         self.refresh_queue(cx);
     }
 
-    fn load_stream(&mut self, info: StreamInfo, cx: &mut Context<Self>) {
-        if self.audio.load(&info) {
+    fn load_stream(&mut self, info: StreamInfo, resume: Option<Duration>, cx: &mut Context<Self>) {
+        // What the engine said since the song before was silenced is not about this one.
+        let _ = self.audio.poll_events();
+        if self.audio.load_at(&info, resume.unwrap_or_default()) {
             self.audio_ready = true;
             self.audio.set_volume(self.volume / 100.);
-            self.audio.play();
-            self.playing = true;
+            // Paused while the stream was resolving: the song loads, but waits.
+            if self.playing {
+                self.audio.play();
+            } else {
+                self.audio.pause();
+            }
         } else {
             self.playing = false;
             let reason = self
@@ -967,6 +1148,75 @@ impl Model {
                 .to_string();
             log::error!("audio engine refused the stream: {reason}");
             self.say(format!("Sin sonido: {reason}"), cx);
+        }
+    }
+
+    /// The current song cannot play. Instead of staying stuck on it the app moves to the next
+    /// one and says so; after [`MAX_FAILED_SKIPS`] in a row it stops and tells why.
+    fn skip_failed_track(&mut self, reason: &str, cx: &mut Context<Self>) {
+        self.playing = false;
+        self.loading_audio = false;
+        self.resolving = false;
+        self.audio_ready = false;
+        let title = self
+            .current
+            .as_ref()
+            .map_or_else(String::new, |track| track.title.clone());
+        let why = crate::source::friendly(reason).unwrap_or("Prueba de nuevo en un momento.");
+        if !may_skip_failed(self.failed_streak) {
+            self.failed_streak = 0;
+            self.say(
+                format!("No se pudo reproducir «{title}» ni las anteriores. {why}"),
+                cx,
+            );
+            return;
+        }
+        // Repeat-one would bring the same failing song back: the skip ignores it.
+        let Some(next) = self.pick_next() else {
+            self.say(format!("No se pudo reproducir «{title}». {why}"), cx);
+            return;
+        };
+        self.failed_streak += 1;
+        self.say(
+            format!("No se pudo reproducir «{title}»; sigo con la siguiente"),
+            cx,
+        );
+        self.begin_track(next, None, cx);
+    }
+
+    /// The URL of the stream stopped working: resolve the song again and carry on from where it
+    /// was.
+    fn refresh_expired_stream(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.current.clone() else {
+            return;
+        };
+        let resume = self.audio.resume_position().unwrap_or_else(|| {
+            Duration::from_secs_f32(self.clock.read(cx).position.max(0.))
+        });
+        log::info!(
+            "stream of {} expired; asking for a new one (try {})",
+            track.id,
+            self.expired_retries + 1
+        );
+        self.expired_retries += 1;
+        self.playback_generation += 1;
+        self.resolving = true;
+        self.loading_audio = true;
+        self.playing = true;
+        self.resolve_stream(track, Some(resume), cx);
+    }
+
+    /// An error of the audio engine, and what to do about it.
+    fn audio_failed(&mut self, error: &str, cx: &mut Context<Self>) {
+        log::error!("audio engine: {error}");
+        self.loading_audio = false;
+        self.playing = false;
+        match classify_audio_error(error) {
+            AudioFailure::Expired if may_retry_expired(self.expired_retries) => {
+                self.refresh_expired_stream(cx)
+            }
+            AudioFailure::NoDevice => self.say(format!("Sin sonido: {error}"), cx),
+            _ => self.skip_failed_track(error, cx),
         }
     }
 
@@ -989,16 +1239,21 @@ impl Model {
                 let Ok(list) = list else {
                     return;
                 };
-                let current = model.current_id().map(str::to_string);
-                let queue: Vec<Track> = list
+                let current = model.current.clone();
+                let radio: Vec<Track> = list
                     .into_iter()
-                    .filter(|track| Some(&track.id) != current.as_ref())
+                    .filter(|track| Some(&track.id) != current.as_ref().map(|c| &c.id))
                     .collect();
-                if queue.is_empty() {
+                if radio.is_empty() {
                     return;
                 }
-                model.seed_queue = queue.clone();
+                // What the user queued while the radio was on its way stays in front of it.
+                let mut queue = std::mem::take(&mut model.queue);
+                let queued: Vec<String> = queue.iter().map(|track| track.id.clone()).collect();
+                queue.extend(radio.into_iter().filter(|track| !queued.contains(&track.id)));
+                model.seed_queue = current.into_iter().chain(queue.iter().cloned()).collect();
                 model.queue = queue;
+                model.session_dirty = true;
                 cx.notify();
             })
             .ok();
@@ -1017,11 +1272,19 @@ impl Model {
         if self.playing {
             self.playing = false;
             self.audio.pause();
+            self.session_dirty = true;
+            cx.notify();
+            return;
+        }
+        if self.resolving {
+            // Still asking for the stream: the song starts when it arrives.
+            self.playing = true;
             cx.notify();
             return;
         }
         if !self.audio_ready {
-            self.start_track(track, cx);
+            let resume = self.restored_position.take();
+            self.start_track_at(track, resume, cx);
             return;
         }
         let (position, duration) = {
@@ -1036,48 +1299,36 @@ impl Model {
         cx.notify();
     }
 
+    /// Takes the song that plays after the current one out of the queue (or starts the list over
+    /// with repeat-all). `None` when the list is over.
+    fn pick_next(&mut self) -> Option<Track> {
+        let random = self.next_random();
+        if let Some(track) = queue::take_next(&mut self.queue, self.shuffle, random) {
+            return Some(track);
+        }
+        if self.repeat == RepeatMode::All {
+            let random = self.next_random();
+            let (first, rest) = queue::restart_cycle(&self.seed_queue, self.shuffle, random)?;
+            self.queue = rest;
+            return Some(first);
+        }
+        None
+    }
+
     pub fn next(&mut self, cx: &mut Context<Self>) {
         if self.repeat == RepeatMode::One {
             self.restart(cx);
             return;
         }
-        let next = if self.shuffle && !self.queue.is_empty() {
-            let index = (self.next_random() as usize) % self.queue.len();
-            Some(self.queue.remove(index))
-        } else if !self.queue.is_empty() {
-            Some(self.queue.remove(0))
-        } else {
-            None
-        };
-        if let Some(track) = next {
-            if let Some(current) = self.current.clone() {
-                self.history.push(current);
-            }
-            self.start_track(track, cx);
-            return;
-        }
-        if self.repeat == RepeatMode::All {
-            let current = self.current_id().map(str::to_string);
-            let mut again: Vec<Track> = self
-                .seed_queue
-                .iter()
-                .filter(|track| Some(&track.id) != current.as_ref())
-                .cloned()
-                .collect();
-            if again.is_empty() {
-                again = self.history.clone();
-            }
-            if let Some(track) = again.first().cloned() {
-                again.remove(0);
-                self.queue = again;
+        match self.pick_next() {
+            Some(track) => {
                 if let Some(current) = self.current.clone() {
                     self.history.push(current);
                 }
                 self.start_track(track, cx);
-                return;
             }
+            None => self.stop_playback(cx),
         }
-        self.stop_playback(cx);
     }
 
     pub fn previous(&mut self, cx: &mut Context<Self>) {
@@ -1103,20 +1354,46 @@ impl Model {
         cx.notify();
     }
 
+    /// The list is over: nothing plays, and the play button starts the song again.
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
         self.playing = false;
         self.loading_audio = false;
+        // The engine forgets the song on `stop`, so `play` alone would do nothing.
+        self.audio_ready = false;
         self.audio.stop();
+        self.clock.update(cx, |clock, cx| {
+            clock.position = 0.;
+            cx.notify();
+        });
+        self.session_dirty = true;
         cx.notify();
     }
 
     pub fn seek(&mut self, seconds: f32, cx: &mut Context<Self>) {
         let seconds = seconds.max(0.);
         self.audio.seek(Duration::from_secs_f32(seconds));
+        // Nothing is loaded in the engine (a restored session, a list that ended): the next play
+        // starts where the bar was put.
+        if !self.audio_ready && !self.resolving {
+            self.restored_position = (seconds > 0.).then(|| Duration::from_secs_f32(seconds));
+        }
         self.clock.update(cx, |clock, cx| {
             clock.position = seconds;
             cx.notify();
         });
+        self.session_dirty = true;
+    }
+
+    /// Jumps `delta` seconds (the arrow keys), when a song is loaded.
+    pub fn seek_by(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if self.current.is_none() || !self.audio_ready || self.resolving {
+            return;
+        }
+        let (position, duration) = {
+            let clock = self.clock.read(cx);
+            (clock.position, clock.duration)
+        };
+        self.seek(seek_target(position, delta, duration), cx);
     }
 
     pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
@@ -1125,15 +1402,30 @@ impl Model {
         cx.notify();
     }
 
+    /// Mutes, or gives the volume back.
+    pub fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if self.volume > 0. {
+            self.premute_volume = Some(self.volume);
+            self.set_volume(0., cx);
+        } else {
+            let back = self.premute_volume.take().filter(|volume| *volume > 0.);
+            self.set_volume(back.unwrap_or(50.), cx);
+        }
+    }
+
     pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
         self.shuffle = !self.shuffle;
+        self.session_dirty = true;
         cx.notify();
     }
 
     pub fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
         self.repeat = self.repeat.next();
+        self.session_dirty = true;
         cx.notify();
     }
+
+    // ------------------------------------------------------------ the queue
 
     pub fn play_queue_item(&mut self, index: usize, cx: &mut Context<Self>) {
         if index >= self.queue.len() {
@@ -1146,13 +1438,94 @@ impl Model {
         self.start_track(track, cx);
     }
 
+    /// Takes one song out of the queue, and out of the list repeat-all starts over from.
+    pub fn remove_queue_item(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.queue.len() {
+            return;
+        }
+        let removed = self.queue.remove(index);
+        if let Some(at) = self.seed_queue.iter().position(|track| track.id == removed.id) {
+            self.seed_queue.remove(at);
+        }
+        self.queue_edited(cx);
+    }
+
+    /// Moves one song of the queue up or down one place.
+    pub fn move_queue_item(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        if queue::move_item(&mut self.queue, index, up) {
+            self.queue_edited(cx);
+        }
+    }
+
+    /// "Reproducir a continuación": the song goes first in the queue. With nothing playing it
+    /// just plays.
+    pub fn play_next(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.current.is_none() {
+            self.play_now(track, cx);
+            return;
+        }
+        let title = track.title.clone();
+        self.queue.insert(0, track);
+        self.queue_edited(cx);
+        self.say(format!("«{title}» suena a continuación"), cx);
+    }
+
+    /// "Agregar a la cola": the song goes last. With nothing playing it just plays.
+    pub fn add_to_queue(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.current.is_none() {
+            self.play_now(track, cx);
+            return;
+        }
+        let title = track.title.clone();
+        self.queue.push(track);
+        self.queue_edited(cx);
+        self.say(format!("«{title}» quedó en la cola"), cx);
+    }
+
+    /// Empties the queue and the list repeat-all would start over from, keeping them to be able
+    /// to undo it ([`Model::undo_clear_queue`]).
     pub fn clear_queue(&mut self, cx: &mut Context<Self>) {
-        self.queue.clear();
+        if self.queue.is_empty() {
+            return;
+        }
+        self.cleared_queue = Some(queue::ClearedQueue {
+            queue: std::mem::take(&mut self.queue),
+            cycle: std::mem::take(&mut self.seed_queue),
+            current_id: self.current_id().map(str::to_string),
+        });
+        self.queue_edited(cx);
+    }
+
+    /// Whether "Deshacer" still brings the queue back: not once something played or was queued.
+    pub fn can_undo_clear_queue(&self) -> bool {
+        self.cleared_queue
+            .as_ref()
+            .is_some_and(|cleared| cleared.still_applies(self.current_id(), self.queue.is_empty()))
+    }
+
+    pub fn undo_clear_queue(&mut self, cx: &mut Context<Self>) {
+        let Some(cleared) = self.cleared_queue.take() else {
+            return;
+        };
+        if !cleared.still_applies(self.current_id(), self.queue.is_empty()) {
+            self.say("La cola ya cambió: no se puede deshacer", cx);
+            cx.notify();
+            return;
+        }
+        self.queue = cleared.queue;
+        self.seed_queue = cleared.cycle;
+        self.queue_edited(cx);
+    }
+
+    /// After the queue changed by hand: the session is saved and the views redraw.
+    fn queue_edited(&mut self, cx: &mut Context<Self>) {
+        self.session_dirty = true;
         cx.notify();
     }
 
     /// Called on a timer: drains the engine's events and moves the clock.
     pub fn tick(&mut self, cx: &mut Context<Self>) {
+        self.sync_lyrics(cx);
         if !self.audio.available() {
             return;
         }
@@ -1160,14 +1533,25 @@ impl Model {
         let mut ended = false;
         let mut duration = None;
         for event in self.audio.poll_events() {
+            // While a stream resolves, what the engine says is about the song before.
+            if self.resolving {
+                continue;
+            }
             match event {
                 play_audio::Event::State(play_audio::State::Playing) => {
                     self.playing = true;
                     self.loading_audio = false;
+                    self.failed_streak = 0;
                     state_changed = true;
                 }
+                // An error arrives before the `Idle` it causes, and by then `playing` is already
+                // false: the spinner has to be put away here too.
                 play_audio::Event::State(play_audio::State::Paused)
                 | play_audio::Event::State(play_audio::State::Idle) => {
+                    if self.loading_audio {
+                        self.loading_audio = false;
+                        state_changed = true;
+                    }
                     if self.playing {
                         self.playing = false;
                         state_changed = true;
@@ -1182,20 +1566,24 @@ impl Model {
                 play_audio::Event::State(play_audio::State::Ended) => ended = true,
                 play_audio::Event::Duration(value) => duration = Some(value),
                 play_audio::Event::Error(err) => {
-                    log::error!("audio engine: {err}");
-                    self.playing = false;
+                    self.audio_failed(&err, cx);
                     state_changed = true;
-                    self.say(format!("Error de audio: {err}"), cx);
                 }
             }
         }
         if self.current.is_none() {
             return;
         }
-        let position = self.audio.position().as_secs_f32();
         let (last_position, last_duration) = {
             let clock = self.clock.read(cx);
             (clock.position, clock.duration)
+        };
+        // With no song loaded in the engine (a restored session, a list that ended) the clock
+        // keeps what it shows: the engine would say zero.
+        let position = if self.audio_ready {
+            self.audio.position().as_secs_f32()
+        } else {
+            last_position
         };
         let new_duration = duration.map_or(last_duration, |d| d.as_secs_f32());
         if (position - last_position).abs() > 0.004 || new_duration != last_duration {
@@ -1208,22 +1596,129 @@ impl Model {
         if state_changed {
             cx.notify();
         }
-        if ended {
+        if ended && !self.resolving {
             self.next(cx);
+        }
+        self.save_session_if_due(cx);
+    }
+
+    // ------------------------------------------------------------ session
+
+    /// Picks the listening session up where it was left: the song, its position, the queue,
+    /// shuffle and repeat. Nothing starts playing; the first play resumes from the position.
+    fn restore_session(&mut self, cx: &mut Context<Self>) {
+        if !self.persist_session {
+            return;
+        }
+        let Some(saved) = settings::listening() else {
+            return;
+        };
+        let Some(current) = saved.current.as_ref().map(Track::from) else {
+            return;
+        };
+        let queue: Vec<Track> = saved.queue.iter().map(Track::from).collect();
+        let duration = current.secs();
+        // A song that was about to end starts over instead of ending on the first second.
+        let position = if duration > 0. && saved.position_secs >= duration - 1. {
+            0.
+        } else {
+            saved.position_secs
+        };
+        log::info!(
+            "session restored: «{}» at {position:.0} s, {} queued",
+            current.title,
+            queue.len()
+        );
+        self.seed_queue = std::iter::once(current.clone())
+            .chain(queue.iter().cloned())
+            .collect();
+        self.queue = queue;
+        self.shuffle = saved.shuffle;
+        self.repeat = RepeatMode::from_saved(&saved.repeat);
+        self.restored_position = (position > 1.).then(|| Duration::from_secs_f32(position));
+        self.clock.update(cx, |clock, cx| {
+            clock.position = position;
+            clock.duration = duration;
+            cx.notify();
+        });
+        if let Some(seed) = self.instant_seed(&current, cx) {
+            self.seed = seed;
+        }
+        self.current = Some(current);
+    }
+
+    /// Writes the listening session to the settings file.
+    fn save_session_now(&mut self, cx: &App) {
+        if !self.persist_session {
+            return;
+        }
+        // Nothing was ever played: leave what an earlier run saved alone.
+        let Some(current) = &self.current else {
+            return;
+        };
+        let position = self.clock.read(cx).position;
+        settings::save_listening(settings::Listening {
+            current: Some(settings::SavedTrack::from(current)),
+            position_secs: position,
+            queue: self.queue.iter().map(settings::SavedTrack::from).collect(),
+            shuffle: self.shuffle,
+            repeat: self.repeat.saved_name().to_string(),
+        });
+        self.session_dirty = false;
+        self.session_saved = (Instant::now(), position);
+    }
+
+    /// Saves shortly after something changed, and every so often while a song plays.
+    fn save_session_if_due(&mut self, cx: &App) {
+        if !self.persist_session || self.current.is_none() {
+            return;
+        }
+        let elapsed = self.session_saved.0.elapsed();
+        let position = self.clock.read(cx).position;
+        let changed = self.session_dirty && elapsed >= SESSION_SAVE_DELAY;
+        let moved = self.playing
+            && (position - self.session_saved.1).abs() >= 1.
+            && elapsed >= SESSION_POSITION_EVERY;
+        if changed || moved {
+            self.save_session_now(cx);
         }
     }
 
     // ------------------------------------------------------------ lyrics
 
-    fn load_lyrics(&mut self, cx: &mut Context<Self>) {
+    /// Forgets the lyrics of the song before; the ones already fetched for `track` come back from
+    /// the cache without going to the network.
+    fn reset_lyrics(&mut self, track: &Track) {
         self.lyrics_generation += 1;
-        let generation = self.lyrics_generation;
-        let Some(track) = self.current.clone() else {
+        self.lyrics = match self.lyrics_cache.get(&lyrics_key(track)) {
+            Some(Some(lyrics)) => LyricsState::Ready(lyrics.clone()),
+            Some(None) => LyricsState::None,
+            None => LyricsState::Idle,
+        };
+    }
+
+    /// The lyrics are fetched only while somebody can read them: the "Reproduciendo" sheet is
+    /// open on its Letra tab. A failure is tried again the next time it opens.
+    fn sync_lyrics(&mut self, cx: &mut Context<Self>) {
+        let visible = self.now_open && self.now_tab == 1;
+        if visible && self.current.is_some() && matches!(self.lyrics, LyricsState::Idle) {
+            self.fetch_lyrics(cx);
+        } else if !visible && matches!(self.lyrics, LyricsState::Failed(_)) {
             self.lyrics = LyricsState::Idle;
+        }
+    }
+
+    fn fetch_lyrics(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.current.clone() else {
             return;
         };
+        self.lyrics_generation += 1;
+        let generation = self.lyrics_generation;
         self.lyrics = LyricsState::Loading;
+        cx.notify();
+        let key = lyrics_key(&track);
         cx.spawn(async move |this, cx| {
+            let title = track.title.clone();
             let result = cx
                 .background_spawn(async move {
                     let query = play_lyrics::Query {
@@ -1236,16 +1731,31 @@ impl Model {
                 })
                 .await;
             this.update(cx, |model, cx| {
+                let outcome = match result {
+                    Ok(Ok(found)) => {
+                        let found = found.map(Arc::new);
+                        model.remember_lyrics(key, found.clone());
+                        Ok(found)
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!("lyrics for «{title}» failed: {err:#}");
+                        Err(if play_lyrics::is_rate_limited(&err) {
+                            "LRCLIB está pidiendo calma ahora. Cierra la letra y ábrela de nuevo en un momento."
+                        } else {
+                            "No se pudo cargar la letra. Revisa tu conexión y ábrela de nuevo."
+                        })
+                    }
+                    Err(_) => Err("La búsqueda de letras todavía no está disponible."),
+                };
+                // The answer is kept even when the song changed meanwhile; it only shows when it
+                // is still the current one.
                 if model.lyrics_generation != generation {
                     return;
                 }
-                model.lyrics = match result {
-                    Ok(Ok(Some(lyrics))) => LyricsState::Ready(Arc::new(lyrics)),
-                    Ok(Ok(None)) => LyricsState::None,
-                    Ok(Err(err)) => LyricsState::Failed(err.to_string().into()),
-                    Err(_) => LyricsState::Failed(
-                        "la búsqueda de letras todavía no está disponible".into(),
-                    ),
+                model.lyrics = match outcome {
+                    Ok(Some(lyrics)) => LyricsState::Ready(lyrics),
+                    Ok(None) => LyricsState::None,
+                    Err(message) => LyricsState::Failed(message.into()),
                 };
                 cx.notify();
             })
@@ -1254,18 +1764,31 @@ impl Model {
         .detach();
     }
 
+    fn remember_lyrics(&mut self, key: String, lyrics: Option<Arc<play_lyrics::Lyrics>>) {
+        if self.lyrics_cache.len() >= LYRICS_CACHE_SONGS {
+            self.lyrics_cache.clear();
+        }
+        self.lyrics_cache.insert(key, lyrics);
+    }
+
     // ------------------------------------------------------------ helpers
 
-    fn seed_for(&self, track: &Track, cx: &App) -> Hsla {
+    /// The colour the theme can take for `track` right now: the cover's, once it is decoded. A
+    /// song with no art gets one made from its title; one whose cover is still on its way gets
+    /// `None`, and the theme stays as it is until the cover arrives.
+    fn instant_seed(&self, track: &Track, cx: &App) -> Option<Hsla> {
         if let Some(seed) = self.covers.read(cx).seed(track.thumbnail.as_deref()) {
-            return seed;
+            return Some(seed);
+        }
+        if track.thumbnail.is_some() {
+            return None;
         }
         let mut hash: u32 = 2166136261;
         for byte in track.title.as_bytes().iter().chain(track.artist.as_bytes()) {
             hash ^= *byte as u32;
             hash = hash.wrapping_mul(16777619);
         }
-        hsla((hash % 360) as f32 / 360., 0.4, 0.45, 1.)
+        Some(hsla((hash % 360) as f32 / 360., 0.4, 0.45, 1.))
     }
 
     /// Why there is no sound, when the engine could not start at all.
@@ -1275,25 +1798,6 @@ impl Model {
 
     pub fn source_name(&self) -> &'static str {
         self.source.name()
-    }
-}
-
-/// "Song · Artist · Album" lines and durations, shared by the views.
-///
-/// The page writes hours and minutes now ([`length_text`]); this stays for a view that only
-/// wants whole minutes.
-#[allow(dead_code)]
-pub fn track_count_text(count: usize, total: Duration) -> String {
-    let songs = match count {
-        0 => "sin canciones".to_string(),
-        1 => "1 canción".to_string(),
-        n => format!("{n} canciones"),
-    };
-    let minutes = total.as_secs() / 60;
-    if minutes == 0 {
-        songs
-    } else {
-        format!("{songs} · {minutes} min")
     }
 }
 
@@ -1376,5 +1880,85 @@ mod tests {
         assert_eq!(RepeatMode::Off.next(), RepeatMode::All);
         assert_eq!(RepeatMode::All.next(), RepeatMode::One);
         assert_eq!(RepeatMode::One.next(), RepeatMode::Off);
+    }
+
+    #[test]
+    fn repeat_round_trips_through_the_settings_file() {
+        for mode in [RepeatMode::Off, RepeatMode::All, RepeatMode::One] {
+            assert_eq!(RepeatMode::from_saved(mode.saved_name()), mode);
+        }
+        assert_eq!(RepeatMode::from_saved("whatever"), RepeatMode::Off);
+        assert_eq!(RepeatMode::from_saved(""), RepeatMode::Off);
+    }
+
+    #[test]
+    fn engine_errors_are_told_apart() {
+        assert_eq!(
+            classify_audio_error(play_audio::SOURCE_EXPIRED_MESSAGE),
+            AudioFailure::Expired
+        );
+        assert_eq!(
+            classify_audio_error(&format!("fallo: {}", play_audio::SOURCE_EXPIRED_MESSAGE)),
+            AudioFailure::Expired
+        );
+        assert_eq!(
+            classify_audio_error(
+                "no hay salida de audio disponible (x); se vuelve a intentar cada 2 s"
+            ),
+            AudioFailure::NoDevice
+        );
+        assert_eq!(
+            classify_audio_error("la carga se tardó demasiado: no llegó el audio a tiempo"),
+            AudioFailure::Other
+        );
+    }
+
+    #[test]
+    fn an_expired_stream_is_retried_twice_per_song() {
+        assert!(may_retry_expired(0));
+        assert!(may_retry_expired(1));
+        assert!(!may_retry_expired(2));
+    }
+
+    #[test]
+    fn skipping_failed_songs_stops_after_five_in_a_row() {
+        assert!((0..5).all(may_skip_failed));
+        assert!(!may_skip_failed(5));
+        assert!(!may_skip_failed(6));
+    }
+
+    #[test]
+    fn arrow_jumps_stay_inside_the_song() {
+        assert_eq!(seek_target(30., 5., 200.), 35.);
+        assert_eq!(seek_target(30., -5., 200.), 25.);
+        assert_eq!(seek_target(2., -5., 200.), 0.);
+        // Not on the very last instant, which would only end the song.
+        assert_eq!(seek_target(198., 5., 200.), 199.5);
+        // Unknown length: no upper limit.
+        assert_eq!(seek_target(10., 5., 0.), 15.);
+    }
+
+    #[test]
+    fn a_playlist_is_the_same_with_or_without_the_browse_prefix() {
+        assert!(same_playlist("PLabc", "PLabc"));
+        assert!(same_playlist("VLPLabc", "PLabc"));
+        assert!(same_playlist("PLabc", "VLPLabc"));
+        assert!(!same_playlist("PLabc", "PLdef"));
+        assert!(!same_playlist("", ""));
+    }
+
+    #[test]
+    fn lyrics_are_cached_per_song_and_length() {
+        let track = Track {
+            id: "a".into(),
+            duration: Some(Duration::from_secs(200)),
+            ..Track::default()
+        };
+        let other_version = Track {
+            duration: Some(Duration::from_secs(250)),
+            ..track.clone()
+        };
+        assert_ne!(lyrics_key(&track), lyrics_key(&other_version));
+        assert_eq!(lyrics_key(&track), lyrics_key(&track.clone()));
     }
 }

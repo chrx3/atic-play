@@ -7,7 +7,7 @@ use gpui::{
     prelude::FluentBuilder as _,
 };
 use gpui_m3::{
-    Button, Icon, ListItem, SideSheet, Theme,
+    Button, Icon, IconButton, ListItem, SideSheet, Theme,
     theme::type_scale::{BODY_MEDIUM, TypeScaleExt},
 };
 
@@ -19,22 +19,71 @@ use crate::source::{Track, clock_text};
 
 pub const WIDTH: f32 = 340.;
 
+/// Removes and returns the song that plays after the current one: the first, or a random one with
+/// shuffle on. `random` is any number; it is only read when shuffling.
+pub fn take_next(queue: &mut Vec<Track>, shuffle: bool, random: u64) -> Option<Track> {
+    if queue.is_empty() {
+        return None;
+    }
+    let index = if shuffle { random as usize % queue.len() } else { 0 };
+    Some(queue.remove(index))
+}
+
+/// With repeat-all, what plays when the queue ran out: the first song of the whole list and the
+/// rest of it as the new queue. `None` when there is no list to start over.
+pub fn restart_cycle(cycle: &[Track], shuffle: bool, random: u64) -> Option<(Track, Vec<Track>)> {
+    let mut rest = cycle.to_vec();
+    let first = take_next(&mut rest, shuffle, random)?;
+    Some((first, rest))
+}
+
+/// Swaps the song at `index` with its neighbour above (`up`) or below. `false` when it is
+/// already at that end, or does not exist.
+pub fn move_item(queue: &mut [Track], index: usize, up: bool) -> bool {
+    let other = if up {
+        match index.checked_sub(1) {
+            Some(other) => other,
+            None => return false,
+        }
+    } else {
+        index + 1
+    };
+    if index >= queue.len() || other >= queue.len() {
+        return false;
+    }
+    queue.swap(index, other);
+    true
+}
+
+/// The queue as it was before "Vaciar", with what is needed to know whether bringing it back
+/// still makes sense.
+#[derive(Clone, Debug)]
+pub struct ClearedQueue {
+    pub queue: Vec<Track>,
+    pub cycle: Vec<Track>,
+    /// The song that was playing when the queue was emptied.
+    pub current_id: Option<String>,
+}
+
+impl ClearedQueue {
+    /// The queue can only come back while nothing happened since: the same song is still the
+    /// current one and nothing was queued in the meantime. Otherwise it would bring back songs
+    /// that already played, or bury what the user added after clearing.
+    pub fn still_applies(&self, current_id: Option<&str>, queue_is_empty: bool) -> bool {
+        queue_is_empty && self.current_id.as_deref() == current_id
+    }
+}
+
 pub struct QueuePanel {
     model: Entity<Model>,
     covers: Entity<CoverCache>,
-    /// The queue as it was before "Vaciar", so the mistake can be undone.
-    undo: Option<Vec<Track>>,
 }
 
 impl QueuePanel {
     pub fn new(model: Entity<Model>, covers: Entity<CoverCache>, cx: &mut Context<Self>) -> Self {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&covers, |_, _, cx| cx.notify()).detach();
-        Self {
-            model,
-            covers,
-            undo: None,
-        }
+        Self { model, covers }
     }
 
     fn cover(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
@@ -47,42 +96,19 @@ impl QueuePanel {
         });
         None
     }
-
-    /// Empties the queue, keeping a copy of it to be able to undo it.
-    fn clear(&mut self, cx: &mut Context<Self>) {
-        let queue = self.model.read(cx).queue.clone();
-        if queue.is_empty() {
-            return;
-        }
-        self.undo = Some(queue);
-        let model = self.model.clone();
-        model.update(cx, |model, cx| model.clear_queue(cx));
-        model.update(cx, |model, cx| model.say("Cola vaciada", cx));
-    }
-
-    /// Puts the queue back the way it was.
-    fn undo_clear(&mut self, cx: &mut Context<Self>) {
-        let Some(queue) = self.undo.take() else {
-            return;
-        };
-        let model = self.model.clone();
-        model.update(cx, |model, cx| {
-            model.queue = queue;
-            cx.notify();
-        });
-    }
 }
 
 impl Render for QueuePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = *Theme::of(cx);
-        let (queue, current, playing, dark) = {
+        let (queue, current, playing, dark, can_undo) = {
             let model = self.model.read(cx);
             (
                 model.queue.clone(),
                 model.current.clone(),
                 model.playing,
                 model.dark,
+                model.can_undo_clear_queue(),
             )
         };
         let total = total_duration(&queue);
@@ -109,10 +135,34 @@ impl Render for QueuePanel {
                 Some(_) => format!("{} · {}", track.artist, clock_text(track.secs())),
                 None => track.artist.clone(),
             };
+            let last = index + 1 == queue.len();
+            let item_button = |id: &'static str, glyph: &'static str, tip: &'static str, action: fn(&mut Model, usize, &mut Context<Model>)| {
+                let model = self.model.clone();
+                IconButton::new((id, index), glyph)
+                    .size(px(28.))
+                    .tooltip(tip)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        model.update(cx, |model, cx| action(model, index, cx));
+                    })
+            };
+            let controls = div()
+                .flex()
+                .items_center()
+                .child(item_button("queue-up", "up", "Subir", |model, index, cx| {
+                    model.move_queue_item(index, true, cx)
+                }).disabled(index == 0))
+                .child(item_button("queue-down", "chevron-down", "Bajar", |model, index, cx| {
+                    model.move_queue_item(index, false, cx)
+                }).disabled(last))
+                .child(item_button("queue-remove", "x", "Quitar de la cola", |model, index, cx| {
+                    model.remove_queue_item(index, cx)
+                }));
             rows = rows.child(
                 ListItem::new(("queue-row", index), track.title.clone())
                     .subtitle(label)
                     .leading(art(&track.id, image, 44., 10., dark))
+                    .trailing(controls)
                     .on_click(move |_, _, cx| {
                         model.update(cx, |model, cx| model.play_queue_item(index, cx))
                     }),
@@ -161,29 +211,105 @@ impl Render for QueuePanel {
             })
             // "Vaciar" leaves the undo next to it, so a mistake is one click away from being
             // fixed.
-            .when(self.undo.is_some(), |sheet| {
+            .when(can_undo, |sheet| {
                 sheet.action(
                     Button::new("queue-undo", "Deshacer")
                         .text()
-                        .on_click({
-                            let panel = cx.entity();
-                            move |_, _, cx| {
-                                panel.update(cx, |panel, cx| panel.undo_clear(cx));
-                            }
-                        }),
+                        .on_click(click(&self.model, |model, cx| model.undo_clear_queue(cx))),
                 )
             })
-            .when(self.undo.is_none() && !queue.is_empty(), |sheet| {
+            .when(!can_undo && !queue.is_empty(), |sheet| {
                 sheet.action(
                     Button::new("queue-clear", "Vaciar")
                         .text()
-                        .on_click({
-                            let panel = cx.entity();
-                            move |_, _, cx| {
-                                panel.update(cx, |panel, cx| panel.clear(cx));
-                            }
-                        }),
+                        .on_click(click(&self.model, |model, cx| {
+                            model.clear_queue(cx);
+                            model.say("Cola vaciada", cx);
+                        })),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn songs(ids: &[&str]) -> Vec<Track> {
+        ids.iter()
+            .map(|id| Track {
+                id: id.to_string(),
+                ..Track::default()
+            })
+            .collect()
+    }
+
+    fn ids(tracks: &[Track]) -> Vec<&str> {
+        tracks.iter().map(|track| track.id.as_str()).collect()
+    }
+
+    #[test]
+    fn next_takes_the_first_without_shuffle() {
+        let mut queue = songs(&["a", "b", "c"]);
+        assert_eq!(take_next(&mut queue, false, 99).unwrap().id, "a");
+        assert_eq!(ids(&queue), ["b", "c"]);
+    }
+
+    #[test]
+    fn next_with_shuffle_picks_by_the_random_number() {
+        let mut queue = songs(&["a", "b", "c"]);
+        assert_eq!(take_next(&mut queue, true, 4).unwrap().id, "b");
+        assert_eq!(ids(&queue), ["a", "c"]);
+    }
+
+    #[test]
+    fn next_of_an_empty_queue_is_nothing() {
+        let mut queue = Vec::new();
+        assert!(take_next(&mut queue, false, 0).is_none());
+        assert!(take_next(&mut queue, true, 7).is_none());
+    }
+
+    #[test]
+    fn repeat_all_starts_the_whole_list_over() {
+        let cycle = songs(&["a", "b", "c"]);
+        let (first, rest) = restart_cycle(&cycle, false, 0).unwrap();
+        assert_eq!(first.id, "a");
+        assert_eq!(ids(&rest), ["b", "c"]);
+        // The list itself is left alone: it can start over again.
+        assert_eq!(cycle.len(), 3);
+        assert!(restart_cycle(&[], false, 0).is_none());
+        // One song repeats itself.
+        let (only, rest) = restart_cycle(&songs(&["z"]), true, 5).unwrap();
+        assert_eq!(only.id, "z");
+        assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn songs_move_up_and_down_but_not_past_the_ends() {
+        let mut queue = songs(&["a", "b", "c"]);
+        assert!(move_item(&mut queue, 1, true));
+        assert_eq!(ids(&queue), ["b", "a", "c"]);
+        assert!(move_item(&mut queue, 1, false));
+        assert_eq!(ids(&queue), ["b", "c", "a"]);
+        assert!(!move_item(&mut queue, 0, true));
+        assert!(!move_item(&mut queue, 2, false));
+        assert!(!move_item(&mut queue, 9, true));
+        assert!(!move_item(&mut queue, 9, false));
+        assert_eq!(ids(&queue), ["b", "c", "a"]);
+    }
+
+    #[test]
+    fn a_cleared_queue_only_comes_back_while_nothing_happened() {
+        let cleared = ClearedQueue {
+            queue: songs(&["b", "c"]),
+            cycle: songs(&["a", "b", "c"]),
+            current_id: Some("a".into()),
+        };
+        assert!(cleared.still_applies(Some("a"), true));
+        // Another song is playing now: the old queue would bring back what already played.
+        assert!(!cleared.still_applies(Some("b"), true));
+        // Something was queued after clearing: it would be buried.
+        assert!(!cleared.still_applies(Some("a"), false));
+        assert!(!cleared.still_applies(None, true));
     }
 }

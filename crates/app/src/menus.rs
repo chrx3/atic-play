@@ -7,7 +7,8 @@
 use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, actions};
 
 use crate::shortcuts::{
-    FocusSearch, NextTrack, PreviousTrack, ShowShortcuts, ToggleLike, TogglePlay,
+    CycleRepeat, FocusSearch, NextTrack, PreviousTrack, SeekBack, SeekForward, ShowShortcuts,
+    ToggleLike, ToggleMute, TogglePlay, ToggleShuffle,
 };
 
 /// What the Finder and the menu bar call the app.
@@ -117,6 +118,12 @@ fn menus() -> Vec<Menu> {
                 MenuItem::action("Siguiente", NextTrack),
                 MenuItem::action("Anterior", PreviousTrack),
                 MenuItem::action("Me gusta", ToggleLike),
+                MenuItem::separator(),
+                MenuItem::action("Retroceder 5 s", SeekBack),
+                MenuItem::action("Adelantar 5 s", SeekForward),
+                MenuItem::action("Silenciar", ToggleMute),
+                MenuItem::action("Aleatorio", ToggleShuffle),
+                MenuItem::action("Repetir", CycleRepeat),
             ],
         },
         Menu {

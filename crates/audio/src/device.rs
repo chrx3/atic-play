@@ -1,9 +1,9 @@
 //! The output device: opening it, and keeping up with it.
 //!
 //! The device can go away (headphones unplugged) or change (the system default moves to another
-//! one). [`DeviceOutput`] notices both, opens the new default device and tells the engine, which
-//! carries on from the same position. With no device at all it keeps trying every couple of
-//! seconds instead of giving up.
+//! one, or the user picks another). [`DeviceOutput`] notices all of that, opens the device that
+//! should be in use and tells the engine, which carries on from the same position. With no device
+//! at all it keeps trying every couple of seconds instead of giving up.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::engine::{DeviceChange, Format, Output};
-use crate::{dsp, Shared};
+use crate::{dsp, DeviceInfo, Shared};
 
 /// How often the engine tries to open a device while it has none.
 const RETRY_EVERY: Duration = Duration::from_secs(2);
@@ -50,6 +50,45 @@ pub fn pick_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig>
             "el dispositivo de audio no ofrece una salida de 32 bits en coma flotante (y el motor la necesita)"
         )
     })
+}
+
+/// The system's output devices, with the default one marked.
+pub fn list_output_devices() -> Vec<DeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_output_device().and_then(|device| device.name().ok());
+    let Ok(devices) = host.output_devices() else { return Vec::new() };
+    devices
+        .filter_map(|device| device.name().ok())
+        .map(|name| DeviceInfo {
+            is_default: default_name.as_deref() == Some(name.as_str()),
+            id: name.clone(),
+            name,
+        })
+        .collect()
+}
+
+/// The configuration that runs a device at `rate`, from what it supports: f32 samples and at most
+/// two channels, with as many channels as `channels` if possible and otherwise stereo.
+fn config_for_rate(
+    ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+    rate: u32,
+    channels: u16,
+) -> Option<cpal::SupportedStreamConfig> {
+    let mut best: Option<cpal::SupportedStreamConfig> = None;
+    for range in ranges {
+        if range.sample_format() != cpal::SampleFormat::F32 || range.channels() > 2 {
+            continue;
+        }
+        let Some(config) = range.try_with_sample_rate(cpal::SampleRate(rate)) else { continue };
+        if config.channels() == channels {
+            return Some(config);
+        }
+        let better = best.as_ref().is_none_or(|best| config.channels() == 2 && best.channels() != 2);
+        if better {
+            best = Some(config);
+        }
+    }
+    best
 }
 
 /// Builds the output stream and the callback that feeds it.
@@ -101,14 +140,20 @@ fn build_stream(
 struct OpenDevice {
     /// Dropping it closes the stream.
     stream: cpal::Stream,
-    /// The name it had when it was opened, to tell when the system default is another one.
+    /// The name it had when it was opened, to tell when the device that should be in use is
+    /// another one.
     name: Option<String>,
+    device: cpal::Device,
+    config: cpal::SupportedStreamConfig,
 }
 
-/// The real output: a cpal stream on the default device, rebuilt when the device changes.
+/// The real output: a cpal stream on the chosen (or default) device, rebuilt when the device
+/// changes.
 pub struct DeviceOutput {
     shared: Arc<Shared>,
     open: Option<OpenDevice>,
+    /// The device the user chose, by name. `None` is the system default.
+    selected: Option<String>,
     /// Whether the engine wants sound (the stream plays) or silence (it is paused).
     playing: bool,
     /// The earliest moment to try to open a device again.
@@ -133,6 +178,7 @@ impl DeviceOutput {
         let mut output = DeviceOutput {
             shared,
             open: None,
+            selected: None,
             playing: false,
             next_try: now,
             next_check: now + CHECK_EVERY,
@@ -156,26 +202,46 @@ impl DeviceOutput {
         } else {
             let _ = stream.pause();
         }
-        self.open = Some(OpenDevice { stream, name: device.name().ok() });
+        self.open = Some(OpenDevice {
+            stream,
+            name: device.name().ok(),
+            device: device.clone(),
+            config: config.clone(),
+        });
         self.last_build = Instant::now();
         Ok(Format { rate: config.sample_rate().0, channels: config.channels() as usize })
     }
 
-    /// Opens whatever the system default output is right now.
-    fn open_default(&mut self) -> Result<Format> {
-        let device = cpal::default_host()
-            .default_output_device()
-            .context("no hay un dispositivo de salida de audio")?;
+    /// The device that should be in use: the one the user chose, or the system default when none
+    /// was chosen or the chosen one is not there.
+    fn wanted_device(&self) -> Result<cpal::Device> {
+        let host = cpal::default_host();
+        if let Some(id) = &self.selected {
+            let chosen = host
+                .output_devices()
+                .ok()
+                .and_then(|mut devices| devices.find(|device| device.name().ok().as_deref() == Some(id)));
+            match chosen {
+                Some(device) => return Ok(device),
+                None => log::warn!("the chosen output device \"{id}\" is not there: using the default"),
+            }
+        }
+        host.default_output_device().context("no hay un dispositivo de salida de audio")
+    }
+
+    /// Opens the device that should be in use right now.
+    fn open_wanted(&mut self) -> Result<Format> {
+        let device = self.wanted_device()?;
         let config = pick_config(&device)?;
         self.open_with(&device, &config)
     }
 
-    /// Whether the system default output is no longer the device in use.
-    fn default_changed(&self) -> bool {
+    /// Whether the device that should be in use is no longer the one that is.
+    fn wanted_changed(&self) -> bool {
         let Some(open) = &self.open else { return false };
-        match cpal::default_host().default_output_device() {
-            None => true,
-            Some(device) => match (device.name().ok(), &open.name) {
+        match self.wanted_device() {
+            Err(_) => true,
+            Ok(device) => match (device.name().ok(), &open.name) {
                 (Some(now), Some(before)) => now != *before,
                 _ => false,
             },
@@ -202,6 +268,49 @@ impl Output for DeviceOutput {
         }
     }
 
+    fn select_device(&mut self, id: Option<String>) {
+        if self.selected == id {
+            return;
+        }
+        self.selected = id;
+        // Close the stream now; the next `poll` opens the new device without waiting.
+        self.open = None;
+        self.next_try = Instant::now();
+    }
+
+    fn negotiate_rate(&mut self, rate: u32) -> Option<Format> {
+        let previous = self.open.take()?;
+        let wanted = previous
+            .device
+            .supported_output_configs()
+            .ok()
+            .and_then(|ranges| config_for_rate(ranges, rate, previous.config.channels()));
+        let device = previous.device.clone();
+        let old_config = previous.config.clone();
+        let Some(config) = wanted else {
+            self.open = Some(previous);
+            return None;
+        };
+        if config.sample_rate() == old_config.sample_rate() && config.channels() == old_config.channels() {
+            self.open = Some(previous);
+            return None;
+        }
+        // Close the old stream before opening the new one: some drivers allow one at a time.
+        drop(previous);
+        match self.open_with(&device, &config) {
+            Ok(format) => Some(format),
+            Err(err) => {
+                log::warn!("the device would not run at {rate} Hz ({err:#}): going back to its old rate");
+                if let Err(err) = self.open_with(&device, &old_config) {
+                    // Without a stream the next `poll` opens the device again.
+                    log::warn!("could not reopen the device: {err:#}");
+                    self.next_try = Instant::now();
+                }
+                None
+            }
+        }
+    }
+
     fn poll(&mut self) -> Option<DeviceChange> {
         let now = Instant::now();
 
@@ -213,8 +322,8 @@ impl Output for DeviceOutput {
             }
         } else if self.open.is_some() && now >= self.next_check {
             self.next_check = now + CHECK_EVERY;
-            if self.default_changed() {
-                log::info!("the default output device changed: opening the new one");
+            if self.wanted_changed() {
+                log::info!("the output device that should be in use changed: opening the new one");
                 self.open = None;
                 self.next_try = now.max(self.last_build + REBUILD_GAP);
             }
@@ -223,7 +332,7 @@ impl Output for DeviceOutput {
         if self.open.is_some() || now < self.next_try {
             return None;
         }
-        match self.open_default() {
+        match self.open_wanted() {
             Ok(format) => {
                 self.reported = false;
                 self.next_check = now + CHECK_EVERY;
@@ -238,5 +347,62 @@ impl Output for DeviceOutput {
                 Some(DeviceChange::Lost(no_device_message(&err)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cpal::{SampleFormat, SampleRate, SupportedBufferSize, SupportedStreamConfigRange};
+
+    fn range(channels: u16, min: u32, max: u32, format: SampleFormat) -> SupportedStreamConfigRange {
+        SupportedStreamConfigRange::new(
+            channels,
+            SampleRate(min),
+            SampleRate(max),
+            SupportedBufferSize::Unknown,
+            format,
+        )
+    }
+
+    #[test]
+    fn a_rate_the_device_offers_is_picked() {
+        let ranges = vec![range(2, 44_100, 96_000, SampleFormat::F32)];
+        let config = config_for_rate(ranges, 88_200, 2).expect("88.2 kHz is in range");
+        assert_eq!((config.sample_rate().0, config.channels()), (88_200, 2));
+    }
+
+    #[test]
+    fn a_rate_outside_every_range_is_refused() {
+        let ranges = vec![range(2, 44_100, 48_000, SampleFormat::F32)];
+        assert!(config_for_rate(ranges, 192_000, 2).is_none());
+    }
+
+    #[test]
+    fn only_f32_with_at_most_two_channels_will_do() {
+        let ranges = vec![
+            range(2, 44_100, 96_000, SampleFormat::I16),
+            range(6, 44_100, 96_000, SampleFormat::F32),
+        ];
+        assert!(config_for_rate(ranges, 44_100, 2).is_none());
+    }
+
+    #[test]
+    fn the_channel_count_in_use_is_kept_when_the_device_offers_it() {
+        let ranges = vec![
+            range(2, 44_100, 96_000, SampleFormat::F32),
+            range(1, 44_100, 96_000, SampleFormat::F32),
+        ];
+        assert_eq!(config_for_rate(ranges, 44_100, 1).expect("a config").channels(), 1);
+    }
+
+    #[test]
+    fn stereo_is_the_second_choice() {
+        let ranges = vec![range(1, 44_100, 48_000, SampleFormat::F32), range(2, 44_100, 48_000, SampleFormat::F32)];
+        // Mono is in use but this device only has these two: the same count wins, and with
+        // none left, stereo does.
+        assert_eq!(config_for_rate(ranges, 44_100, 2).expect("a config").channels(), 2);
+        let mono_and_stereo_only = vec![range(1, 44_100, 48_000, SampleFormat::F32), range(2, 44_100, 48_000, SampleFormat::F32)];
+        assert_eq!(config_for_rate(mono_and_stereo_only, 48_000, 1).expect("a config").channels(), 1);
     }
 }

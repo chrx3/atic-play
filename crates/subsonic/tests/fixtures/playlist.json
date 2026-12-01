@@ -1,0 +1,78 @@
+{
+ "subsonic-response": {
+  "status": "ok",
+  "version": "1.16.1",
+  "type": "navidrome",
+  "serverVersion": "0.65.0 (b2debbb3)",
+  "openSubsonic": true,
+  "playlist": {
+   "id": "1R0c15sOvVcQw6CpJ0Uzlq",
+   "name": "_PlayTest",
+   "songCount": 1,
+   "duration": 229,
+   "public": true,
+   "owner": "demo",
+   "created": "2026-11-26T11:56:31.72182363Z",
+   "changed": "2026-11-27T15:48:41.620548928Z",
+   "coverArt": "pl-1R0c15sOvVcQw6CpJ0Uzlq_2e6d923981a5c544",
+   "readonly": false,
+   "entry": [
+    {
+     "id": "1MKjV0LpRcSJTz9VPrF7DF",
+     "parent": "2cahnhu6UPen2wbYDm4CHK",
+     "isDir": false,
+     "title": "1/2 player game",
+     "album": "8-bit lagerfeuer",
+     "artist": "pornophonique",
+     "track": 6,
+     "year": 2007,
+     "coverArt": "mf-1MKjV0LpRcSJTz9VPrF7DF_1a847ab8df03e5f9",
+     "size": 7249828,
+     "contentType": "audio/mpeg",
+     "suffix": "mp3",
+     "duration": 229,
+     "bitRate": 249,
+     "path": "pornophonique/8-bit lagerfeuer/06 - 1_2 player game.mp3",
+     "playCount": 634,
+     "created": "2025-03-26T22:26:48.836558659Z",
+     "albumId": "2cahnhu6UPen2wbYDm4CHK",
+     "artistId": "24jpYAI4N8TG0cCAYyzZk5",
+     "type": "music",
+     "userRating": 3,
+     "averageRating": 3,
+     "played": "2026-11-30T19:19:46.326807944Z",
+     "bpm": 0,
+     "sortName": "1/2 player game",
+     "mediaType": "song",
+     "musicBrainzId": "",
+     "isrc": [],
+     "replayGain": {
+      "trackGain": 0,
+      "albumGain": 0,
+      "trackPeak": 1,
+      "albumPeak": 1
+     },
+     "channelCount": 2,
+     "samplingRate": 44100,
+     "bitDepth": 0,
+     "artists": [
+      {
+       "id": "24jpYAI4N8TG0cCAYyzZk5",
+       "name": "pornophonique"
+      }
+     ],
+     "displayArtist": "pornophonique",
+     "albumArtists": [
+      {
+       "id": "24jpYAI4N8TG0cCAYyzZk5",
+       "name": "pornophonique"
+      }
+     ],
+     "displayAlbumArtist": "pornophonique",
+     "displayComposer": "",
+     "explicitStatus": ""
+    }
+   ]
+  }
+ }
+}

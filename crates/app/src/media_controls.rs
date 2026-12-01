@@ -5,13 +5,14 @@
 //! panel, the lock screen and the play/pause key of a headset point at this app.
 //!
 //! The buttons arrive on a COM thread, so they only travel to the app through a channel: the
-//! shell drains it on its tick and calls the model from there. On macOS nothing is wired yet; the
-//! type stays, so the rest of the app does not care.
+//! shell drains it on its tick and calls the model from there. On macOS the same is done with
+//! `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`; elsewhere the type stays empty, so the
+//! rest of the app does not care.
 //!
 //! Nothing here starts or stops sound by itself: it only reports, and forwards presses.
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use crate::source::Track;
@@ -134,11 +135,8 @@ impl MediaControls {
     /// The buttons pressed since the last call, to be run on the UI thread.
     pub fn drain(&self) -> Vec<MediaCommand> {
         let mut commands = Vec::new();
-        loop {
-            match self.receiver.try_recv() {
-                Ok(command) => commands.push(command),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+        while let Ok(command) = self.receiver.try_recv() {
+            commands.push(command);
         }
         commands
     }

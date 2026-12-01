@@ -10,8 +10,8 @@ use gpui::{
     WindowAppearance, div, px,
 };
 use gpui_m3::{
-    Button, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, Switch, TextField,
-    Theme,
+    Button, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, Switch, TextArea,
+    TextField, Theme,
     theme::{
         type_scale::{LABEL_MEDIUM, TypeScaleExt},
     },
@@ -37,6 +37,8 @@ pub struct Dialogs {
     pub preferences: bool,
     /// The name of the playlist being created.
     pub text: Entity<TextField>,
+    /// The cookies pasted by hand in the account sheet.
+    pub cookies: Entity<TextArea>,
 }
 
 impl Dialogs {
@@ -46,6 +48,12 @@ impl Dialogs {
                 .placeholder("Nombre de la lista")
                 .label("Nueva lista")
         });
+        let cookies = cx.new(|cx| {
+            TextArea::new(cx)
+                .placeholder("Cookie: SID=…; HSID=…")
+                .min_rows(3)
+                .max_height(px(140.))
+        });
         Self {
             song: None,
             add: None,
@@ -53,6 +61,7 @@ impl Dialogs {
             about: false,
             preferences: false,
             text,
+            cookies,
         }
     }
 
@@ -145,7 +154,7 @@ fn dismiss(model: &Entity<Model>) -> impl Fn(&ClickEvent, &mut Window, &mut App)
     }
 }
 
-/// "Me gusta / Agregar a lista" for one song.
+/// "Me gusta / Agregar a lista / a la cola" for one song.
 fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let (liked, signed_in) = {
@@ -214,7 +223,40 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
                     model.play_now(track2, cx);
                 });
             })
-            .into_any_element()
+    };
+    let play_next = {
+        let entity = model.clone();
+        let track2 = track.clone();
+        ListItem::new("song-next", "Reproducir a continuación")
+            .leading(
+                Icon::new(icon("next"))
+                    .size(px(20.))
+                    .color(s.on_surface_variant),
+            )
+            .on_click(move |_, _, cx| {
+                let track2 = track2.clone();
+                entity.update(cx, |model, cx| {
+                    model.dialogs.close(cx);
+                    model.play_next(track2, cx);
+                });
+            })
+    };
+    let to_queue = {
+        let entity = model.clone();
+        let track2 = track.clone();
+        ListItem::new("song-queue", "Agregar a la cola")
+            .leading(
+                Icon::new("plus")
+                    .size(px(20.))
+                    .color(s.on_surface_variant),
+            )
+            .on_click(move |_, _, cx| {
+                let track2 = track2.clone();
+                entity.update(cx, |model, cx| {
+                    model.dialogs.close(cx);
+                    model.add_to_queue(track2, cx);
+                });
+            })
     };
 
     Dialog::new("song-menu")
@@ -237,7 +279,9 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
                 .p(px(4.))
                 .child(like)
                 .child(add)
-                .child(play),
+                .child(play)
+                .child(play_next)
+                .child(to_queue),
         )
         .action(
             Button::new("song-close", "Cerrar").on_click(dismiss(model)),
@@ -283,7 +327,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
             );
         }
         Load::Ready(lists) => {
-            for (index, playlist) in lists.iter().take(12).enumerate() {
+            for (index, playlist) in lists.iter().enumerate() {
                 let entity = model.clone();
                 let (playlist_id, title) = (playlist.id.clone(), playlist.title.clone());
                 let track = track.clone();
@@ -332,7 +376,14 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
                 .text_color(s.on_surface_variant)
                 .child(format!("«{}» — {}", track.title, track.artist)),
         )
-        .child(rows)
+        // Every list of the account, scrolling when they do not fit.
+        .child(
+            div()
+                .id("add-to-playlist-scroll")
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .child(rows),
+        )
         .child(
             div()
                 .flex()

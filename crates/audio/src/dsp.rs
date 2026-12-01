@@ -25,10 +25,38 @@ pub fn db_to_gain(db: f32) -> f32 {
 /// The linear gain volume normalization applies for a track that asks for `db`, never above
 /// [`MAX_NORMALIZATION_GAIN_DB`].
 pub fn normalization_gain(db: f32) -> f32 {
+    normalization_gain_capped(db, MAX_NORMALIZATION_GAIN_DB)
+}
+
+fn normalization_gain_capped(db: f32, max_db: f32) -> f32 {
     if !db.is_finite() {
         return 1.0;
     }
-    db_to_gain(db.min(MAX_NORMALIZATION_GAIN_DB))
+    db_to_gain(db.min(max_db))
+}
+
+/// The linear gain of a track, from its ReplayGain-style values: `db` is the gain the tags ask
+/// for and `peak` the highest sample of the track (1.0 is full scale).
+///
+/// The gain is [`normalization_gain`] (so never above 0 dB), limited so that `peak * gain` stays
+/// at or under full scale: the gain is never more than `1 / peak`. A missing peak counts as 1.0
+/// (no limit beyond the cap); a peak that makes no sense (zero, negative, NaN, infinite) counts as
+/// missing. Masters whose peak is above 1.0 (inter-sample overs) are turned down to fit.
+pub fn track_gain(db: f32, peak: Option<f32>) -> f32 {
+    limit_by_peak(normalization_gain(db), peak)
+}
+
+/// Keeps `gain` from pushing `peak` past full scale. With a peak under 1.0 the limit is above 1.0
+/// and only matters when a boost is allowed.
+fn limit_by_peak(gain: f32, peak: Option<f32>) -> f32 {
+    let peak = peak.filter(|peak| peak.is_finite() && *peak > 0.0).unwrap_or(1.0);
+    gain.min(1.0 / peak)
+}
+
+/// [`track_gain`] with the cap given, so the boost case can be tested whatever the constant says.
+#[cfg(test)]
+fn track_gain_capped(db: f32, peak: Option<f32>, max_db: f32) -> f32 {
+    limit_by_peak(normalization_gain_capped(db, max_db), peak)
 }
 
 /// A soft limiter for one sample: it leaves the signal alone up to [`LIMITER_KNEE`] and then bends
@@ -207,6 +235,48 @@ mod tests {
         assert_eq!(normalization_gain(f32::NAN), 1.0);
         assert_eq!(normalization_gain(f32::NEG_INFINITY), 1.0);
         assert_eq!(normalization_gain(-80.0), 0.0);
+    }
+
+    #[test]
+    fn the_peak_limits_the_gain() {
+        // No peak: the same as plain normalization.
+        assert_eq!(track_gain(0.0, None), 1.0);
+        assert!((track_gain(-6.0, None) - 0.501_187).abs() < 1e-5);
+        // A peak at or under full scale does not touch an attenuation.
+        assert!((track_gain(-6.0, Some(0.9)) - 0.501_187).abs() < 1e-5);
+        assert_eq!(track_gain(0.0, Some(1.0)), 1.0);
+        // A peak above full scale (inter-sample overs) is turned down to fit.
+        assert!((track_gain(0.0, Some(2.0)) - 0.5).abs() < 1e-6);
+        assert!((track_gain(0.0, Some(1.25)) - 0.8).abs() < 1e-6);
+        // Where the tags already turn it down enough, the tags win.
+        assert!((track_gain(-12.0, Some(2.0)) - db_to_gain(-12.0)).abs() < 1e-6);
+        // The cap still holds: no boost, even with a small peak.
+        assert_eq!(track_gain(6.0, Some(0.25)), 1.0);
+    }
+
+    #[test]
+    fn nonsense_peaks_count_as_missing() {
+        for peak in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(track_gain(0.0, Some(peak)), 1.0, "{peak}");
+            assert!((track_gain(-6.0, Some(peak)) - 0.501_187).abs() < 1e-5, "{peak}");
+        }
+        assert_eq!(track_gain(f32::NAN, Some(2.0)), 0.5);
+    }
+
+    /// If the cap is ever raised, a boost may not clip the loudest sample of the track.
+    #[test]
+    fn a_boost_never_pushes_the_peak_past_full_scale() {
+        // +6 dB is x1.995; the peak 0.5 leaves room for x2, so the whole boost goes through.
+        let boosted = track_gain_capped(6.0, Some(0.5), 12.0);
+        assert!((boosted - db_to_gain(6.0)).abs() < 1e-6);
+        // The peak 0.8 only leaves room for x1.25.
+        let limited = track_gain_capped(6.0, Some(0.8), 12.0);
+        assert!((limited - 1.25).abs() < 1e-6);
+        assert!(limited * 0.8 <= 1.0 + 1e-6);
+        // Without a peak the boost is limited by the assumed full scale.
+        assert_eq!(track_gain_capped(6.0, None, 12.0), 1.0);
+        // And the cap applies first.
+        assert!((track_gain_capped(6.0, Some(0.1), 3.0) - db_to_gain(3.0)).abs() < 1e-6);
     }
 
     #[test]
