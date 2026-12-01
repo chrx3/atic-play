@@ -1,0 +1,34 @@
+{
+  "responseHeader": {
+    "status": 0,
+    "QTime": 120,
+    "params": {
+      "query": "(mediatype:audio OR mediatype:etree)",
+      "rows": 2
+    }
+  },
+  "response": {
+    "numFound": 332383,
+    "start": 0,
+    "docs": [
+      {
+        "identifier": "japanese-polydor-box",
+        "title": "Shosabura Matsushima, Ayatsuri Sanbaso. Polydor 78 box set",
+        "creator": "Shosabura Matsushima",
+        "downloads": "5123"
+      },
+      {
+        "identifier": "polka-king-brothers",
+        "title": "Polka King Brothers live in Binghamton",
+        "creator": "King Brothers",
+        "downloads": "87",
+        "licenseurl": "http://creativecommons.org/licenses/by-nc-nd/3.0/"
+      },
+      {
+        "identifier": "no-creator-item",
+        "title": "Untitled field recording",
+        "downloads": "3"
+      }
+    ]
+  }
+}

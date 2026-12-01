@@ -1,0 +1,78 @@
+{
+  "metadata": {
+    "identifier": "japanese-polydor-box",
+    "title": "Shosabura Matsushima, Ayatsuri Sanbaso. Polydor 78 box set",
+    "creator": "Shosabura Matsushima",
+    "mediatype": "audio",
+    "collection": ["78rpm", "audio_music"]
+  },
+  "files": [
+    {
+      "name": "Polydor_1342-A.flac",
+      "format": "Flac",
+      "size": "10513718",
+      "length": "195.86",
+      "source": "original"
+    },
+    {
+      "name": "Polydor_1342-A.mp3",
+      "format": "VBR MP3",
+      "size": "3392597",
+      "length": "195.89",
+      "bitrate": "134",
+      "title": "Ayatsuri Sanbasou part 3",
+      "track": "03",
+      "artist": "Shosaburo Matsushima",
+      "source": "derivative"
+    },
+    {
+      "name": "Polydor_1342-A.wav",
+      "format": "WAVE",
+      "size": "34550790",
+      "length": "195.86",
+      "title": "Ayatsuri Sanbasou part 3",
+      "track": "03",
+      "artist": "Shosaburo Matsushima",
+      "source": "original"
+    },
+    {
+      "name": "Polydor_1342-A_64kb.mp3",
+      "format": "MP3",
+      "size": "1568000",
+      "length": "195.86",
+      "source": "derivative"
+    },
+    {
+      "name": "Polydor_1342-A.png",
+      "format": "PNG",
+      "size": "29635"
+    },
+    {
+      "name": "Polydor_1342-B.flac",
+      "format": "Flac",
+      "size": "10435495",
+      "length": "185.81",
+      "source": "original"
+    },
+    {
+      "name": "Polydor_1342-B.mp3",
+      "format": "VBR MP3",
+      "size": "3254006",
+      "length": "185.84",
+      "bitrate": "135",
+      "title": "Ayatsuri Sanbasou part 4",
+      "track": "04",
+      "source": "derivative"
+    },
+    {
+      "name": "japanese-polydor-box_archive.torrent",
+      "format": "Archive BitTorrent",
+      "size": "1429"
+    },
+    {
+      "name": "__ia_thumb.jpg",
+      "format": "Item Tile",
+      "size": "17813"
+    }
+  ]
+}
