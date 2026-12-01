@@ -30,6 +30,10 @@ const NETWORK_BACKOFF: Duration = Duration::from_millis(500);
 /// A pause between two requests, as the API docs ask for.
 const REQUEST_DELAY: Duration = Duration::from_millis(200);
 
+/// The most we buffer from one LRCLIB answer. Lyrics are kilobytes; this only stops a
+/// runaway response from eating the memory.
+const MAX_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
 /// How far a record can be from our song and still be a good match, in seconds.
 const DURATION_TOLERANCE_SECS: f64 = 5.0;
 
@@ -194,7 +198,12 @@ impl Client {
             .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .and_then(|value| parse_retry_after(value, SystemTime::now()));
-        let body = response.body_mut().read_to_string().map_err(failure)?;
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_BODY_BYTES)
+            .read_to_string()
+            .map_err(failure)?;
         Ok(Reply {
             status,
             retry_after,
@@ -421,8 +430,14 @@ fn lookup(
     delay: Duration,
 ) -> Result<Option<Lyrics>, Error> {
     // 1. The exact match: title, artist, album and duration. A record without any words is not
-    // the end of the road: the search may know a better one.
-    if let Some(record) = source.get(title, artist, album, query.duration)?
+    // the end of the road: the search may know a better one. Neither is a record from another
+    // version of the song: like the fuzzy match below, the exact one must be within the
+    // duration tolerance when our duration is known.
+    let exact = source.get(title, artist, album, query.duration)?;
+    let close_enough = query.duration.is_none_or(|ours| {
+        exact.as_ref().is_none_or(|record| record.distance_secs(Some(ours)) <= DURATION_TOLERANCE_SECS)
+    });
+    if close_enough && let Some(record) = exact
         && let Some(lyrics) = record.lyrics()
     {
         return Ok(Some(lyrics));
@@ -658,6 +673,43 @@ mod tests {
     }
 
     #[test]
+    fn a_get_from_another_version_falls_through_to_the_search() {
+        let source = FakeSource::default();
+        // The exact match is a minute longer: another version, so the search still runs.
+        source
+            .get_answers
+            .borrow_mut()
+            .push(Some(record_with(Some(SYNCED_LRC), None, 260.0)));
+        source
+            .search_answers
+            .borrow_mut()
+            .push(vec![record_with(Some(SYNCED_LRC), None, 201.0)]);
+
+        let lyrics = fetch_from(&source, &query("Artist", 200), Duration::ZERO).unwrap();
+        assert!(matches!(lyrics, Some(Lyrics::Synced(_))));
+        assert_eq!(*source.calls.borrow(), vec!["get:Artist", "search:Artist"]);
+    }
+
+    #[test]
+    fn a_distant_get_is_accepted_when_the_duration_is_unknown() {
+        let source = FakeSource::default();
+        source
+            .get_answers
+            .borrow_mut()
+            .push(Some(record_with(None, Some("words"), 260.0)));
+        let no_duration = Query {
+            title: "Song",
+            artist: "Artist",
+            album: None,
+            duration: None,
+        };
+
+        let lyrics = fetch_from(&source, &no_duration, Duration::ZERO).unwrap();
+        assert_eq!(lyrics, Some(Lyrics::Plain("words".to_string())));
+        assert_eq!(*source.calls.borrow(), vec!["get:Artist"]);
+    }
+
+    #[test]
     fn it_asks_with_the_whole_artist_first_and_then_the_first_one() {
         let source = FakeSource::default();
         // Whole name: nothing. First artist: found.
@@ -819,6 +871,16 @@ mod tests {
         let client = Client::with_base_url(&url);
         let error = client.get("S", "A", None, None).unwrap_err();
         assert!(matches!(error, Error::Api { status: 429, .. }));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_runaway_answer_is_rejected_instead_of_filling_the_memory() {
+        let big: &'static str = Box::leak("x".repeat(5 * 1024 * 1024).into_boxed_str());
+        let (url, server) = serve(vec![Script::Reply(200, "", big)]);
+        let client = Client::with_base_url(&url);
+        let error = client.get("S", "A", None, None).unwrap_err();
+        assert!(matches!(error, Error::Network(_)), "got {error:?}");
         server.join().unwrap();
     }
 }
