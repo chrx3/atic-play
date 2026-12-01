@@ -93,6 +93,11 @@ impl ResolveCache {
         Self { matches: Mutex::new(matches), streams: Mutex::default() }
     }
 
+    /// Forgets the cached streams of one song (see [`StreamCache::forget`]).
+    pub fn forget_stream(&self, provider: &str, native_id: &str) -> usize {
+        self.streams().forget(provider, native_id)
+    }
+
     /// A copy of the matches, to save them.
     pub fn matches_snapshot(&self) -> MatchCache {
         self.matches().clone()
@@ -739,6 +744,25 @@ mod tests {
         setup.get("casa").heal("search");
         setup.get("casa").heal("isrc");
         assert!(setup.resolve(&song, &prefs, &cache).is_ok());
+    }
+
+    #[test]
+    fn a_forgotten_stream_is_asked_for_again() {
+        let setup = Setup::new(vec![
+            FakeProvider::new("ytm", full_caps())
+                .with_tracks(vec![yellow("v1")])
+                .with_stream_ttl(Duration::from_secs(3600)),
+        ]);
+        let cache = ResolveCache::new();
+        let song = yellow("ytm:v1");
+        setup.resolve(&song, &Prefs::default(), &cache).unwrap();
+        setup.resolve(&song, &Prefs::default(), &cache).unwrap();
+        assert_eq!(setup.get("ytm").calls_starting_with("stream").len(), 1);
+
+        // The player found the url dead although it had not expired yet.
+        assert_eq!(cache.forget_stream("ytm", "v1"), 1);
+        setup.resolve(&song, &Prefs::default(), &cache).unwrap();
+        assert_eq!(setup.get("ytm").calls_starting_with("stream").len(), 2);
     }
 
     #[test]

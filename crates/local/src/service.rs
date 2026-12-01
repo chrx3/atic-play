@@ -302,8 +302,7 @@ fn gain_db(tags: &Tags, mode: GainMode) -> f32 {
     gain.unwrap_or(0.).clamp(-30., 30.)
 }
 
-/// What the file really is. PCM in AIFF is reported as [`Codec::Wav`]: `play_provider` has no
-/// AIFF codec, and what matters to the quality tiers is that it is uncompressed PCM.
+/// What the file really is. PCM is [`Codec::Aiff`] or [`Codec::Wav`] depending on the container.
 fn stream_format(audio: &AudioInfo) -> StreamFormat {
     let codec = match audio.codec.as_str() {
         "flac" => Codec::Flac,
@@ -312,6 +311,7 @@ fn stream_format(audio: &AudioInfo) -> StreamFormat {
         "mp3" => Codec::Mp3,
         "vorbis" => Codec::Vorbis,
         "opus" => Codec::Opus,
+        "pcm" if audio.container == "aiff" => Codec::Aiff,
         "pcm" => Codec::Wav,
         other => Codec::Other(other.trim_start_matches("other:").to_string()),
     };
@@ -355,5 +355,36 @@ fn shuffle(items: &mut [usize]) {
         state ^= state >> 7;
         state ^= state << 17;
         items.swap(i, (state % (i as u64 + 1)) as usize);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pcm(container: &str) -> AudioInfo {
+        AudioInfo {
+            codec: "pcm".into(),
+            container: container.into(),
+            sample_rate: Some(44_100),
+            bits_per_sample: Some(16),
+            ..AudioInfo::default()
+        }
+    }
+
+    #[test]
+    fn aiff_pcm_is_reported_as_aiff_and_keeps_its_mime() {
+        let audio = pcm("aiff");
+        let format = stream_format(&audio);
+        assert_eq!(format.codec, Codec::Aiff);
+        assert_eq!(format.bit_depth, Some(16));
+        assert_eq!(mime_of(&audio).as_deref(), Some("audio/aiff"));
+    }
+
+    #[test]
+    fn wav_pcm_stays_wav() {
+        let audio = pcm("wav");
+        assert_eq!(stream_format(&audio).codec, Codec::Wav);
+        assert_eq!(mime_of(&audio).as_deref(), Some("audio/wav"));
     }
 }

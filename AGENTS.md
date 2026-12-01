@@ -11,7 +11,11 @@ Atic Play es un reproductor de música de escritorio en Rust puro, con
 | `crates/ytmusic` (`play-ytmusic`) | Cliente propio de YouTube Music: búsqueda, inicio, álbum, artista, playlist, cola, URL de audio |
 | `crates/audio` (`play-audio`) | Motor de audio: descarga por rangos HTTP, decodifica (symphonia) y suena (cpal) |
 | `crates/lyrics` (`play-lyrics`) | Letras sincronizadas desde LRCLIB y parser LRC |
-| `crates/app` (`atic-play`) | La app GPUI |
+| `crates/account` (`play-account`) | Sesión de Google (llavero o archivo privado) y la ventana de login `atic-play-login` |
+| `crates/provider` (`play-provider`) | El contrato de proveedor de música (`Provider`), el `Hub` con ids compuestos `proveedor:id`, la resolución diferida de audio (`resolve`), emparejamiento entre proveedores, calidad y preferencias |
+| `crates/subsonic` (`play-subsonic`) | Proveedor Subsonic / OpenSubsonic (Navidrome, Airsonic) |
+| `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas y suena desde el disco |
+| `crates/app` (`atic-play`) | La app GPUI. Habla con un `Hub` de proveedores (`src/providers/`: YouTube Music `ytm` y el catálogo de prueba `fake`) |
 
 La API pública de cada `lib.rs` es el contrato entre crates: no cambies nombres
 ni campos sin avisar en tu informe final.

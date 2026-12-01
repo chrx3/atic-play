@@ -15,7 +15,8 @@ use crate::covers::CoverCache;
 use crate::icons::icon;
 use crate::model::{Model, click, total_duration};
 use crate::page::art;
-use crate::source::{Track, clock_text};
+use crate::model::clock_text;
+use play_provider::Track;
 
 pub const WIDTH: f32 = 340.;
 

@@ -8,6 +8,14 @@ use std::time::Duration;
 
 use crate::quality::StreamFormat;
 
+/// The signed-in account of a provider, as the UI shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountInfo {
+    pub name: String,
+    pub handle: Option<String>,
+    pub photo: Option<String>,
+}
+
 /// One song the app can play.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Track {

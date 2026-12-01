@@ -38,6 +38,6 @@ pub use quality::{Codec, Quality, StreamFormat, StreamRequest};
 pub use resolve::{Candidate, ResolveCache, Resolved, plan, resolve};
 pub use stream::{StreamInfo, StreamLocation};
 pub use types::{
-    AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, Card, PlaylistCard, SearchResults, Shelf,
+    AccountInfo, AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, Card, PlaylistCard, SearchResults, Shelf,
     Track,
 };

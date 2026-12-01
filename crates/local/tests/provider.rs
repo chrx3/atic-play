@@ -108,7 +108,7 @@ fn every_format_maps_to_the_provider_codec_and_a_mime() {
         ("tagged.ogg", Codec::Vorbis, "audio/ogg"),
         ("tagged.opus", Codec::Opus, "audio/ogg; codecs=opus"),
         ("tagged.wav", Codec::Wav, "audio/wav"),
-        ("tagged.aiff", Codec::Wav, "audio/aiff"),
+        ("tagged.aiff", Codec::Aiff, "audio/aiff"),
     ];
     for (name, _, _) in &cases {
         copy_fixture(name, &music.join(name));

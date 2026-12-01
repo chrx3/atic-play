@@ -4,22 +4,24 @@
 //! themselves. Everything slow happens in a spawned task that comes back with `this.update`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity, Hsla, SharedString, hsla};
 use gpui_m3::{TextFieldEvent,Scheme, SchemeVariant, animate_scheme};
+use play_provider::{
+    AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, Card, Hub, MatchKind, PlaylistCard, Prefs,
+    ProviderError, ResolveCache, Resolved, SearchResults, Shelf, StreamFormat, StreamInfo, Track, ids,
+};
 
 use crate::audio::Engine;
 use crate::covers::CoverCache;
 use crate::dev;
+use crate::providers;
 use crate::queue;
 use crate::settings;
-use crate::source::{
-    AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, Card, MusicSource, PlaylistCard,
-    SearchResults, Shelf, StreamInfo, Track,
-};
 
 /// Playback position, apart from [`Model`] so its ticks redraw only the progress bars.
 #[derive(Default)]
@@ -34,7 +36,39 @@ pub enum Load<T> {
     Idle,
     Loading,
     Ready(T),
-    Failed(SharedString),
+    Failed(LoadError),
+}
+
+/// Why a load failed. It keeps the error itself, so the app asks what it is (`is_signed_out`)
+/// instead of reading its text, and the views get the sentence from [`providers::friendly`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadError(ProviderError);
+
+impl From<ProviderError> for LoadError {
+    fn from(error: ProviderError) -> Self {
+        Self(error)
+    }
+}
+
+impl LoadError {
+    /// The session is gone: the app goes back to the anonymous client and offers the login.
+    pub fn is_signed_out(&self) -> bool {
+        self.0.is_signed_out()
+    }
+
+    /// The sentence for the reader, when the app can explain the error.
+    pub fn friendly(&self) -> Option<String> {
+        providers::friendly(&self.0)
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.friendly() {
+            Some(text) => f.write_str(&text),
+            None => write!(f, "{}", self.0),
+        }
+    }
 }
 
 impl<T> Load<T> {
@@ -203,16 +237,69 @@ pub fn seek_target(position: f32, delta: f32, duration: f32) -> f32 {
 }
 
 /// Whether two playlist ids are the same list. The page and the library write the id with or
-/// without the `VL` prefix YouTube puts in front of browse ids.
+/// without the `VL` prefix YouTube puts in front of browse ids (after the provider's own
+/// prefix, when the id is composite). Lists of different providers are never the same.
 pub fn same_playlist(a: &str, b: &str) -> bool {
-    let bare = |id: &str| id.strip_prefix("VL").unwrap_or(id).to_string();
-    !a.is_empty() && bare(a) == bare(b)
+    let split = |id: &'_ str| match ids::split(id) {
+        Some((owner, native)) => (Some(owner.to_string()), native.to_string()),
+        None => (None, id.to_string()),
+    };
+    let bare = |native: String| native.strip_prefix("VL").map_or(native.clone(), str::to_string);
+    let ((owner_a, native_a), (owner_b, native_b)) = (split(a), split(b));
+    !native_a.is_empty() && owner_a == owner_b && bare(native_a) == bare(native_b)
 }
 
-/// What the lyrics cache is keyed by: the song and its length, since the same title can be a
-/// different version.
+/// What the lyrics cache is keyed by: the song as the listener knows it — title, artist and
+/// length, since the same title can be a different version — and not the provider's id, so the
+/// same song played from another provider shows the lyrics already fetched.
 fn lyrics_key(track: &Track) -> String {
-    format!("{}|{}", track.id, track.duration.map_or(0, |d| d.as_secs()))
+    format!(
+        "{}|{}|{}",
+        track.title.trim().to_lowercase(),
+        track.artist.trim().to_lowercase(),
+        track.duration.map_or(0, |d| d.as_secs())
+    )
+}
+
+/// "m:ss".
+pub fn clock_text(secs: f32) -> String {
+    let secs = secs.max(0.) as u32;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Who is playing the current song, for the player to say (a quality badge, "desde …"): the
+/// provider that gave the stream and what it said the stream is. It is cleared when the song
+/// changes and set when its stream arrives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NowSource {
+    pub provider_id: String,
+    pub provider_name: String,
+    /// The song's id inside that provider, which is not the one in `Track::id` when the song was
+    /// found in another provider.
+    pub native_id: String,
+    pub format: Option<StreamFormat>,
+    pub matched: MatchKind,
+}
+
+impl NowSource {
+    pub fn of(hub: &Hub, resolved: &Resolved) -> Self {
+        let provider_name = hub
+            .by_id(&resolved.provider)
+            .map_or_else(|| resolved.provider.clone(), |provider| provider.info().name);
+        Self {
+            provider_id: resolved.provider.clone(),
+            provider_name,
+            native_id: resolved.native_id.clone(),
+            format: resolved.stream.format.clone(),
+            matched: resolved.matched,
+        }
+    }
+}
+
+/// Forgets the cached stream of the song that is playing. A url that stopped working was still
+/// "fresh" for the cache, so asking again without this would hand the same dead url back.
+fn forget_stream_of(now: Option<&NowSource>, cache: &ResolveCache) -> bool {
+    now.is_some_and(|now| cache.forget_stream(&now.provider_id, &now.native_id) > 0)
 }
 
 /// Where a page load should go, once the borrow of the view has ended.
@@ -223,7 +310,13 @@ enum Pending {
 }
 
 pub struct Model {
-    pub source: Arc<dyn MusicSource>,
+    /// Every provider the app has. A swap (login, logout) makes a new hub, so a call that comes
+    /// back late can tell it was made with an old one.
+    pub hub: Arc<Hub>,
+    /// What the user chose about providers and sound quality.
+    pub prefs: Prefs,
+    /// Matches and streams already worked out, shared with the resolver threads.
+    pub resolve_cache: Arc<ResolveCache>,
     pub covers: Entity<CoverCache>,
     pub clock: Entity<Clock>,
     pub audio: Engine,
@@ -252,6 +345,8 @@ pub struct Model {
     last_search: SharedString,
 
     pub current: Option<Track>,
+    /// Which provider gave the stream of `current`, once it arrived.
+    pub now_source: Option<NowSource>,
     pub queue: Vec<Track>,
     pub history: Vec<Track>,
     /// The whole list of the session in play order, current song included: what repeat-all starts
@@ -298,12 +393,19 @@ pub struct Model {
 }
 
 impl Model {
-    pub fn new(source: Arc<dyn MusicSource>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        hub: Arc<Hub>,
+        prefs: Prefs,
+        resolve_cache: Arc<ResolveCache>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let covers = cx.new(|_| CoverCache::new());
         let clock = cx.new(|_| Clock::default());
         let dark = dev::dark();
         let mut model = Self {
-            source,
+            hub,
+            prefs,
+            resolve_cache,
             covers: covers.clone(),
             clock,
             audio: Engine::new(),
@@ -324,6 +426,7 @@ impl Model {
             search_generation: 0,
             last_search: SharedString::default(),
             current: None,
+            now_source: None,
             queue: Vec::new(),
             history: Vec::new(),
             seed_queue: Vec::new(),
@@ -357,7 +460,7 @@ impl Model {
             session_dirty: false,
             session_saved: (Instant::now(), 0.),
         };
-        model.persist_session = model.source.name() == "YouTube Music"
+        model.persist_session = !providers::is_fake(&model.hub)
             && std::env::var_os("ATIC_PLAY_OPEN").is_none()
             && std::env::var_os("ATIC_PLAY_SEED").is_none();
         cx.observe(&covers, |model, covers, cx| {
@@ -395,6 +498,7 @@ impl Model {
         // The session is written when the app quits too, so the last seconds are not lost.
         cx.on_app_quit(|model, cx| {
             model.save_session_now(cx);
+            settings::save_matches(&model.resolve_cache.matches_snapshot());
             std::future::ready(())
         })
         .detach();
@@ -445,9 +549,13 @@ impl Model {
         let generation = self.home_generation;
         self.home = Load::Loading;
         cx.notify();
-        let source = self.source.clone();
+        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { source.home() }).await;
+            let result = cx
+                .background_spawn(async move {
+                    providers::catalog_provider(&hub).and_then(|id| hub.home(&id))
+                })
+                .await;
             this.update(cx, |model, cx| {
                 if model.home_generation != generation {
                     return;
@@ -661,10 +769,10 @@ impl Model {
             *load = Load::Loading;
         }
         cx.notify();
-        let source = self.source.clone();
+        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
             let label = id.clone();
-            let result = cx.background_spawn(async move { source.album(&id) }).await;
+            let result = cx.background_spawn(async move { hub.album(&id) }).await;
             this.update(cx, |model, cx| {
                 if model.nav_generation != generation {
                     return;
@@ -694,10 +802,10 @@ impl Model {
             *load = Load::Loading;
         }
         cx.notify();
-        let source = self.source.clone();
+        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
             let label = id.clone();
-            let result = cx.background_spawn(async move { source.artist(&id) }).await;
+            let result = cx.background_spawn(async move { hub.artist(&id) }).await;
             this.update(cx, |model, cx| {
                 if model.nav_generation != generation {
                     return;
@@ -729,11 +837,11 @@ impl Model {
             *load = Load::Loading;
         }
         cx.notify();
-        let source = self.source.clone();
+        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
             let label = id.clone();
             let result = cx
-                .background_spawn(async move { source.playlist(&id) })
+                .background_spawn(async move { hub.playlist(&id) })
                 .await;
             this.update(cx, |model, cx| {
                 if model.nav_generation != generation {
@@ -847,7 +955,7 @@ impl Model {
         }
         self.search = Load::Loading;
         cx.notify();
-        let source = self.source.clone();
+        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
             if delay > Duration::ZERO {
                 cx.background_executor().timer(delay).await;
@@ -866,7 +974,9 @@ impl Model {
             }
             let search_query = query.clone();
             let results = cx
-                .background_spawn(async move { source.search(&search_query) })
+                .background_spawn(async move {
+                    providers::catalog_provider(&hub).and_then(|id| hub.search(&id, &search_query))
+                })
                 .await;
             this.update(cx, |model, cx| {
                 if model.search_generation != generation {
@@ -897,13 +1007,15 @@ impl Model {
         .detach();
     }
 
-    /// Asks the source for suggestions and keeps them if nobody searched in the meantime.
+    /// Asks the provider for suggestions and keeps them if nobody searched in the meantime.
     fn spawn_suggestions(&mut self, query: String, generation: u64, cx: &mut Context<Self>) {
-        let source = self.source.clone();
+        let hub = self.hub.clone();
         let label = query.clone();
         cx.spawn(async move |this, cx| {
             let list = cx
-                .background_spawn(async move { source.suggestions(&query) })
+                .background_spawn(async move {
+                    providers::catalog_provider(&hub).and_then(|id| hub.search_suggestions(&id, &query))
+                })
                 .await;
             this.update(cx, |model, cx| {
                 if model.search_generation != generation {
@@ -1046,26 +1158,36 @@ impl Model {
         self.resolve_stream(track, resume, cx);
     }
 
-    /// Asks the source for the stream of `track` and loads it, unless the user moved on to
-    /// another song meanwhile (the generation tells).
+    /// Asks the providers for the stream of `track` and loads it, unless the user moved on to
+    /// another song meanwhile (the generation tells). Which provider plays it, and in which
+    /// quality, is decided when the stream is needed and not before: see
+    /// [`play_provider::resolve`].
     fn resolve_stream(&mut self, track: Track, resume: Option<Duration>, cx: &mut Context<Self>) {
         let generation = self.playback_generation;
-        let source = self.source.clone();
+        let hub = self.hub.clone();
+        let prefs = self.prefs.clone();
+        let cache = self.resolve_cache.clone();
         let id = track.id.clone();
         cx.spawn(async move |this, cx| {
-            let stream = cx
+            let outcome = cx
                 .background_spawn(async move {
-                    let result = source.stream(&id);
+                    let result = play_provider::resolve(&hub, &track, &prefs, &cache);
                     match &result {
-                        Ok(info) => log::info!(
-                            "stream {id}: mime={} bitrate={}",
-                            info.mime.as_deref().unwrap_or("?"),
-                            info.bitrate
+                        Ok(resolved) => log::info!(
+                            "stream {id} from {}: mime={} bitrate={}",
+                            resolved.provider,
+                            resolved.stream.mime.as_deref().unwrap_or("?"),
+                            resolved
+                                .stream
+                                .bitrate
                                 .map_or_else(|| "?".to_string(), |b| format!("{b} bps"))
                         ),
                         Err(err) => log::warn!("stream {id} failed: {err}"),
                     }
-                    result
+                    result.map(|resolved| {
+                        let now = NowSource::of(&hub, &resolved);
+                        (resolved.stream, now)
+                    })
                 })
                 .await;
             this.update(cx, |model, cx| {
@@ -1074,9 +1196,26 @@ impl Model {
                 }
                 model.resolving = false;
                 model.loading_audio = false;
-                match stream {
-                    Ok(info) => model.load_stream(info, resume, cx),
-                    Err(err) => model.skip_failed_track(&err, cx),
+                match outcome {
+                    Ok((stream, now)) => {
+                        log::info!(
+                            "playing from {} ({}, {:?})",
+                            now.provider_name,
+                            now.format.as_ref().map_or_else(|| "?".to_string(), StreamFormat::badge),
+                            now.matched
+                        );
+                        // A song found in another provider is remembered: save it before the
+                        // app closes by surprise.
+                        if now.matched != MatchKind::Native {
+                            settings::save_matches(&model.resolve_cache.matches_snapshot());
+                        }
+                        model.now_source = Some(now);
+                        model.load_stream(stream, resume, cx);
+                    }
+                    Err(err) => {
+                        let why = providers::friendly(&err);
+                        model.skip_failed_track(why, cx);
+                    }
                 }
                 cx.notify();
             })
@@ -1092,6 +1231,7 @@ impl Model {
         self.expired_retries = 0;
         self.restored_position = None;
         self.current = Some(track.clone());
+        self.now_source = None;
         self.audio_ready = false;
         self.clock.update(cx, |clock, cx| {
             clock.position = 0.;
@@ -1153,7 +1293,7 @@ impl Model {
 
     /// The current song cannot play. Instead of staying stuck on it the app moves to the next
     /// one and says so; after [`MAX_FAILED_SKIPS`] in a row it stops and tells why.
-    fn skip_failed_track(&mut self, reason: &str, cx: &mut Context<Self>) {
+    fn skip_failed_track(&mut self, why: Option<String>, cx: &mut Context<Self>) {
         self.playing = false;
         self.loading_audio = false;
         self.resolving = false;
@@ -1162,7 +1302,7 @@ impl Model {
             .current
             .as_ref()
             .map_or_else(String::new, |track| track.title.clone());
-        let why = crate::source::friendly(reason).unwrap_or("Prueba de nuevo en un momento.");
+        let why = why.unwrap_or_else(|| "Prueba de nuevo en un momento.".to_string());
         if !may_skip_failed(self.failed_streak) {
             self.failed_streak = 0;
             self.say(
@@ -1199,6 +1339,7 @@ impl Model {
             self.expired_retries + 1
         );
         self.expired_retries += 1;
+        forget_stream_of(self.now_source.as_ref(), &self.resolve_cache);
         self.playback_generation += 1;
         self.resolving = true;
         self.loading_audio = true;
@@ -1216,7 +1357,7 @@ impl Model {
                 self.refresh_expired_stream(cx)
             }
             AudioFailure::NoDevice => self.say(format!("Sin sonido: {error}"), cx),
-            _ => self.skip_failed_track(error, cx),
+            _ => self.skip_failed_track(providers::friendly_text(error).map(str::to_string), cx),
         }
     }
 
@@ -1227,10 +1368,10 @@ impl Model {
         };
         self.queue_generation += 1;
         let generation = self.queue_generation;
-        let source = self.source.clone();
+        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
             let list = cx
-                .background_spawn(async move { source.up_next(&track.id) })
+                .background_spawn(async move { hub.up_next(&track.id) })
                 .await;
             this.update(cx, |model, cx| {
                 if model.queue_generation != generation {
@@ -1717,10 +1858,16 @@ impl Model {
         self.lyrics = LyricsState::Loading;
         cx.notify();
         let key = lyrics_key(&track);
+        let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
             let title = track.title.clone();
             let result = cx
                 .background_spawn(async move {
+                    // The provider that owns the song may have its own synced lyrics; when it
+                    // has none (or cannot) they come from LRCLIB.
+                    if let Some(lyrics) = providers::synced_lyrics(&hub, &track) {
+                        return Ok(Ok(Some(lyrics)));
+                    }
                     let query = play_lyrics::Query {
                         title: &track.title,
                         artist: &track.artist,
@@ -1796,8 +1943,12 @@ impl Model {
         self.audio.error()
     }
 
-    pub fn source_name(&self) -> &'static str {
-        self.source.name()
+    /// The name of the provider the start page comes from, for the refresh button.
+    pub fn source_name(&self) -> String {
+        providers::catalog_provider(&self.hub)
+            .ok()
+            .and_then(|id| self.hub.by_id(&id).map(|provider| provider.info().name))
+            .unwrap_or_default()
     }
 }
 
@@ -1948,9 +2099,22 @@ mod tests {
     }
 
     #[test]
+    fn composite_playlist_ids_compare_by_owner_and_then_by_the_browse_prefix() {
+        assert!(same_playlist("ytm:VLPLabc", "ytm:PLabc"));
+        assert!(same_playlist("ytm:PLabc", "ytm:VLPLabc"));
+        assert!(!same_playlist("ytm:PLabc", "ytm:PLdef"));
+        // The same native id in another provider is another list.
+        assert!(!same_playlist("ytm:PLabc", "casa:PLabc"));
+        // A composite id is never the same as a bare one.
+        assert!(!same_playlist("ytm:PLabc", "PLabc"));
+    }
+
+    #[test]
     fn lyrics_are_cached_per_song_and_length() {
         let track = Track {
-            id: "a".into(),
+            id: "ytm:a".into(),
+            title: "Yellow".into(),
+            artist: "Coldplay".into(),
             duration: Some(Duration::from_secs(200)),
             ..Track::default()
         };
@@ -1960,5 +2124,91 @@ mod tests {
         };
         assert_ne!(lyrics_key(&track), lyrics_key(&other_version));
         assert_eq!(lyrics_key(&track), lyrics_key(&track.clone()));
+    }
+
+    #[test]
+    fn lyrics_are_keyed_by_the_song_and_not_by_the_provider_that_plays_it() {
+        let from_ytm = Track {
+            id: "ytm:a".into(),
+            title: "Yellow".into(),
+            artist: "Coldplay".into(),
+            duration: Some(Duration::from_secs(266)),
+            ..Track::default()
+        };
+        let from_casa = Track { id: "casa:s1".into(), title: " yellow ".into(), ..from_ytm.clone() };
+        assert_eq!(lyrics_key(&from_ytm), lyrics_key(&from_casa));
+        let other_song = Track { title: "Clocks".into(), ..from_ytm.clone() };
+        assert_ne!(lyrics_key(&from_ytm), lyrics_key(&other_song));
+    }
+
+    // ------------------------------------------------------------ what plays, and from where
+
+    use play_provider::testing::{FakeProvider, full_caps, track};
+    use play_provider::{Codec, Provider};
+
+    fn playing_hub() -> (Hub, Arc<FakeProvider>) {
+        let ytm = Arc::new(
+            FakeProvider::new("ytm", full_caps())
+                .with_tracks(vec![track("v1", "Yellow", "Coldplay", 266)])
+                .with_ceiling(play_provider::Quality::High)
+                .with_stream_ttl(Duration::from_secs(3600)),
+        );
+        (Hub::new(vec![ytm.clone() as Arc<dyn Provider>]), ytm)
+    }
+
+    #[test]
+    fn the_source_that_played_says_who_it_was_and_what_it_gave() {
+        let (hub, _) = playing_hub();
+        let song = track("ytm:v1", "Yellow", "Coldplay", 266);
+        let resolved = play_provider::resolve(&hub, &song, &Prefs::default(), &ResolveCache::new()).unwrap();
+        let now = NowSource::of(&hub, &resolved);
+        assert_eq!((now.provider_id.as_str(), now.provider_name.as_str(), now.native_id.as_str()), ("ytm", "YTM", "v1"));
+        assert_eq!(now.matched, MatchKind::Native);
+        let format = now.format.expect("the provider said what the stream is");
+        assert_eq!(format.codec, Codec::Aac);
+        assert_eq!(format.badge(), "AAC 256");
+        // A provider that left the hub in the meantime is still named by its id.
+        let empty = Hub::new(Vec::new());
+        assert_eq!(NowSource::of(&empty, &resolved).provider_name, "ytm");
+    }
+
+    #[test]
+    fn an_expired_url_is_dropped_from_the_stream_cache_before_resolving_again() {
+        let (hub, ytm) = playing_hub();
+        let cache = ResolveCache::new();
+        let song = track("ytm:v1", "Yellow", "Coldplay", 266);
+        let streams = || ytm.calls_starting_with("stream").len();
+
+        let first = play_provider::resolve(&hub, &song, &Prefs::default(), &cache).unwrap();
+        play_provider::resolve(&hub, &song, &Prefs::default(), &cache).unwrap();
+        // The second play reused the first stream: without the invalidation a dead url would
+        // be handed back here too.
+        assert_eq!(streams(), 1);
+
+        let now = NowSource::of(&hub, &first);
+        assert!(!forget_stream_of(None, &cache), "nothing was playing, nothing to forget");
+        assert!(forget_stream_of(Some(&now), &cache));
+        play_provider::resolve(&hub, &song, &Prefs::default(), &cache).unwrap();
+        assert_eq!(streams(), 2);
+        assert!(!forget_stream_of(Some(&NowSource { native_id: "otra".into(), ..now }), &cache));
+    }
+
+    #[test]
+    fn a_load_error_knows_when_the_session_is_gone_and_reads_in_spanish() {
+        let gone = LoadError::from(ProviderError::SignedOut);
+        assert!(gone.is_signed_out());
+        assert_eq!(gone.to_string(), "Falta iniciar sesión");
+        let down = LoadError::from(ProviderError::Network("Parece que no hay conexión.".into()));
+        assert!(!down.is_signed_out());
+        assert_eq!(down.to_string(), "Parece que no hay conexión.");
+        // What has no sentence of its own still prints something, for the logs.
+        assert!(LoadError::from(ProviderError::Other("x".into())).to_string().contains('x'));
+    }
+
+    #[test]
+    fn the_clock_pads_seconds() {
+        assert_eq!(clock_text(0.), "0:00");
+        assert_eq!(clock_text(65.9), "1:05");
+        assert_eq!(clock_text(-3.), "0:00");
     }
 }

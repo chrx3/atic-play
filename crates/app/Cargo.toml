@@ -16,6 +16,8 @@ log.workspace = true
 play-ytmusic = { path = "../ytmusic" }
 play-audio = { path = "../audio" }
 play-lyrics = { path = "../lyrics" }
+# The providers (YouTube Music today) behind one hub, with composite ids and deferred streams.
+play-provider = { path = "../provider" }
 # The session lives in the system keyring; the app only needs the library, not the login window
 # (that is a separate binary, `atic-play-login`, built from the same crate).
 play-account = { path = "../account", default-features = false }
@@ -52,3 +54,7 @@ block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSApplication", "NSImage", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSData", "NSProcessInfo", "NSString"] }
+
+[dev-dependencies]
+# `FakeProvider` for the tests of the hub and the playback path.
+play-provider = { path = "../provider", features = ["testing"] }

@@ -1,6 +1,7 @@
 //! What the app remembers between runs: the theme, the volume, where the window was and what was
-//! being listened to (the current song, the queue, the position, shuffle and repeat). The play
-//! history is not kept here: the account has its own.
+//! being listened to (the current song, the queue, the position, shuffle and repeat), and what was
+//! chosen about the music providers (`music`). The play history is not kept here: the account has
+//! its own.
 //!
 //! It is a small JSON file under the user's data directory — `%LOCALAPPDATA%\atic-play` on
 //! Windows, `~/Library/Application Support/atic-play` on macOS — and never holds the account:
@@ -8,15 +9,20 @@
 //!
 //! The file is read once, on start, and written whenever something changes. A damaged file is
 //! not a crash: it is logged and replaced, and a damaged section only loses itself, not the rest.
+//!
+//! The songs that were found in another provider ([`MatchCache`]) are a cache, not a choice, so
+//! they live apart in `matches.json` next to this file: losing it costs a few searches.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use play_provider::{MatchCache, Prefs, Track, ids};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::source::Track;
+/// The provider every id saved before the app had providers belongs to.
+const LEGACY_PROVIDER: &str = "ytm";
 
 /// The smallest side a saved window may have, in logical pixels: below it the rail and the page
 /// stop making sense.
@@ -59,6 +65,28 @@ pub struct SavedTrack {
     pub album_id: Option<String>,
     pub duration_ms: Option<u64>,
     pub thumbnail: Option<String>,
+    /// Lets another provider find the same song when the one it came from cannot play it.
+    pub isrc: Option<String>,
+}
+
+impl SavedTrack {
+    /// Gives the ids that were saved before the app had providers (a bare video id, a bare
+    /// browse id) the prefix of YouTube Music, which is where they all came from. Composite ids
+    /// are left alone.
+    fn migrated(mut self) -> Self {
+        self.id = migrate_id(&self.id);
+        self.album_id = self.album_id.map(|id| migrate_id(&id));
+        self
+    }
+}
+
+/// `abc` is `ytm:abc`; `casa:abc` stays as it is, and so does an empty id (it is dropped later).
+fn migrate_id(id: &str) -> String {
+    if id.trim().is_empty() || ids::split(id).is_some() {
+        id.to_string()
+    } else {
+        ids::compose(LEGACY_PROVIDER, id)
+    }
 }
 
 impl From<&Track> for SavedTrack {
@@ -71,6 +99,7 @@ impl From<&Track> for SavedTrack {
             album_id: track.album_id.clone(),
             duration_ms: track.duration.map(|d| d.as_millis() as u64),
             thumbnail: track.thumbnail.clone(),
+            isrc: track.isrc.clone(),
         }
     }
 }
@@ -85,6 +114,8 @@ impl From<&SavedTrack> for Track {
             album_id: saved.album_id.clone(),
             duration: saved.duration_ms.map(Duration::from_millis),
             thumbnail: saved.thumbnail.clone(),
+            isrc: saved.isrc.clone(),
+            format: None,
         }
     }
 }
@@ -106,9 +137,11 @@ pub struct Listening {
 }
 
 impl Listening {
-    /// Drops what makes no sense (a song without id, a position that is not a number) and caps
-    /// the queue.
+    /// Drops what makes no sense (a song without id, a position that is not a number), caps the
+    /// queue and gives the old ids their provider.
     fn sanitized(mut self) -> Self {
+        self.current = self.current.take().map(SavedTrack::migrated);
+        self.queue = self.queue.into_iter().map(SavedTrack::migrated).collect();
         if self.current.as_ref().is_some_and(|track| track.id.trim().is_empty()) {
             self.current = None;
         }
@@ -152,6 +185,8 @@ pub struct Settings {
     pub window: Option<WindowPrefs>,
     /// The listening session, to pick it up where it was left.
     pub session: Option<Listening>,
+    /// The providers the user has and how sound is chosen.
+    pub music: Prefs,
 }
 
 impl Settings {
@@ -200,6 +235,13 @@ impl Settings {
             reduce_motion: section(&map, "reduce_motion"),
             window: section(&map, "window"),
             session: section(&map, "session"),
+            // `Prefs` reads itself field by field: a bad field falls back to its default.
+            music: map.get("music").map_or_else(Prefs::default, |value| {
+                if !value.is_object() && !value.is_null() {
+                    log::warn!("settings: the «music» section is damaged; ignoring it");
+                }
+                Prefs::from_value(value)
+            }),
         })
     }
 }
@@ -270,15 +312,18 @@ pub fn update(f: impl FnOnce(&mut Settings)) {
 }
 
 fn write(settings: &Settings) -> std::io::Result<()> {
-    let path = path();
+    let json = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+    write_atomically(&path(), &json)
+}
+
+fn write_atomically(path: &Path, json: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
     // Write next to the file and rename: a crash mid-write never leaves half a settings file.
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, json)?;
-    std::fs::rename(&temporary, &path)
+    std::fs::rename(&temporary, path)
 }
 
 /// The theme the user picked, if they picked one.
@@ -340,6 +385,58 @@ pub fn save_listening(session: Listening) {
         return;
     }
     update(|settings| settings.session = session);
+}
+
+/// What the user chose about the music providers and the sound (the defaults when nothing).
+pub fn music() -> Prefs {
+    get().music
+}
+
+// ---------------------------------------------------------------- matched songs
+
+/// `<data dir>/atic-play/matches.json`, next to the settings.
+fn matches_path() -> PathBuf {
+    path().with_file_name("matches.json")
+}
+
+/// The songs found in other providers on earlier runs. A missing or damaged file is an empty
+/// cache, and a damaged row only loses itself.
+pub fn load_matches() -> MatchCache {
+    read_matches(&matches_path())
+}
+
+fn read_matches(path: &Path) -> MatchCache {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return MatchCache::default();
+    };
+    match serde_json::from_str::<serde_json::Value>(&raw) {
+        Ok(value) => MatchCache::from_value_lossy(&value),
+        Err(err) => {
+            log::warn!("matches at {} are damaged ({err}); starting empty", path.display());
+            MatchCache::default()
+        }
+    }
+}
+
+/// Writes the matches, without the "not found" ones that already expired.
+pub fn save_matches(matches: &MatchCache) {
+    // Two saves (a play and the app closing) must not share the temporary file.
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Err(err) = write_matches(&matches_path(), matches, SystemTime::now()) {
+        log::warn!("could not save the matched songs: {err}");
+    }
+}
+
+fn write_matches(path: &Path, matches: &MatchCache, now: SystemTime) -> std::io::Result<()> {
+    let mut matches = matches.clone();
+    matches.prune(now);
+    // Nothing to remember and nothing remembered: do not create the file.
+    if matches.is_empty() && !path.exists() {
+        return Ok(());
+    }
+    let json = serde_json::to_vec_pretty(&matches).map_err(std::io::Error::other)?;
+    write_atomically(path, &json)
 }
 
 // ---------------------------------------------------------------- system preferences
@@ -438,6 +535,7 @@ mod tests {
             reduce_motion: None,
             window: Some(prefs),
             session: None,
+            ..Settings::default()
         })
         .unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -449,7 +547,7 @@ mod tests {
 
     fn saved(id: &str) -> SavedTrack {
         SavedTrack {
-            id: id.into(),
+            id: format!("ytm:{id}"),
             title: format!("Song {id}"),
             artist: "Artist".into(),
             duration_ms: Some(215_000),
@@ -487,7 +585,7 @@ mod tests {
         let settings = Settings::parse(raw).unwrap().sanitized();
         assert_eq!(settings.volume, None);
         assert_eq!(settings.window, None);
-        assert_eq!(settings.session.unwrap().current.unwrap().id, "a");
+        assert_eq!(settings.session.unwrap().current.unwrap().id, "ytm:a");
     }
 
     #[test]
@@ -502,7 +600,7 @@ mod tests {
         let raw = r#"{"session": {"current": {"id": "a"}, "queue": [{"id": "b"}, 5, {"title": "no id"}, {"id": "c"}]}}"#;
         let session = Settings::parse(raw).unwrap().sanitized().session.unwrap();
         let ids: Vec<&str> = session.queue.iter().map(|track| track.id.as_str()).collect();
-        assert_eq!(ids, ["b", "c"]);
+        assert_eq!(ids, ["ytm:b", "ytm:c"]);
     }
 
     #[test]
@@ -536,7 +634,181 @@ mod tests {
             album_id: Some("MPREb".into()),
             duration: Some(Duration::from_millis(183_400)),
             thumbnail: Some("https://example.test/c.jpg".into()),
+            isrc: Some("GBAYE0000001".into()),
+            format: None,
         };
         assert_eq!(Track::from(&SavedTrack::from(&track)), track);
+    }
+
+    // ------------------------------------------------------------ ids saved before providers
+
+    const OLD_SESSION: &str = r#"{
+        "session": {
+            "current": {"id": "dQw4w9WgXcQ", "title": "Never", "artist": "Rick", "album_id": "MPREb_abc"},
+            "position_secs": 42.5,
+            "queue": [{"id": "9bZkp7q19f0"}, {"id": "casa:s9"}, {"id": ""}, {"id": "C:\\Music\\a.flac"}],
+            "shuffle": true,
+            "repeat": "all"
+        }
+    }"#;
+
+    #[test]
+    fn a_session_saved_before_providers_gets_the_ytm_prefix() {
+        let session = Settings::parse(OLD_SESSION).unwrap().sanitized().session.unwrap();
+        let current = session.current.as_ref().unwrap();
+        assert_eq!(current.id, "ytm:dQw4w9WgXcQ");
+        assert_eq!(current.album_id.as_deref(), Some("ytm:MPREb_abc"));
+        assert_eq!(session.position_secs, 42.5);
+        assert!(session.shuffle);
+        assert_eq!(session.repeat, "all");
+        let ids: Vec<&str> = session.queue.iter().map(|track| track.id.as_str()).collect();
+        // A composite id is kept, an empty one is dropped, and a path that only looks like it
+        // has a prefix (`C:`) is an old bare id too.
+        assert_eq!(ids, ["ytm:9bZkp7q19f0", "casa:s9", "ytm:C:\\Music\\a.flac"]);
+    }
+
+    #[test]
+    fn what_was_restored_from_old_ids_routes_to_ytm_and_saving_it_again_changes_nothing() {
+        let session = Settings::parse(OLD_SESSION).unwrap().sanitized().session.unwrap();
+        // What the model restores...
+        let current = Track::from(session.current.as_ref().unwrap());
+        assert_eq!(ids::split(&current.id), Some(("ytm", "dQw4w9WgXcQ")));
+        // ...is written back as it is, and reading that gives the same session.
+        let written = serde_json::to_string(&Settings { session: Some(session.clone()), ..Settings::default() }).unwrap();
+        let again = Settings::parse(&written).unwrap().sanitized().session.unwrap();
+        assert_eq!(again, session);
+    }
+
+    #[test]
+    fn ids_are_migrated_one_by_one() {
+        assert_eq!(migrate_id("abc"), "ytm:abc");
+        assert_eq!(migrate_id("ytm:abc"), "ytm:abc");
+        assert_eq!(migrate_id("local:/Music/a:b.mp3"), "local:/Music/a:b.mp3");
+        assert_eq!(migrate_id("YTM:abc"), "ytm:YTM:abc");
+        assert_eq!(migrate_id(""), "");
+    }
+
+    // ------------------------------------------------------------ the music section
+
+    #[test]
+    fn the_music_section_round_trips() {
+        use play_provider::{ProviderConfig, Quality, SelectionMode};
+        let mut music = Prefs::default();
+        music.providers.push(ProviderConfig {
+            id: "casa".into(),
+            kind: "subsonic".into(),
+            enabled: false,
+            max_quality: Quality::Lossless,
+        });
+        music.audio.order = vec!["casa".into(), "ytm".into()];
+        music.audio.mode = SelectionMode::BestQuality;
+        music.audio.data_saver = true;
+        let settings = Settings { dark: Some(true), music: music.clone(), ..Settings::default() };
+        let json = serde_json::to_string_pretty(&settings).unwrap();
+        assert!(json.contains("\"music\""));
+        assert_eq!(Settings::parse(&json).unwrap().sanitized().music, music);
+        // A file from before the section existed gives the defaults.
+        assert_eq!(Settings::parse(r#"{"dark": false}"#).unwrap().music, Prefs::default());
+    }
+
+    #[test]
+    fn a_damaged_music_section_does_not_take_the_rest_with_it() {
+        let raw = r#"{"dark": true, "volume": 40, "window": {"x": 1, "y": 2, "width": 1280, "height": 800},
+                      "session": {"current": {"id": "ytm:a"}}, "music": "broken"}"#;
+        let settings = Settings::parse(raw).unwrap().sanitized();
+        assert_eq!(settings.music, Prefs::default());
+        assert_eq!(settings.dark, Some(true));
+        assert_eq!(settings.volume, Some(40.));
+        assert!(settings.window.is_some());
+        assert_eq!(settings.session.unwrap().current.unwrap().id, "ytm:a");
+    }
+
+    #[test]
+    fn a_damaged_field_or_provider_of_the_music_section_only_loses_itself() {
+        let raw = r#"{"music": {
+            "audio": {"max_quality": "enormous", "fallback": false, "order": ["casa", 7, "Mal Id"]},
+            "providers": [{"id": "casa", "kind": "subsonic", "enabled": false}, 7, {"kind": "no id"}]
+        }}"#;
+        let music = Settings::parse(raw).unwrap().sanitized().music;
+        assert_eq!(music.audio.max_quality, Prefs::default().audio.max_quality);
+        assert!(!music.audio.fallback);
+        assert_eq!(music.audio.order, ["casa"]);
+        assert_eq!(music.providers.len(), 1);
+        assert!(!music.providers[0].enabled);
+    }
+
+    #[test]
+    fn a_damaged_session_does_not_take_the_music_section_with_it() {
+        let raw = r#"{"session": 5, "music": {"audio": {"fallback": false}}}"#;
+        let settings = Settings::parse(raw).unwrap().sanitized();
+        assert_eq!(settings.session, None);
+        assert!(!settings.music.audio.fallback);
+    }
+
+    // ------------------------------------------------------------ matches.json
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("atic-play-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn the_matches_live_in_their_own_file_next_to_the_settings() {
+        assert_eq!(matches_path().file_name().unwrap(), "matches.json");
+        assert_eq!(matches_path().parent(), path().parent());
+    }
+
+    #[test]
+    fn matches_round_trip_and_expired_misses_are_pruned_before_saving() {
+        use play_provider::{MatchKind, cache::Lookup};
+        let dir = temp_dir("matches");
+        let file = dir.join("matches.json");
+        let now = SystemTime::now();
+        let long_ago = now - Duration::from_secs(30 * 24 * 3600);
+        let mut cache = MatchCache::default();
+        cache.put_found("ytm:a", "casa", "s1", MatchKind::Isrc);
+        cache.put_manual("ytm:b", "casa", "s2");
+        cache.put_missing("ytm:old", "casa", long_ago);
+        cache.put_missing("ytm:new", "casa", now);
+        write_matches(&file, &cache, now).unwrap();
+        assert!(!file.with_extension("json.tmp").exists(), "the temporary file is renamed away");
+
+        let back = read_matches(&file);
+        assert_eq!(back.len(), 3, "the expired miss was pruned");
+        assert_eq!(back.lookup("ytm:a", "casa", now), Lookup::Found { native_id: "s1".into(), how: MatchKind::Isrc });
+        assert_eq!(back.lookup("ytm:new", "casa", now), Lookup::Missing);
+        assert_eq!(back.lookup("ytm:old", "casa", now), Lookup::Unknown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_or_damaged_matches_file_is_an_empty_cache_and_a_damaged_row_only_loses_itself() {
+        let dir = temp_dir("matches-damaged");
+        let file = dir.join("matches.json");
+        assert!(read_matches(&file).is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "{ nope").unwrap();
+        assert!(read_matches(&file).is_empty());
+        std::fs::write(
+            &file,
+            r#"{"entries": [
+                {"source": "ytm:a", "target": "casa", "entry": {"state": "found", "native_id": "s1", "how": "isrc"}},
+                {"source": "ytm:b", "target": "casa", "entry": {"state": "who knows"}},
+                "junk"
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_matches(&file).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nothing_is_written_when_there_is_nothing_to_remember() {
+        let dir = temp_dir("matches-empty");
+        let file = dir.join("matches.json");
+        write_matches(&file, &MatchCache::default(), SystemTime::now()).unwrap();
+        assert!(!file.exists());
+        assert!(!dir.exists());
     }
 }

@@ -20,9 +20,10 @@ use gpui_m3::{
 };
 
 use crate::icons::icon;
-use crate::model::{Load, Model, ViewKind};
+use crate::model::{Load, LoadError, Model, ViewKind};
 use crate::page::{Page, error_block, heading, loading_block};
-use crate::source::{AlbumCard, ArtistCard, PlaylistCard, Track};
+use crate::providers;
+use play_provider::{AlbumCard, ArtistCard, PlaylistCard, Track};
 
 /// The tabs, in the order the segmented buttons show them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,7 +120,7 @@ enum LoadState<'a> {
     Idle,
     Loading,
     Ready,
-    Failed(&'a str),
+    Failed(&'a LoadError),
 }
 
 impl<'a> LoadState<'a> {
@@ -131,7 +132,7 @@ impl<'a> LoadState<'a> {
         !matches!(self, LoadState::Idle | LoadState::Loading)
     }
 
-    fn message(self) -> Option<&'a str> {
+    fn message(self) -> Option<&'a LoadError> {
         match self {
             LoadState::Failed(error) => Some(error),
             _ => None,
@@ -144,7 +145,7 @@ fn state_of<T>(load: &Load<T>) -> LoadState<'_> {
         Load::Idle => LoadState::Idle,
         Load::Loading => LoadState::Loading,
         Load::Ready(_) => LoadState::Ready,
-        Load::Failed(error) => LoadState::Failed(error.as_ref()),
+        Load::Failed(error) => LoadState::Failed(error),
     }
 }
 
@@ -177,7 +178,7 @@ impl Model {
 
     /// Starts the load of `tab` when it has never run.
     fn library_load(&mut self, tab: LibTab, cx: &mut Context<Self>) {
-        if !self.source.signed_in() {
+        if !self.provider_signed_in() {
             return;
         }
         if self.library.state(tab).is_idle() {
@@ -187,7 +188,7 @@ impl Model {
 
     /// Loads every list once, so the tabs and the hearts are ready before they are opened.
     pub fn library_load_all(&mut self, cx: &mut Context<Self>) {
-        if !self.source.signed_in() {
+        if !self.provider_signed_in() {
             return;
         }
         for tab in LibTab::ALL {
@@ -206,8 +207,8 @@ impl Model {
         let slot = tab as usize;
         self.library.generations[slot] += 1;
         let generation = self.library.generations[slot];
-        let source = self.source.clone();
-        let source_used = source.clone();
+        let hub = self.hub.clone();
+        let hub_used = hub.clone();
         let label = tab.label();
         match tab {
             LibTab::Liked => self.library.liked = Load::Loading,
@@ -222,11 +223,21 @@ impl Model {
             let result = cx
                 .background_spawn(async move {
                     let result = match tab {
-                        LibTab::Liked => source.liked_songs().map(Loaded::Liked),
-                        LibTab::Playlists => source.library_playlists().map(Loaded::Playlists),
-                        LibTab::Albums => source.library_albums().map(Loaded::Albums),
-                        LibTab::Artists => source.library_artists().map(Loaded::Artists),
-                        LibTab::History => source.history().map(Loaded::History),
+                        LibTab::Liked => providers::library_provider(&hub)
+                            .and_then(|id| hub.liked_songs(&id))
+                            .map(Loaded::Liked),
+                        LibTab::Playlists => providers::library_provider(&hub)
+                            .and_then(|id| hub.library_playlists(&id))
+                            .map(Loaded::Playlists),
+                        LibTab::Albums => providers::library_provider(&hub)
+                            .and_then(|id| hub.library_albums(&id))
+                            .map(Loaded::Albums),
+                        LibTab::Artists => providers::library_provider(&hub)
+                            .and_then(|id| hub.library_artists(&id))
+                            .map(Loaded::Artists),
+                        LibTab::History => providers::history_provider(&hub)
+                            .and_then(|id| hub.history(&id))
+                            .map(Loaded::History),
                     };
                     match &result {
                         Ok(_) => log::info!("library «{label}»: loaded"),
@@ -261,19 +272,19 @@ impl Model {
                         None
                     }
                     Err(err) => {
-                        let shared: SharedString = err.clone().into();
+                        let failed = LoadError::from(err.clone());
                         match tab {
-                            LibTab::Liked => model.library.liked = Load::Failed(shared),
-                            LibTab::Playlists => model.library.playlists = Load::Failed(shared),
-                            LibTab::Albums => model.library.albums = Load::Failed(shared),
-                            LibTab::Artists => model.library.artists = Load::Failed(shared),
-                            LibTab::History => model.library.history = Load::Failed(shared),
+                            LibTab::Liked => model.library.liked = Load::Failed(failed),
+                            LibTab::Playlists => model.library.playlists = Load::Failed(failed),
+                            LibTab::Albums => model.library.albums = Load::Failed(failed),
+                            LibTab::Artists => model.library.artists = Load::Failed(failed),
+                            LibTab::History => model.library.history = Load::Failed(failed),
                         }
                         Some(err)
                     }
                 };
                 if let Some(error) = error {
-                    model.session_error(&source_used, &error, cx);
+                    model.session_error(&hub_used, &error, cx);
                 }
                 cx.notify();
             })
@@ -288,7 +299,7 @@ impl Model {
     }
 
     /// The first error among the lists, if any failed.
-    pub fn library_error(&self) -> Option<&str> {
+    pub fn library_error(&self) -> Option<&LoadError> {
         LibTab::ALL
             .into_iter()
             .find_map(|tab| self.library.state(tab).message())
@@ -317,14 +328,14 @@ impl Model {
         let liked = !was_liked;
         self.apply_like(&track, liked);
         cx.notify();
-        let source = self.source.clone();
-        let source_used = source.clone();
+        let hub = self.hub.clone();
+        let hub_used = hub.clone();
         let id = track.id.clone();
         let label = track.title.clone();
         cx.spawn(async move |this, cx| {
             let request_id = id.clone();
             let result = cx
-                .background_spawn(async move { source.set_liked(&request_id, liked) })
+                .background_spawn(async move { hub.set_liked(&request_id, liked) })
                 .await;
             this.update(cx, |model, cx| {
                 match result {
@@ -333,7 +344,7 @@ impl Model {
                         log::warn!("like {id} failed: {err}");
                         // Optimistic: put it back the way it was.
                         model.apply_like(&track, was_liked);
-                        if !model.session_error(&source_used, &err, cx) {
+                        if !model.session_error(&hub_used, &err, cx) {
                             model.say(
                                 if liked {
                                     format!("No se pudo dar «Me gusta» a «{label}»")
@@ -379,15 +390,15 @@ impl Model {
 
     /// Adds `track` at the end of one of the account's playlists.
     pub fn add_to_playlist(&mut self, playlist_id: String, track: Track, cx: &mut Context<Self>) {
-        let source = self.source.clone();
-        let source_used = source.clone();
+        let hub = self.hub.clone();
+        let hub_used = hub.clone();
         let id = track.id.clone();
         let title = track.title.clone();
         self.say("Agregando a la lista…", cx);
         cx.spawn(async move |this, cx| {
             let target = playlist_id.clone();
             let result = cx
-                .background_spawn(async move { source.add_to_playlist(&playlist_id, &id) })
+                .background_spawn(async move { hub.add_to_playlist(&playlist_id, &id) })
                 .await;
             this.update(cx, |model, cx| {
                 match result {
@@ -399,7 +410,7 @@ impl Model {
                     Err(err) => {
                         log::warn!("add to playlist failed: {err}");
                         // An expired session already says so; the generic note would bury it.
-                        if !model.session_error(&source_used, &err, cx) {
+                        if !model.session_error(&hub_used, &err, cx) {
                             model.say("No se pudo agregar a la lista", cx);
                         }
                     }
@@ -430,13 +441,13 @@ impl Model {
             self.say("La lista necesita un nombre", cx);
             return;
         }
-        let source = self.source.clone();
-        let source_used = source.clone();
+        let hub = self.hub.clone();
+        let hub_used = hub.clone();
         let id = track.id.clone();
         let label = title.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { source.create_playlist(&title, &id) })
+                .background_spawn(async move { hub.create_playlist(&title, &id) })
                 .await;
             this.update(cx, |model, cx| {
                 match result {
@@ -447,7 +458,7 @@ impl Model {
                     }
                     Err(err) => {
                         log::warn!("create playlist failed: {err}");
-                        if !model.session_error(&source_used, &err, cx) {
+                        if !model.session_error(&hub_used, &err, cx) {
                             model.say("No se pudo crear la lista", cx);
                         }
                     }

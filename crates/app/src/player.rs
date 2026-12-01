@@ -29,7 +29,8 @@ use crate::icons::icon;
 use crate::model::{Clock, LyricsState, Model, RepeatMode, line_at};
 use crate::motion::{CALM, CALM_SECS, CALM_SPLIT, calm_ease};
 use crate::page::art;
-use crate::source::{Track, clock_text};
+use crate::model::clock_text;
+use play_provider::Track;
 
 /// How often the engine is told about a new position while the user drags the seek bar.
 const SEEK_THROTTLE: Duration = Duration::from_millis(100);

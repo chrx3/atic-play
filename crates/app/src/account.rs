@@ -2,8 +2,8 @@
 //!
 //! The session itself is never touched here — [`play_account`] keeps it in the system keyring and
 //! signs in through a separate window (`atic-play-login`). This module only carries the state the
-//! rail and the account sheet show, and swaps the app's [`MusicSource`](crate::source) between the
-//! signed-in client and the anonymous one.
+//! rail and the account sheet show, and swaps the YouTube Music provider of the app's hub between
+//! the signed-in client and the anonymous one.
 //!
 //! Nothing here ever logs a cookie.
 
@@ -21,12 +21,14 @@ use gpui_m3::{
 
 use crate::covers::{ArtSize, CoverCache};
 use crate::icons::icon;
-use crate::model::{Load, Model, ViewKind};
-use crate::source::{self, AccountInfo, is_signed_out};
+use crate::model::{Load, LoadError, Model, ViewKind};
+use crate::providers;
+use play_provider::{AccountInfo, Hub, Provider, ProviderError, ProviderStatus};
+use std::sync::Arc;
 
 /// The account side of the app.
 pub struct AccountState {
-    /// Whether the running source carries a session.
+    /// Whether the provider with the account carries a session.
     pub signed_in: bool,
     /// Name, handle and photo, while they load.
     pub info: Load<AccountInfo>,
@@ -59,14 +61,41 @@ impl Default for AccountState {
 }
 
 impl Model {
-    /// Reads the session the source already started with. Called once, when the app opens.
+    /// The provider that has the account (YouTube Music, or the fake catalog standing in for it).
+    fn account_provider(&self) -> Option<Arc<dyn Provider>> {
+        providers::account_provider(&self.hub)
+    }
+
+    /// Whether that provider carries a session that works. A provider only offers its library,
+    /// likes and history while it does, so that is what tells.
+    pub fn provider_signed_in(&self) -> bool {
+        self.account_provider().is_some_and(|provider| {
+            provider.status().is_connected() && provider.info().capabilities.library
+        })
+    }
+
+    /// Whether the session was there but the service refused it.
+    fn provider_rejected(&self) -> bool {
+        self.account_provider()
+            .is_some_and(|provider| provider.status() == ProviderStatus::Rejected)
+    }
+
+    /// Puts a new provider in the hub in place of the one with its id. Calls already running
+    /// finish on the hub they started with; the next ones use this one.
+    fn replace_provider(&mut self, provider: Arc<dyn Provider>) {
+        self.hub = Arc::new(self.hub.replacing(provider));
+    }
+
+    /// Reads the session the provider already started with. Called once, when the app opens.
     pub fn start_account(&mut self, cx: &mut gpui::Context<Self>) {
-        self.account.signed_in = self.source.signed_in();
-        self.account.expired = self.source.session_rejected();
+        self.account.signed_in = self.provider_signed_in();
+        self.account.expired = self.provider_rejected();
         if self.account.signed_in {
             self.refresh_account(cx);
             self.library_load_all(cx);
         } else if self.account.expired {
+            // A rejected session is no use for playback either: carry on as an anonymous client.
+            self.replace_provider(providers::anonymous_ytm("es", "CL"));
             self.say(
                 "Tu sesión de YouTube Music venció. Inicia sesión de nuevo.",
                 cx,
@@ -76,20 +105,22 @@ impl Model {
 
     /// Asks who the account is. Without a session it just clears what was there.
     pub fn refresh_account(&mut self, cx: &mut gpui::Context<Self>) {
-        if !self.source.signed_in() {
-            self.account.signed_in = false;
-            self.account.info = Load::Idle;
-            cx.notify();
-            return;
-        }
+        let provider = match self.account_provider() {
+            Some(provider) if self.provider_signed_in() => provider,
+            _ => {
+                self.account.signed_in = false;
+                self.account.info = Load::Idle;
+                cx.notify();
+                return;
+            }
+        };
         self.account.generation += 1;
         let generation = self.account.generation;
         self.account.info = Load::Loading;
         cx.notify();
-        let source = self.source.clone();
-        let source_used = source.clone();
+        let hub_used = self.hub.clone();
         cx.spawn(async move |this, cx| {
-            let info = cx.background_spawn(async move { source.account() }).await;
+            let info = cx.background_spawn(async move { provider.account() }).await;
             this.update(cx, |model, cx| {
                 if model.account.generation != generation {
                     return;
@@ -100,7 +131,7 @@ impl Model {
                         Load::Ready(info)
                     }
                     Err(err) => {
-                        model.session_error(&source_used, &err, cx);
+                        model.session_error(&hub_used, &err, cx);
                         Load::Failed(err.into())
                     }
                 };
@@ -117,7 +148,10 @@ impl Model {
         if self.account.signing_in {
             return;
         }
-        if self.source.name() != "YouTube Music" {
+        let is_ytm = self
+            .account_provider()
+            .is_some_and(|provider| provider.info().kind == providers::YTM_KIND);
+        if !is_ytm {
             self.say(
                 "Iniciar sesión necesita la fuente real de YouTube Music",
                 cx,
@@ -192,9 +226,9 @@ impl Model {
     /// Brings a fresh signed-in client in (after a login or a renewed session) and reloads the
     /// pages that were anonymous until now.
     pub fn use_signed_source(&mut self, cx: &mut gpui::Context<Self>) {
-        self.source = source::signed_source("es", "CL");
-        self.account.signed_in = self.source.signed_in();
-        self.account.expired = self.source.session_rejected();
+        self.replace_provider(providers::signed_ytm("es", "CL"));
+        self.account.signed_in = self.provider_signed_in();
+        self.account.expired = self.provider_rejected();
         self.account.info = Load::Idle;
         self.refresh_account(cx);
         self.library_load_all(cx);
@@ -204,8 +238,8 @@ impl Model {
     /// Drops the session from the app (the keyring is left alone) and goes back to the public
     /// catalog, so everything keeps working without an account.
     pub fn use_anonymous_source(&mut self, cx: &mut gpui::Context<Self>) {
-        self.source = std::sync::Arc::new(source::YtMusicSource::new("es", "CL"));
-        self.account.signed_in = false;
+        self.replace_provider(providers::anonymous_ytm("es", "CL"));
+        self.account.signed_in = self.provider_signed_in();
         self.account.info = Load::Idle;
         self.account.expired = false;
         self.library_clear();
@@ -217,8 +251,8 @@ impl Model {
     }
 
     /// Watches for the session dying under us. YouTube answers
-    /// [`SIGNED_OUT`](crate::source::SIGNED_OUT) when the cookies expired; the app then goes
-    /// anonymous and says so, once.
+    /// [`ProviderError::SignedOut`] when the cookies expired; the app then goes anonymous and
+    /// says so, once.
     ///
     /// It runs on the tick, so the pages that keep their own error — home, search, library — are
     /// covered in one place. The calls that report back to the model (likes, playlists, the
@@ -227,14 +261,14 @@ impl Model {
         if !self.account.signed_in || self.account.expired {
             return;
         }
-        let search_lost = load_error(&self.search).is_some_and(is_signed_out);
-        if self.library_error().is_some_and(is_signed_out)
-            || load_error(&self.home).is_some_and(is_signed_out)
+        let search_lost = load_error(&self.search).is_some_and(LoadError::is_signed_out);
+        if self.library_error().is_some_and(LoadError::is_signed_out)
+            || load_error(&self.home).is_some_and(LoadError::is_signed_out)
             || search_lost
         {
             log::warn!("account: the session expired");
-            let source = self.source.clone();
-            self.session_error(&source, source::SIGNED_OUT, cx);
+            let hub = self.hub.clone();
+            self.session_error(&hub, &ProviderError::SignedOut, cx);
             if search_lost && self.view.kind() == ViewKind::Search {
                 let query = self.query.clone();
                 self.submit_query(query, cx);
@@ -245,27 +279,27 @@ impl Model {
     /// Turns an error from an account call into the expired-session state, when that is what it
     /// is. Answers whether it was one.
     ///
-    /// `from` is the source the failed call was made with: an answer that comes back after the
-    /// app already moved to another source (a login that finished meanwhile) says nothing about
-    /// the current session. When the session really is gone, everything that depended on it is
+    /// `from` is the hub the failed call was made with: an answer that comes back after the app
+    /// already moved to another provider (a login that finished meanwhile) says nothing about the
+    /// current session, since every swap makes a new hub. When the session really is gone, everything that depended on it is
     /// reset: the app goes back to the public catalog, the library is forgotten and the start page
     /// loads again, so the pages that held rejected cookies recover without a restart.
     pub fn session_error(
         &mut self,
-        from: &std::sync::Arc<dyn source::MusicSource>,
-        error: &str,
+        from: &Arc<Hub>,
+        error: &ProviderError,
         cx: &mut gpui::Context<Self>,
     ) -> bool {
-        if !is_signed_out(error) {
+        if !error.is_signed_out() {
             return false;
         }
-        if !std::sync::Arc::ptr_eq(from, &self.source) || self.account.expired {
+        if !Arc::ptr_eq(from, &self.hub) || self.account.expired {
             return true;
         }
         self.account.expired = true;
         self.account.signed_in = false;
         self.account.info = Load::Idle;
-        self.source = std::sync::Arc::new(source::YtMusicSource::new("es", "CL"));
+        self.replace_provider(providers::anonymous_ytm("es", "CL"));
         self.library_clear();
         if self.view.kind() == ViewKind::Library {
             self.go_home(cx);
@@ -355,9 +389,9 @@ impl Model {
 }
 
 /// The message of a failed load, when it failed.
-fn load_error(load: &Load<impl Sized>) -> Option<&str> {
+fn load_error(load: &Load<impl Sized>) -> Option<&LoadError> {
     match load {
-        Load::Failed(error) => Some(error.as_ref()),
+        Load::Failed(error) => Some(error),
         _ => None,
     }
 }
@@ -596,7 +630,7 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
                     .child("Viendo tu cuenta…"),
             )
             .into_any_element(),
-        (Load::Failed(error), true) if !is_signed_out(error) => div()
+        (Load::Failed(error), true) if !error.is_signed_out() => div()
             .text_size(px(13.))
             .text_color(s.on_surface_variant)
             .child(format!("No se pudo leer tu cuenta: {error}"))

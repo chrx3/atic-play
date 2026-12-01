@@ -49,6 +49,20 @@ impl Hub {
         Self { providers: kept }
     }
 
+    /// A new hub where `provider` takes the place of the one with the same id (same position in
+    /// the order of preference), or goes last when there is none. The hub itself never changes,
+    /// so calls already running keep the provider they started with: swap the `Arc<Hub>` you
+    /// hold, for example after a login or a changed server address.
+    pub fn replacing(&self, provider: Arc<dyn Provider>) -> Hub {
+        let id = provider.info().id;
+        let mut providers = self.providers.clone();
+        match providers.iter().position(|other| other.info().id == id) {
+            Some(index) => providers[index] = provider,
+            None => providers.push(provider),
+        }
+        Hub::new(providers)
+    }
+
     pub fn providers(&self) -> &[Arc<dyn Provider>] {
         &self.providers
     }
@@ -283,6 +297,27 @@ mod tests {
         ]);
         assert_eq!(hub.providers().len(), 1);
         assert!(hub.by_id("ytm").unwrap().info().capabilities.stream);
+    }
+
+    #[test]
+    fn replacing_swaps_in_place_and_leaves_the_old_hub_alone() {
+        let hub = hub();
+        let before = hub.by_id("ytm").unwrap().clone();
+        let newer: Arc<dyn Provider> = Arc::new(FakeProvider::new("ytm", Capabilities::default()));
+        let swapped = hub.replacing(newer.clone());
+        let ids: Vec<String> = swapped.infos().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, ["ytm", "casa"]);
+        assert!(Arc::ptr_eq(swapped.by_id("ytm").unwrap(), &newer));
+        assert!(!swapped.by_id("ytm").unwrap().info().capabilities.stream);
+        assert!(swapped.by_id("casa").is_some());
+        // The hub that was already in use still has the provider it had.
+        assert!(Arc::ptr_eq(hub.by_id("ytm").unwrap(), &before));
+        // An id the hub did not have goes last; an invalid one is left out as in `new`.
+        let added = hub.replacing(Arc::new(FakeProvider::new("nuevo", full_caps())));
+        assert_eq!(added.providers().len(), 3);
+        assert_eq!(added.infos()[2].id, "nuevo");
+        let invalid = hub.replacing(Arc::new(FakeProvider::new("Mal Id", full_caps())));
+        assert_eq!(invalid.providers().len(), 2);
     }
 
     #[test]

@@ -38,9 +38,10 @@ use gpui_m3::{
 
 use crate::covers::{ArtSize, CoverCache};
 use crate::icons::icon;
-use crate::model::{Load, Model, View, ViewKind, length_text, total_duration};
+use crate::model::{Load, LoadError, Model, View, ViewKind, length_text, total_duration};
 use crate::motion::{CALM, CALM_SECS, calm_ease};
-use crate::source::{AlbumCard, AlbumDetail, ArtistCard, Card, PlaylistCard, Shelf, Track, clock_text};
+use crate::model::clock_text;
+use play_provider::{AlbumCard, AlbumDetail, ArtistCard, Card, PlaylistCard, Shelf, Track};
 
 const PAD: f32 = 20.;
 const TILE: f32 = 164.;
@@ -1218,7 +1219,7 @@ impl Page {
     fn artist_body(
         &mut self,
         s: &Scheme,
-        load: Load<Arc<crate::source::ArtistDetail>>,
+        load: Load<Arc<play_provider::ArtistDetail>>,
         dark: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2338,7 +2339,7 @@ fn hint_block(s: &Scheme, icon_name: &str, title: &str, text: &str) -> AnyElemen
 /// A failed load, with a retry: the layer's technical detail becomes a human sentence.
 pub(crate) fn error_block(
     s: &Scheme,
-    error: &str,
+    error: &LoadError,
     title: &str,
     retry: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -2378,10 +2379,10 @@ pub(crate) fn error_block(
 
 /// One of a few human sentences instead of the layer's technical string. The detail is already in
 /// the log: every load logs its own failure, so this does not (it runs on every frame).
-pub(crate) fn human_error(error: &str) -> String {
-    crate::source::friendly(error)
-        .unwrap_or("No se pudo cargar esta página. Prueba de nuevo en un momento.")
-        .to_string()
+pub(crate) fn human_error(error: &LoadError) -> String {
+    error
+        .friendly()
+        .unwrap_or_else(|| "No se pudo cargar esta página. Prueba de nuevo en un momento.".to_string())
 }
 
 #[cfg(test)]
@@ -2390,12 +2391,18 @@ mod tests {
 
     #[test]
     fn errors_become_sentences_without_the_technical_detail() {
-        assert!(human_error("network error: dns lookup failed").contains("conexión"));
-        assert!(human_error("blocked: YouTube Music refused the request (HTTP 403)").contains("rechazó"));
-        assert!(human_error("rate-limited: slow down").contains("limitando"));
-        assert!(human_error("timed-out: read").contains("tardó"));
-        let generic = human_error("something nobody planned for");
+        use play_provider::ProviderError;
+        use play_ytmusic::Error;
+        let from_client = |error: Error| human_error(&LoadError::from(crate::providers::map_error(error)));
+        assert!(from_client(Error::Network("dns lookup failed".into())).contains("conexión"));
+        assert!(from_client(Error::Blocked("HTTP 403".into())).contains("rechazó"));
+        assert!(from_client(Error::RateLimited { retry_after: None }).contains("limitando"));
+        assert!(from_client(Error::Timeout("read".into())).contains("tardó"));
+        // What has no sentence of its own gets the generic one, never the detail.
+        let generic = from_client(Error::Parse("something nobody planned for".into()));
         assert!(generic.starts_with("No se pudo cargar"));
         assert!(!generic.contains("planned"));
+        let other = human_error(&LoadError::from(ProviderError::Other("algo raro".into())));
+        assert!(other.starts_with("No se pudo cargar") && !other.contains("raro"));
     }
 }

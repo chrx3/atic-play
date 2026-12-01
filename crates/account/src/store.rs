@@ -64,6 +64,9 @@ struct FileSession {
 pub struct Store {
     service: String,
     user: String,
+    /// Directory that replaces the real data directory (tests only, macOS file store).
+    #[cfg(target_os = "macos")]
+    dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Store {
@@ -78,6 +81,18 @@ impl Store {
         Self {
             service: service.into(),
             user: user.into(),
+            #[cfg(target_os = "macos")]
+            dir: None,
+        }
+    }
+
+    /// A store under the default service whose file lives in `dir` instead of the user's data
+    /// directory, named after `user` as usual. It lets tests run without touching real files.
+    #[cfg(target_os = "macos")]
+    pub fn file_in(dir: impl Into<std::path::PathBuf>, user: impl Into<String>) -> Self {
+        Self {
+            dir: Some(dir.into()),
+            ..Self::new(SERVICE, user)
         }
     }
 
@@ -124,14 +139,17 @@ impl Store {
     /// Where the session file lives on macOS.
     #[cfg(target_os = "macos")]
     fn path(&self) -> anyhow::Result<std::path::PathBuf> {
-        let home = std::env::var_os("HOME")
-            .filter(|home| !home.is_empty())
-            .ok_or_else(|| anyhow!("HOME is not set: there is no place for the session"))?;
         let name = format!(
             "{}-{}.json",
             file_part(&self.service),
             file_part(&self.user)
         );
+        if let Some(dir) = &self.dir {
+            return Ok(dir.join(name));
+        }
+        let home = std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .ok_or_else(|| anyhow!("HOME is not set: there is no place for the session"))?;
         Ok(std::path::PathBuf::from(home)
             .join("Library")
             .join("Application Support")

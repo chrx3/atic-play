@@ -266,6 +266,15 @@ impl StreamCache {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Drops every cached stream of one song, whatever quality it was asked at. The player calls
+    /// it when a url that was still "fresh" turned out dead, so the next resolve asks again.
+    /// Answers how many were dropped.
+    pub fn forget(&mut self, provider: &str, native_id: &str) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|key, _| !(key.provider == provider && key.native_id == native_id));
+        before - self.entries.len()
+    }
 }
 
 #[cfg(test)]
@@ -442,6 +451,20 @@ mod tests {
         let other = StreamKey { max: Quality::Low, ..key("a") };
         assert!(cache.get(&other, at(T0)).is_none());
         assert!(cache.get(&key("a"), at(T0)).is_some());
+    }
+
+    #[test]
+    fn forgetting_a_song_drops_it_at_every_quality_and_only_it() {
+        let mut cache = StreamCache::default();
+        cache.put(key("a"), stream_expiring(T0 + 3600), at(T0));
+        cache.put(StreamKey { max: Quality::Low, ..key("a") }, stream_expiring(T0 + 3600), at(T0));
+        cache.put(key("b"), stream_expiring(T0 + 3600), at(T0));
+        cache.put(StreamKey { provider: "casa".into(), ..key("a") }, stream_expiring(T0 + 3600), at(T0));
+        assert_eq!(cache.forget("ytm", "a"), 2);
+        assert!(cache.get(&key("a"), at(T0)).is_none());
+        assert!(cache.get(&key("b"), at(T0)).is_some());
+        assert!(cache.get(&StreamKey { provider: "casa".into(), ..key("a") }, at(T0)).is_some());
+        assert_eq!(cache.forget("ytm", "a"), 0);
     }
 
     #[test]

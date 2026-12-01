@@ -5,7 +5,7 @@ use std::fmt;
 use crate::error::ProviderError;
 use crate::quality::StreamRequest;
 use crate::stream::StreamInfo;
-use crate::types::{AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, PlaylistCard, SearchResults, Shelf, Track};
+use crate::types::{AccountInfo, AlbumCard, AlbumDetail, ArtistCard, ArtistDetail, PlaylistCard, SearchResults, Shelf, Track};
 
 /// What a provider can do. The UI hides what is `false` and [`resolve`](crate::resolve) skips
 /// providers that cannot play or look songs up.
@@ -144,6 +144,11 @@ pub trait Provider: Send + Sync + 'static {
     }
 
     fn library_artists(&self) -> Result<Vec<ArtistCard>, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    /// The signed-in account, for providers that have one.
+    fn account(&self) -> Result<AccountInfo, ProviderError> {
         Err(ProviderError::Unsupported)
     }
 

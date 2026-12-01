@@ -21,7 +21,7 @@ use crate::icons::icon;
 use crate::library::LibTab;
 use crate::model::{Load, Model};
 use crate::settings;
-use crate::source::Track;
+use play_provider::Track;
 
 /// What is open, if anything.
 pub struct Dialogs {
@@ -89,7 +89,7 @@ impl Model {
         self.dialogs.song = None;
         self.dialogs.shortcuts = false;
         self.dialogs.add = Some(track);
-        if self.source.signed_in() {
+        if self.provider_signed_in() {
             if self.library.playlists.ready().is_none() {
                 self.library_retry(LibTab::Playlists, cx);
             }
@@ -314,7 +314,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
                     .py(px(18.))
                     .text_size(px(13.))
                     .text_color(s.error)
-                    .child(crate::page::human_error(&format!("No se pudieron cargar tus listas: {error}"))),
+                    .child(crate::page::human_error(&error)),
             );
         }
         Load::Ready(lists) if lists.is_empty() => {

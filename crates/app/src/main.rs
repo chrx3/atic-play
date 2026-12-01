@@ -57,13 +57,14 @@ mod model;
 mod motion;
 mod page;
 mod player;
+mod providers;
 mod queue;
 mod settings;
 mod shortcuts;
-mod source;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
@@ -73,6 +74,7 @@ use gpui::{
     Subscription, TitlebarOptions, Window, WindowAppearance, WindowBounds, WindowOptions, canvas,
     div, point, prelude::FluentBuilder as _, px, size,
 };
+use play_provider::ResolveCache;
 use gpui_m3::{
     Icon, IconButton, MotionSettings, RailItem, Shape, ShapeName, Theme, ThemeReveal, Toast,
     Toolbar, ToolbarItem, motion::animate_f32, theme_reveal_at,
@@ -91,7 +93,7 @@ use shortcuts::{
     SeekForward, ShowShortcuts, ToggleLike, ToggleMute, TogglePlay, ToggleShuffle, VolumeDown,
     VolumeUp,
 };
-use source::Track;
+use play_provider::Track;
 
 /// Height of the band under the page that holds the playing bar.
 const BAND: f32 = 96.;
@@ -961,9 +963,9 @@ async fn seed_track(model: &Entity<Model>, cx: &mut gpui::AsyncApp) -> Option<Tr
     let playlist = model
         .update(cx, |model, _| model.first_home_playlist())
         .unwrap_or(None)?;
-    let source = model.update(cx, |model, _| model.source.clone()).ok()?;
+    let hub = model.update(cx, |model, _| model.hub.clone()).ok()?;
     let list = cx
-        .background_spawn(async move { source.playlist(&playlist.id) })
+        .background_spawn(async move { hub.playlist(&playlist.id) })
         .await;
     let list = match list {
         Ok(list) => list,
@@ -1037,8 +1039,11 @@ fn main() {
         #[cfg(target_os = "macos")]
         menus::init(cx);
             set_app_icon();
-            let source = source::from_env();
-            log::info!("music source: {}", source.name());
+            let hub = providers::hub_from_env();
+            let names: Vec<String> = hub.infos().into_iter().map(|info| info.name).collect();
+            log::info!("music sources: {}", names.join(", "));
+            let prefs = settings::music();
+            let resolve_cache = Arc::new(ResolveCache::with_matches(settings::load_matches()));
             // The window: what was saved, or ATIC_PLAY_SIZE for a design review, or the default.
             let (window_size, min_size) = match dev::size() {
                 Some((width, height)) => (
@@ -1084,7 +1089,7 @@ fn main() {
                             WindowAppearance::Dark | WindowAppearance::VibrantDark
                         );
                         dev::set_system_dark(system_dark);
-                        let model = cx.new(|cx| Model::new(source, cx));
+                        let model = cx.new(|cx| Model::new(hub, prefs, resolve_cache, cx));
                         if let Some(volume) = volume {
                             model.update(cx, |model, cx| model.set_volume(volume, cx));
                         }

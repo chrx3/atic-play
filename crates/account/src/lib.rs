@@ -20,6 +20,7 @@
 
 mod import;
 mod login;
+mod provider_secret;
 #[cfg(not(target_os = "macos"))]
 mod secret;
 mod store;
@@ -32,6 +33,9 @@ use std::time::SystemTime;
 pub use cookies::Cookie;
 pub use import::{import_cookies, import_cookies_with, parse_cookie_import};
 pub use login::{LOGIN_TIMEOUT, LoginCancel, run_login_cancellable};
+pub use provider_secret::{
+    Secret, delete_provider_secret, load_provider_secret, save_provider_secret,
+};
 pub use store::{SERVICE, Store, USER};
 
 /// The session of an account: the cookies that say who the user is.

@@ -64,12 +64,13 @@ pub enum Codec {
     Vorbis,
     Opus,
     Wav,
+    Aiff,
     Other(String),
 }
 
 impl Codec {
     pub fn lossless(&self) -> bool {
-        matches!(self, Codec::Flac | Codec::Alac | Codec::Wav)
+        matches!(self, Codec::Flac | Codec::Alac | Codec::Wav | Codec::Aiff)
     }
 
     /// Short name for badges.
@@ -82,6 +83,7 @@ impl Codec {
             Codec::Vorbis => "Vorbis".into(),
             Codec::Opus => "Opus".into(),
             Codec::Wav => "WAV".into(),
+            Codec::Aiff => "AIFF".into(),
             Codec::Other(name) => name.to_uppercase(),
         }
     }
@@ -208,6 +210,7 @@ mod tests {
         assert!(Codec::Flac.lossless());
         assert!(Codec::Alac.lossless());
         assert!(Codec::Wav.lossless());
+        assert!(Codec::Aiff.lossless());
         assert!(!Codec::Aac.lossless());
         assert!(!Codec::Other("flac-ish".into()).lossless());
         assert!(StreamFormat::lossless_pcm(Codec::Alac, 16, 44_100).lossless());

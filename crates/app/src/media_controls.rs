@@ -15,7 +15,7 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use crate::source::Track;
+use play_provider::Track;
 
 /// How often the position is pushed to the panel: it interpolates between updates, and a write
 /// per tick would keep the UI thread busy for nothing.
@@ -453,6 +453,7 @@ mod tests {
             album_id: None,
             duration: Some(Duration::from_secs(222)),
             thumbnail: Some("https://example.test/art.jpg".into()),
+            ..Track::default()
         };
         let shown = Now::of(
             Some(&track),

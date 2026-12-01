@@ -470,6 +470,7 @@ dependencies = [
  "play-account",
  "play-audio",
  "play-lyrics",
+ "play-provider",
  "play-ytmusic",
  "raw-window-handle",
  "serde",

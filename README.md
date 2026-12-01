@@ -8,7 +8,7 @@ Reproduce tu biblioteca, tus listas y tus me gusta sin navegador, con letras sin
 [LRCLIB](https://lrclib.net), el panel de medios del sistema («Ahora suena», teclas multimedia) y
 los colores de la portada que suena.
 
-Este repositorio es la reescritura limpia del proyecto: licencia **MIT OR Apache-2.0**, cinco
+Este repositorio es la reescritura limpia del proyecto: licencia **MIT OR Apache-2.0**, ocho
 crates y ningún código de otros reproductores.
 
 > Proyecto personal, no afiliado a Google ni a YouTube. Usa tu propia cuenta.
@@ -35,7 +35,10 @@ crates y ningún código de otros reproductores.
 | `crates/audio` (`play-audio`) | Motor de audio: descarga por rangos HTTP, decodifica con Symphonia y suena con cpal. |
 | `crates/lyrics` (`play-lyrics`) | Letras sincronizadas de LRCLIB y parser LRC. |
 | `crates/account` (`play-account`) | Sesión de Google (almacén del sistema y ventana de login `atic-play-login`). |
-| `crates/app` (`atic-play`) | La app GPUI: riel, páginas, cola, letra, panel de medios, ajustes. |
+| `crates/provider` (`play-provider`) | Contrato de proveedor de música, `Hub` con ids compuestos (`proveedor:id`), resolución de audio con respaldo entre proveedores, emparejamiento por ISRC o metadatos y preferencias de calidad. |
+| `crates/subsonic` (`play-subsonic`) | Proveedor Subsonic / OpenSubsonic (Navidrome, Airsonic). |
+| `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas y suena desde el disco. |
+| `crates/app` (`atic-play`) | La app GPUI: riel, páginas, cola, letra, panel de medios, ajustes. Hoy usa YouTube Music como único proveedor del `Hub`. |
 
 ## Requisitos
 

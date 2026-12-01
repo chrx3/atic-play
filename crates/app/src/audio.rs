@@ -5,9 +5,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::time::Duration;
 
-use play_audio::{Event, Player, Source};
-
-use crate::source::StreamInfo;
+use play_audio::{Event, Player, Source, TrackOptions};
+use play_provider::{StreamInfo, StreamLocation};
 
 pub struct Engine {
     player: Option<Rc<Player>>,
@@ -57,15 +56,24 @@ impl Engine {
         }
     }
 
-    /// Loads `stream` and starts it `start` into the song (zero for the beginning).
+    /// Loads `stream` and starts it `start` into the song (zero for the beginning): from the
+    /// network for a remote stream, straight from the disk for a file.
     pub fn load_at(&self, stream: &StreamInfo, start: Duration) -> bool {
-        let source = Source {
-            url: stream.url.clone(),
-            headers: stream.headers.clone(),
-            content_length: stream.content_length,
-            gain_db: stream.gain_db,
-        };
-        self.with(|player| player.load_at(source, start))
+        match &stream.location {
+            StreamLocation::Http { url, headers, len } => {
+                let source = Source {
+                    url: url.clone(),
+                    headers: headers.clone(),
+                    content_length: *len,
+                    gain_db: stream.gain_db,
+                };
+                self.with(|player| player.load_at(source, start))
+            }
+            StreamLocation::File(path) => {
+                let options = TrackOptions { gain_db: stream.gain_db, peak: None };
+                self.with(|player| player.load_file_at(path.clone(), start, options))
+            }
+        }
     }
 
     pub fn play(&self) -> bool {
