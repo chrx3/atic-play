@@ -43,6 +43,8 @@ pub struct Dialogs {
     pub about: bool,
     /// Preferencias (tema, movimiento, registros).
     pub preferences: bool,
+    /// The "Ecualizador" dialog (from Preferencias or the "Reproduciendo" sheet).
+    pub eq_open: bool,
     /// The name of the playlist being created.
     pub text: Entity<TextField>,
     /// The cookies pasted by hand in the account sheet.
@@ -80,6 +82,7 @@ impl Dialogs {
             shortcuts: false,
             about: false,
             preferences: false,
+            eq_open: false,
             text,
             cookies,
             lb_token: cx.new(|cx| TextField::new(cx).label("Token").placeholder("Tu token").secret(true)),
@@ -98,6 +101,7 @@ impl Dialogs {
         self.shortcuts = false;
         self.about = false;
         self.preferences = false;
+        self.eq_open = false;
         cx.notify();
     }
 }
@@ -420,7 +424,7 @@ pub fn song_menu_button(
 
 /// Every dialog that is open, as one element for the shell to place over the window.
 pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
-    let (song, add, not_found, shortcuts, about, preferences, sources) = {
+    let (song, add, not_found, shortcuts, about, preferences, eq_open, sources) = {
         let model = model.read(cx);
         (
             model.dialogs.song.clone(),
@@ -429,11 +433,15 @@ pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
             model.dialogs.shortcuts,
             model.dialogs.about,
             model.dialogs.preferences,
+            model.dialogs.eq_open,
             model.sources.open,
         )
     };
     if sources {
         return Some(crate::sources_ui::dialog(model, cx));
+    }
+    if eq_open {
+        return Some(eq_dialog(model, cx));
     }
     if about {
         return Some(about_dialog(model, cx));
@@ -946,6 +954,7 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(listen_block(model, cx))
                 .child(lyrics_block(model, cx))
                 .child(audio_block(model, cx))
+                .child(playback_block(model, cx))
                 .children(menu_bar_block(model, cx))
                 .child(
                     div()
@@ -982,7 +991,14 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
 /// A title with what it does under it, and its control at the end. The texts shrink with the
 /// dialog (and the help wraps in the room that is left) while the control keeps its size, so a
 /// long help never pushes the switch out of the dialog.
-fn pref_row(s: &gpui_m3::Scheme, title: &'static str, help: &'static str, control: impl IntoElement) -> AnyElement {
+fn pref_row(
+    s: &gpui_m3::Scheme,
+    title: impl Into<String>,
+    help: impl Into<String>,
+    control: impl IntoElement,
+) -> AnyElement {
+    let title: String = title.into();
+    let help: String = help.into();
     div()
         .flex()
         .items_center()
@@ -1419,6 +1435,359 @@ fn output_picker(
             )
         })
         .into_any_element()
+}
+
+/// "Reproducción": gapless, crossfade, pitch, silence skipping and the way into the EQ.
+fn playback_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let (gapless, crossfade_secs, preserve_pitch, skip) = {
+        let state = model.read(cx);
+        (
+            state.gapless,
+            state.crossfade_secs,
+            state.preserve_pitch,
+            state.skip_silence,
+        )
+    };
+    let gapless_switch = {
+        let model = model.clone();
+        Switch::new("play-gapless", gapless).on_toggle(move |on, _, cx| {
+            model.update(cx, |model, cx| model.set_gapless(on, cx));
+        })
+    };
+    let crossfade_slider = {
+        let model = model.clone();
+        Slider::new("play-crossfade", f32::from(crossfade_secs), 0.0..=12.0)
+            .step(1.0)
+            .size(SliderSize::S)
+            .width(px(200.))
+            .on_change(move |value, _, cx| {
+                model.update(cx, |model, cx| model.set_crossfade(value as u8, cx));
+            })
+    };
+    let pitch_switch = {
+        let model = model.clone();
+        Switch::new("play-pitch", preserve_pitch).on_toggle(move |on, _, cx| {
+            model.update(cx, |model, cx| model.set_preserve_pitch(on, cx));
+        })
+    };
+    let skip_switch = {
+        let model = model.clone();
+        Switch::new("play-skip", skip.enabled).on_toggle(move |on, _, cx| {
+            let mut next = model.read(cx).skip_silence;
+            next.enabled = on;
+            model.update(cx, |model, cx| model.set_skip_silence(next, cx));
+        })
+    };
+    let threshold_slider = {
+        let model = model.clone();
+        Slider::new("play-skip-db", skip.threshold_db, -60.0..=-30.0)
+            .step(1.0)
+            .size(SliderSize::S)
+            .width(px(200.))
+            .on_change(move |value, _, cx| {
+                let mut next = model.read(cx).skip_silence;
+                next.threshold_db = value;
+                model.update(cx, |model, cx| model.set_skip_silence(next, cx));
+            })
+    };
+    let length_slider = {
+        let model = model.clone();
+        Slider::new("play-skip-ms", skip.min_ms as f32, 200.0..=2000.0)
+            .step(50.0)
+            .size(SliderSize::S)
+            .width(px(200.))
+            .on_change(move |value, _, cx| {
+                let mut next = model.read(cx).skip_silence;
+                next.min_ms = value as u32;
+                model.update(cx, |model, cx| model.set_skip_silence(next, cx));
+            })
+    };
+    let eq_button = {
+        let model = model.clone();
+        Button::new("play-eq", "Ecualizador").tonal().icon("gauge").on_click(
+            move |_, _, cx| {
+                model.update(cx, |model, cx| {
+                    model.dialogs.eq_open = true;
+                    cx.notify();
+                });
+            },
+        )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Reproducción"))
+        .child(pref_row(
+            &s,
+            "Reproducción sin pausas",
+            "Une una canción con la siguiente sin cortes.",
+            gapless_switch,
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(13.)).text_color(s.on_surface).child("Fundido entre canciones"))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(s.on_surface_variant)
+                                .child(crate::playback::crossfade_label(crossfade_secs)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(crossfade_slider)
+                        .child(
+                            Button::new("play-xfade-off", "Apagar")
+                                .text()
+                                .disabled(crossfade_secs == 0)
+                                .on_click({
+                                    let model = model.clone();
+                                    move |_, _, cx| model.update(cx, |model, cx| model.set_crossfade(0, cx))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(s.on_surface_variant)
+                        .child("No se aplica con velocidad distinta de 1× ni tras saltar manualmente."),
+                ),
+        )
+        .child(pref_row(
+            &s,
+            "Mantener el tono al cambiar la velocidad",
+            "A otro tempo con el mismo tono.",
+            pitch_switch,
+        ))
+        .child(pref_row(
+            &s,
+            "Omitir silencios largos",
+            "Acorta las pausas del medio. No recorta el inicio ni el final de las canciones.",
+            skip_switch,
+        ))
+        .when(skip.enabled, |column| {
+            column
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(13.)).text_color(s.on_surface).child("Umbral"))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(s.on_surface_variant)
+                                .child(format!("{} dB", skip.threshold_db as i32)),
+                        ),
+                )
+                .child(threshold_slider)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(px(13.)).text_color(s.on_surface).child("Duración mínima"))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(s.on_surface_variant)
+                                .child(format!("{} ms", skip.min_ms)),
+                        ),
+                )
+                .child(length_slider)
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(eq_button)
+                .child(
+                    Button::new("play-eq-reset", "Restablecer")
+                        .text()
+                        .on_click({
+                            let model = model.clone();
+                            move |_, _, cx| model.update(cx, |model, cx| model.reset_eq(cx))
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+/// "Ecualizador": ten bands, preamp, presets, headroom and reset. Horizontal sliders: the most
+/// legible with mouse and keyboard. Every move is heard at once; the file is written shortly
+/// after (see `Model::playback_changed`).
+fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let eq = model.read(cx).eq;
+    let detected = crate::eq::detect_preset(&eq.bands);
+    let preset_label = detected.map_or("Personalizado".to_string(), |preset| crate::eq::preset_name(preset).to_string());
+    let enabled_switch = {
+        let model = model.clone();
+        Switch::new("eq-enabled", eq.enabled).on_toggle(move |on, _, cx| {
+            model.update(cx, |model, cx| model.set_eq_enabled(on, cx));
+        })
+    };
+    let headroom_switch = {
+        let model = model.clone();
+        Switch::new("eq-headroom", eq.auto_headroom).on_toggle(move |on, _, cx| {
+            let mut next = model.read(cx).eq;
+            next.auto_headroom = on;
+            model.update(cx, |model, cx| model.set_eq(next, cx));
+        })
+    };
+    let mut presets = div().flex().flex_col().gap(px(2.));
+    for (index, (preset, name)) in crate::eq::PRESETS.iter().enumerate() {
+        let preset = *preset;
+        let selected = detected == Some(preset);
+        let model = model.clone();
+        presets = presets.child(
+            ChoiceRow::radio(("eq-preset", index), *name, selected).on_click(move |_, _, cx| {
+                let bands = play_audio::EqSettings::preset(preset).bands;
+                model.update(cx, |model, cx| {
+                    let mut next = model.eq;
+                    next.enabled = true;
+                    next.bands = bands;
+                    model.set_eq(next, cx);
+                });
+            }),
+        );
+    }
+    let mut bands = div().flex().flex_col().gap(px(8.));
+    for (index, freq) in play_audio::EQ_BAND_FREQUENCIES.iter().enumerate() {
+        let gain = eq.bands[index];
+        let slider = {
+            let model = model.clone();
+            Slider::new(("eq-band", index), gain, -12.0..=12.0)
+                .centered()
+                .step(0.5)
+                .size(SliderSize::S)
+                .width(px(220.))
+                .on_change(move |value, _, cx| {
+                    model.update(cx, |model, cx| {
+                        let mut next = model.eq;
+                        next.bands[index] = value;
+                        model.set_eq(next, cx);
+                    });
+                })
+        };
+        bands = bands.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .w(px(64.))
+                        .text_size(px(12.5))
+                        .text_color(s.on_surface)
+                        .child(freq_label(*freq)),
+                )
+                .child(slider)
+                .child(
+                    div()
+                        .w(px(64.))
+                        .text_right()
+                        .text_size(px(12.5))
+                        .text_color(s.on_surface_variant)
+                        .child(crate::eq::db_label(gain)),
+                ),
+        );
+    }
+    let preamp = {
+        let model = model.clone();
+        Slider::new("eq-preamp", eq.preamp_db, -12.0..=12.0)
+            .centered()
+            .step(0.5)
+            .size(SliderSize::S)
+            .width(px(220.))
+            .on_change(move |value, _, cx| {
+                model.update(cx, |model, cx| {
+                    let mut next = model.eq;
+                    next.preamp_db = value;
+                    model.set_eq(next, cx);
+                });
+            })
+    };
+    Dialog::new("eq")
+        .on_dismiss(dismiss(model))
+        .icon(icon("gauge"))
+        .title("Ecualizador")
+        .width(px(520.))
+        .child(
+            div()
+                .id("eq-scroll")
+                .max_h(px(520.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(pref_row(&s, "Ecualizador", format!("Preset: {preset_label}"), enabled_switch))
+                .child(presets)
+                .child(bands)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(div().text_size(px(13.)).text_color(s.on_surface).child("Preamp"))
+                        .child(preamp)
+                        .child(
+                            div()
+                                .w(px(64.))
+                                .text_right()
+                                .text_size(px(12.5))
+                                .text_color(s.on_surface_variant)
+                                .child(crate::eq::db_label(eq.preamp_db)),
+                        ),
+                )
+                .child(pref_row(
+                    &s,
+                    "Margen automático",
+                    "Compensa los realces para no saturar.",
+                    headroom_switch,
+                )),
+        )
+        .action(
+            Button::new("eq-reset", "Restablecer").on_click({
+                let model = model.clone();
+                move |_, _, cx| model.update(cx, |model, cx| model.reset_eq(cx))
+            }),
+        )
+        .action(Button::new("eq-done", "Listo").filled().on_click(dismiss(model)))
+        .into_any_element()
+}
+
+/// "31 Hz", "1 kHz": short labels for the ten EQ bands.
+fn freq_label(freq: f64) -> String {
+    if freq >= 1000.0 {
+        let khz = freq / 1000.0;
+        if (khz - khz.round()).abs() < 0.05 {
+            format!("{} kHz", khz.round() as u32)
+        } else {
+            format!("{} kHz", format!("{khz:.1}").replace('.', ","))
+        }
+    } else if (freq - freq.round()).abs() < 0.05 {
+        format!("{} Hz", freq.round() as u32)
+    } else {
+        format!("{} Hz", format!("{freq:.1}").replace('.', ","))
+    }
 }
 
 /// Shows the folder with the log file in the file manager.
