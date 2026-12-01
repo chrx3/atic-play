@@ -12,6 +12,36 @@ pub fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(&path).unwrap_or_else(|err| panic!("no se pudo leer {path}: {err}"))
 }
 
+/// Writes interleaved `f32` samples as 16-bit PCM WAV (for tests that need a track longer
+/// than the fixtures) and returns its path, in the temp dir.
+pub fn write_wav(name: &str, samples: &[f32], channels: u16, rate: u32) -> std::path::PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!("atic-play-{}-{name}", std::process::id()));
+    let data: Vec<u8> = samples
+        .iter()
+        .flat_map(|&sample| {
+            let pcm = (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            pcm.to_le_bytes()
+        })
+        .collect();
+    let mut wav = Vec::with_capacity(44 + data.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&channels.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * channels as u32 * 2).to_le_bytes());
+    wav.extend_from_slice(&(channels * 2).to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    std::fs::write(&path, wav).unwrap_or_else(|err| panic!("no se pudo escribir {}: {err}", path.display()));
+    path
+}
+
 /// A file served over HTTP.
 pub struct Server {
     /// The URL to play.

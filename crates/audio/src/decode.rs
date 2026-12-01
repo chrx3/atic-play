@@ -22,6 +22,7 @@ use symphonia::core::units::{Time, TimeBase};
 
 use crate::http::{CancelHandle, HttpSource};
 use crate::queue::Block;
+use crate::silence::SilenceSkipper;
 use crate::{PlayedFormat, Shared, Track, dsp};
 
 /// A jump that lands more than this far before the target is not trimmed: a demuxer that is that
@@ -146,8 +147,12 @@ pub struct Preloaded {
     pub head: Vec<f32>,
     /// Wall frames in `head`.
     pub head_frames: usize,
-    /// Song time `head` covers (wall time times the speed it was decoded with).
+    /// Song time `head` covers (wall time times the speed it was decoded with, plus skipped
+    /// silences).
     pub head_song: Duration,
+    /// Skipped song time inside `head`: `(wall offset, skip)` pairs, so the engine can jump the
+    /// clock where the silence was.
+    pub head_skips: Vec<(u64, Duration)>,
     /// Whether the head holds the whole track (the worker saw the end of the file).
     pub complete: bool,
     /// The preloader probed a rate the device should switch to (native-rate mode): the engine
@@ -158,10 +163,12 @@ pub struct Preloaded {
 /// Opens `track` and decodes its start in the background while the current track plays.
 ///
 /// `speed`/`preserve_pitch` are baked into `head`, so a speed change discards the preload.
-/// Returns the format, the duration (when known) and the first seconds of audio at the device
-/// rate; the engine pushes `head` straight into the queue at the handover and carries on with a
-/// normal decoder from `head_song`. A track that fails to open or decode is an `Err` (the engine
+/// `skip` shortens long middle silences in `head` like the main decoder does. Returns the
+/// format, the duration (when known) and the first seconds of audio at the device rate; the
+/// engine pushes `head` straight into the queue at the handover and carries on with a normal
+/// decoder from `head_song`. A track that fails to open or decode is an `Err` (the engine
 /// drops it and ends the current track normally).
+#[allow(clippy::too_many_arguments)]
 pub fn preload_head(
     track: &Track,
     device_rate: u32,
@@ -169,6 +176,7 @@ pub fn preload_head(
     speed: f32,
     preserve_pitch: bool,
     native: bool,
+    skip: crate::SkipSilence,
     cancel: &AtomicBool,
 ) -> Result<Preloaded, String> {
     let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
@@ -242,6 +250,7 @@ pub fn preload_head(
             head: Vec::new(),
             head_frames: 0,
             head_song: Duration::ZERO,
+            head_skips: Vec::new(),
             complete: false,
             needs_rate_switch: true,
         });
@@ -464,7 +473,55 @@ pub fn preload_head(
     if head.is_empty() {
         return Err("el archivo no tiene audio que reproducir".into());
     }
-    let head_song = Duration::from_secs_f64(head_frames as f64 * speed as f64 / device_rate.max(1) as f64);
+    // Shorten long middle silences, streaming so the skip marks land where they belong.
+    let skip = skip.sanitized();
+    let (head, head_frames, head_song, head_skips) = match (skip.enabled, duration) {
+        (true, Some(total)) => {
+            let mut skipper = SilenceSkipper::new(
+                device_rate,
+                device_channels,
+                speed,
+                total,
+                Duration::ZERO,
+                skip.threshold_db,
+                skip.min_ms,
+            );
+        let mut kept: Vec<f32> = Vec::new();
+        let mut skips: Vec<(u64, Duration)> = Vec::new();
+        let mut frames_done = 0u64;
+        let mut chunk: Vec<f32> = Vec::new();
+        let drain = |skipper: &mut SilenceSkipper, kept: &mut Vec<f32>, skips: &mut Vec<(u64, Duration)>, frames_done: &mut u64, chunk: &mut Vec<f32>| {
+            loop {
+                let (got, skipped) = skipper.take(chunk, 1024);
+                if got == 0 {
+                    break;
+                }
+                if !skipped.is_zero() {
+                    skips.push((*frames_done, skipped));
+                }
+                kept.extend_from_slice(chunk);
+                *frames_done += got as u64;
+            }
+        };
+        for piece in head.chunks(2048 * device_channels.max(1)) {
+            let frames = piece.len() / device_channels.max(1);
+            skipper.feed(piece, frames);
+            drain(&mut skipper, &mut kept, &mut skips, &mut frames_done, &mut chunk);
+        }
+        skipper.flush();
+        drain(&mut skipper, &mut kept, &mut skips, &mut frames_done, &mut chunk);
+        let head_song = Duration::from_secs_f64(frames_done as f64 * speed as f64 / device_rate.max(1) as f64)
+                + skipper.skipped_total();
+            (kept, frames_done as usize, head_song, skips)
+        }
+        _ => {
+            let head_song = Duration::from_secs_f64(
+                head_frames as f64 * speed as f64 / device_rate.max(1) as f64,
+            );
+            let frames = head_frames;
+            (head, frames, head_song, Vec::new())
+        }
+    };
     let complete = saw_eof || duration.is_some_and(|total| head_song >= total);
     Ok(Preloaded {
         format: played,
@@ -472,6 +529,7 @@ pub fn preload_head(
         head,
         head_frames,
         head_song,
+        head_skips,
         complete,
         needs_rate_switch: false,
     })
@@ -668,6 +726,7 @@ impl AudioDecoder {
             let duration = Duration::from_secs_f64(frames as f64 / rate as f64);
             self.shared.set_track_duration(duration);
         }
+        let track_duration = self.shared.track_duration();
 
         let mut decoder =
             match symphonia::default::get_codecs().make(&params, &DecoderOptions::default()) {
@@ -682,6 +741,10 @@ impl AudioDecoder {
             self.generation,
             played_format(&params, file_rate, file_channels, self.device_rate),
         );
+        self.shared.set_container(
+            self.generation,
+            input.extension.clone().map(|extension| extension.to_ascii_uppercase()),
+        );
 
         let speed = self.shared.speed();
         let preserve_pitch = self.shared.preserve_pitch();
@@ -690,6 +753,23 @@ impl AudioDecoder {
         // ours changes the tempo at the same pitch afterwards.
         let stretcher_needed = preserve_pitch && (speed - 1.0).abs() > f32::EPSILON;
         let resample_ratio_speed = if preserve_pitch { 1.0 } else { speed };
+        // Long middle silences are shortened after resampling (at the device rate), from where
+        // this decoder starts. Without a known length the end cannot be protected, so the
+        // audio passes through untouched.
+        let skip_cfg = self.shared.skip_silence();
+        let mut skipper = if skip_cfg.enabled && let Some(duration) = track_duration {
+            Some(SilenceSkipper::new(
+                self.device_rate,
+                self.device_channels,
+                speed,
+                duration,
+                start,
+                skip_cfg.threshold_db,
+                skip_cfg.min_ms,
+            ))
+        } else {
+            None
+        };
 
         let mut resampling: Option<Resampling> = None;
         let mut stretcher: Option<dsp::TimeStretcher> = None;
@@ -707,6 +787,8 @@ impl AudioDecoder {
         // Frames at the start of the next packets to drop: a jump lands on the packet that holds
         // the target, which can start a little before it.
         let mut skip_frames = 0usize;
+        // What the download reported last round (for the stats view).
+        let mut last_downloaded = (0u64, 0u64);
 
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -723,6 +805,20 @@ impl AudioDecoder {
                         decoder.reset();
                         resampling = None;
                         stretcher = None;
+                        // The audio jumps: the silence guards start over from the target.
+                        if skipper.is_some() {
+                            skipper = track_duration.map(|duration| {
+                                SilenceSkipper::new(
+                                    self.device_rate,
+                                    self.device_channels,
+                                    speed,
+                                    duration,
+                                    target,
+                                    skip_cfg.threshold_db,
+                                    skip_cfg.min_ms,
+                                )
+                            });
+                        }
                     }
                     Err(err) if is_past_the_end(&err) => {
                         // A jump to the end (or beyond) is the end of the track, not a failure.
@@ -773,6 +869,7 @@ impl AudioDecoder {
 
             // The track is moving forward: the engine knows it is not stuck.
             self.shared.note_progress();
+            self.poll_download(&feed, &mut last_downloaded);
 
             let decoded = match decoder.decode(&packet) {
                 Ok(decoded) => decoded,
@@ -816,7 +913,7 @@ impl AudioDecoder {
                     loop {
                         match resampling_now.next_chunk(false) {
                             Ok(Some(chunk)) => {
-                                if !self.push_stretched(epoch, &chunk, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut started) {
+                                if !self.push_stretched(epoch, &chunk, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut skipper, &mut started) {
                                     break;
                                 }
                             }
@@ -833,7 +930,7 @@ impl AudioDecoder {
                     }
                     continue;
                 }
-                if !self.push_stretched(epoch, &interleaved, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut started) {
+                if !self.push_stretched(epoch, &interleaved, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut skipper, &mut started) {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
@@ -851,7 +948,7 @@ impl AudioDecoder {
                     &mut block,
                 );
                 let frames = block.len() / self.device_channels;
-                if !self.push(epoch, std::mem::take(&mut block), frames, &mut started) {
+                if !self.push(epoch, std::mem::take(&mut block), frames, &mut skipper, &mut started) {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
@@ -879,7 +976,7 @@ impl AudioDecoder {
             loop {
                 match resampling_now.next_chunk(false) {
                     Ok(Some(chunk)) => {
-                        if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut started) {
+                        if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut skipper, &mut started) {
                             stale = true;
                             break;
                         }
@@ -914,10 +1011,10 @@ impl AudioDecoder {
                 match resampling.next_chunk(true) {
                     Ok(Some(chunk)) => {
                         if stretcher_needed {
-                            if !self.push_stretched(epoch, &chunk, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut started) {
+                            if !self.push_stretched(epoch, &chunk, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut skipper, &mut started) {
                                 break;
                             }
-                        } else if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut started) {
+                        } else if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut skipper, &mut started) {
                             break;
                         }
                     }
@@ -941,13 +1038,35 @@ impl AudioDecoder {
                     break;
                 }
                 let out = std::mem::take(&mut stretched);
-                if !self.push(epoch, out, frames, &mut started) {
+                if !self.push(epoch, out, frames, &mut skipper, &mut started) {
+                    break;
+                }
+            }
+        }
+
+        // The end of the file: flush the silence skipper, so a trailing run is decided and the
+        // kept rest reaches the queue with its skip mark.
+        if reached_the_end
+            && !failed
+            && !cancel.load(Ordering::Relaxed)
+            && let Some(skipper) = skipper.as_mut()
+        {
+            skipper.flush();
+            let mut chunk = Vec::new();
+            loop {
+                let (got, skip) = skipper.take(&mut chunk, 1024);
+                if got == 0 {
+                    break;
+                }
+                let out = std::mem::take(&mut chunk);
+                if !self.push_block(epoch, out, got, skip, &mut started) {
                     break;
                 }
             }
         }
 
         feed.cancel();
+        self.poll_download(&feed, &mut last_downloaded);
         self.shared.queue.finish(epoch);
 
         if !failed && !started && !cancel.load(Ordering::Relaxed) {
@@ -965,12 +1084,13 @@ impl AudioDecoder {
         audio: &[f32],
         channels: usize,
         block: &mut Vec<f32>,
+        skipper: &mut Option<SilenceSkipper>,
         started: &mut bool,
     ) -> bool {
         block.clear();
         dsp::remix(audio, channels, self.device_channels, block);
         let frames = block.len() / self.device_channels;
-        self.push(epoch, std::mem::take(block), frames, started)
+        self.push(epoch, std::mem::take(block), frames, skipper, started)
     }
 
     /// Remixes `audio` to the device channels, stretches its tempo at the same pitch and hands
@@ -985,6 +1105,7 @@ impl AudioDecoder {
         remixed: &mut Vec<f32>,
         stretched: &mut Vec<f32>,
         block: &mut Vec<f32>,
+        skipper: &mut Option<SilenceSkipper>,
         started: &mut bool,
     ) -> bool {
         if stretcher.is_none() {
@@ -1003,15 +1124,54 @@ impl AudioDecoder {
             let out = std::mem::take(stretched);
             block.clear();
             block.extend_from_slice(&out);
-            if !self.push(epoch, std::mem::take(block), out_frames, started) {
+            if !self.push(epoch, std::mem::take(block), out_frames, skipper, started) {
                 return false;
             }
         }
         true
     }
 
-    /// Hands a block of audio to the device. Returns false when the block was too old.
-    fn push(&self, epoch: u64, samples: Vec<f32>, frames: usize, started: &mut bool) -> bool {
+    /// Hands a block of audio to the device, shortening silences on the way when the skipper is
+    /// on. Returns false when the block was too old.
+    fn push(
+        &self,
+        epoch: u64,
+        samples: Vec<f32>,
+        frames: usize,
+        skipper: &mut Option<SilenceSkipper>,
+        started: &mut bool,
+    ) -> bool {
+        if frames == 0 {
+            return true;
+        }
+        let Some(skipper) = skipper else {
+            return self.push_block(epoch, samples, frames, Duration::ZERO, started);
+        };
+        skipper.feed(&samples, frames);
+        let mut chunk = Vec::new();
+        loop {
+            let (got, skip) = skipper.take(&mut chunk, 1024);
+            if got == 0 {
+                break;
+            }
+            let out = std::mem::take(&mut chunk);
+            if !self.push_block(epoch, out, got, skip, started) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Hands a block of audio to the device, with `skip` of song time before it. Returns false
+    /// when the block was too old.
+    fn push_block(
+        &self,
+        epoch: u64,
+        samples: Vec<f32>,
+        frames: usize,
+        skip: Duration,
+        started: &mut bool,
+    ) -> bool {
         if frames == 0 {
             return true;
         }
@@ -1019,6 +1179,7 @@ impl AudioDecoder {
             samples,
             frames,
             channels: self.device_channels,
+            skip,
         };
         if !self.shared.queue.push(epoch, block) {
             return false;
@@ -1030,6 +1191,20 @@ impl AudioDecoder {
             self.shared.started_audio();
         }
         true
+    }
+
+    /// Copies the download counters into the shared stats (bytes for the bitrate estimate,
+    /// retries, and the download kept ahead of the reader).
+    fn poll_download(&self, feed: &Feed, last: &mut (u64, u64)) {
+        let Some(handle) = feed.0.as_ref() else { return };
+        let downloaded = handle.downloaded();
+        self.shared.add_downloaded(downloaded.saturating_sub(last.0));
+        last.0 = downloaded;
+        let retries = handle.retries();
+        self.shared.add_http_retries(retries.saturating_sub(last.1));
+        last.1 = retries;
+        self.shared.set_prefetch_bytes(handle.buffered());
+        self.shared.set_source_size(handle.total_len().unwrap_or(0));
     }
 }
 

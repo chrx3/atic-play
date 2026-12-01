@@ -4,6 +4,7 @@
 //! The device itself sits behind the [`Output`] trait, so the whole thing runs in the tests with
 //! no sound card.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -76,6 +77,8 @@ pub struct Engine<O: Output> {
     /// Preloaded head not yet in the queue (the queue was full): pumped a block at a time so
     /// the engine loop never blocks on a full queue.
     carry: Vec<f32>,
+    /// Skipped song time inside `carry`: `(wall offset from the carry start, skip)` pairs.
+    carry_skips: VecDeque<(u64, Duration)>,
     /// Whether `carry` plus what is queued is the whole next track (no continuing decoder).
     carry_complete: bool,
     /// When the queue drained while a preload was still decoding: the end waits this long for
@@ -115,6 +118,9 @@ struct ReadyTrack {
     head_frames: usize,
     /// Song time `head` covers (where the continuing decoder starts).
     head_song: Duration,
+    /// Skipped song time inside `head`: `(wall offset, skip)` pairs, rebased as the engine
+    /// queues the head in blocks.
+    head_skips: Vec<(u64, Duration)>,
     /// Whether `head` is the whole track (no continuing decoder needed).
     complete: bool,
     /// The preloader wants another device rate (native-rate mode): no gapless splice.
@@ -169,9 +175,11 @@ impl<O: Output> Engine<O> {
             pending: None,
             fading: None,
             carry: Vec::new(),
+            carry_skips: VecDeque::new(),
             carry_complete: false,
             takeover_wait: None,
         };
+        engine.shared.set_output_channels(format.channels);
         if let Some(message) = failure {
             engine.shared.report_error(message);
         }
@@ -253,6 +261,7 @@ impl<O: Output> Engine<O> {
                 }
                 self.output.pause();
                 self.shared.set_clock_running(false);
+                self.shared.set_audible(false);
                 self.shared.set_state(state::next(self.shared.state(), state::Change::Pause));
                 self.running = false;
             }
@@ -267,10 +276,13 @@ impl<O: Output> Engine<O> {
         self.cancel_preload();
         self.fading = None;
         self.carry.clear();
+        self.carry_skips.clear();
         self.carry_complete = false;
         self.shared.clear_format();
         self.shared.clear_track_duration();
         self.shared.set_normalization(track.gain_db(), track.peak());
+        self.shared.reset_track_meters();
+        self.shared.set_is_stream(matches!(track, Track::Http { .. }));
         self.shared.clear_resume_at();
         self.track = Some(track);
         self.rate_tried = false;
@@ -294,17 +306,19 @@ impl<O: Output> Engine<O> {
         self.cancel_preload();
         self.fading = None;
         self.carry.clear();
+        self.carry_skips.clear();
         self.carry_complete = false;
         self.shared.clear_format();
         self.shared.clear_track_duration();
         self.track = None;
         self.parked = None;
         self.shared.clear_resume_at();
-        self.shared.queue.reset();
+        self.shared.reset_queue();
         self.shared.set_clock_running(false);
         self.shared.seek_clock(Duration::ZERO);
         self.shared.set_state(State::Idle);
         self.running = false;
+        self.shared.set_audible(false);
         self.output.pause();
     }
 
@@ -327,6 +341,9 @@ impl<O: Output> Engine<O> {
                 self.running = true;
                 // While the track is loading the decoder says when the audio arrives.
                 self.shared.set_state(state::next(self.shared.state(), state::Change::Play));
+                if self.shared.state() == State::Playing {
+                    self.shared.set_audible(true);
+                }
             }
             _ => {}
         }
@@ -346,6 +363,7 @@ impl<O: Output> Engine<O> {
         self.cancel_preload();
         self.fading = None;
         self.carry.clear();
+        self.carry_skips.clear();
         self.carry_complete = false;
         let decoder_gone = self.decoder.as_ref().is_none_or(|decoder| decoder.is_finished());
         if decoder_gone || self.is_stopped() {
@@ -353,7 +371,7 @@ impl<O: Output> Engine<O> {
             self.restart(to, loading);
             return;
         }
-        let epoch = self.shared.queue.reset();
+        let epoch = self.shared.reset_queue();
         self.shared.request_seek(epoch, to);
         self.shared.seek_clock(to);
     }
@@ -369,7 +387,7 @@ impl<O: Output> Engine<O> {
             return false;
         }
         self.shared.take_seek();
-        let epoch = self.shared.queue.reset();
+        let epoch = self.shared.reset_queue();
         self.epoch = epoch;
         self.shared.seek_clock(start);
         self.shared.set_clock_running(false);
@@ -425,6 +443,7 @@ impl<O: Output> Engine<O> {
             log::debug!("engine: the device now runs at {} Hz", format.rate);
             self.format = format;
             self.shared.set_rate(format.rate);
+            self.shared.set_output_channels(format.channels);
         }
         self.restart(at, false);
     }
@@ -439,6 +458,7 @@ impl<O: Output> Engine<O> {
                 // A melting mix belongs to the old device: drop it, the preload survives.
                 self.fading = None;
                 self.carry.clear();
+                self.carry_skips.clear();
                 self.carry_complete = false;
                 self.running = false;
                 self.device_ok = false;
@@ -459,6 +479,7 @@ impl<O: Output> Engine<O> {
                 let at = self.shared.position();
                 self.format = format;
                 self.shared.set_rate(format.rate);
+                self.shared.set_output_channels(format.channels);
                 let was_ok = self.device_ok;
                 self.device_ok = true;
                 // Another device may take the rate of the track.
@@ -467,6 +488,7 @@ impl<O: Output> Engine<O> {
                 // and decode the next track ahead again at the new rate.
                 self.fading = None;
                 self.carry.clear();
+                self.carry_skips.clear();
                 self.carry_complete = false;
                 self.respawn_preload();
                 // A preload remembered while there was no device starts now.
@@ -514,6 +536,7 @@ impl<O: Output> Engine<O> {
                 let speed = shared.speed();
                 let preserve = shared.preserve_pitch();
                 let native = shared.native_rate();
+                let skip = shared.skip_silence();
                 let outcome = decode::preload_head(
                     &worker_track,
                     device_rate,
@@ -521,6 +544,7 @@ impl<O: Output> Engine<O> {
                     speed,
                     preserve,
                     native,
+                    skip,
                     &worker_cancel,
                 );
                 // Each preload owns its slot: an older worker writes to one nobody reads.
@@ -587,6 +611,7 @@ impl<O: Output> Engine<O> {
         let at = self.shared.position();
         self.fading = None;
         self.carry.clear();
+        self.carry_skips.clear();
         self.carry_complete = false;
         // The head was baked at the old speed: decode it again.
         if let Some(pending) = self.pending.take() {
@@ -631,6 +656,7 @@ impl<O: Output> Engine<O> {
                         head: pre.head,
                         head_frames: pre.head_frames,
                         head_song: pre.head_song,
+                        head_skips: pre.head_skips,
                         complete: pre.complete,
                         needs_rate_switch: pre.needs_rate_switch,
                     }),
@@ -656,17 +682,33 @@ impl<O: Output> Engine<O> {
             let frames = (self.carry.len() / channels).min(2048);
             if frames == 0 {
                 self.carry.clear();
+                self.carry_skips.clear();
                 break;
+            }
+            // The skips inside this block: only a queued block owns its skip.
+            let mut block_skip = Duration::ZERO;
+            let mut taken = 0usize;
+            for (i, &(offset, amount)) in self.carry_skips.iter().enumerate() {
+                if offset >= frames as u64 {
+                    break;
+                }
+                block_skip += amount;
+                taken = i + 1;
             }
             let block = crate::queue::Block {
                 samples: self.carry[..frames * channels].to_vec(),
                 frames,
                 channels,
+                skip: block_skip,
             };
             if !self.shared.queue.try_push(self.epoch, block) {
                 break;
             }
             self.carry.drain(..frames * channels);
+            self.carry_skips.drain(..taken);
+            for entry in self.carry_skips.iter_mut() {
+                entry.0 -= frames as u64;
+            }
         }
         if self.carry.is_empty() && self.carry_complete {
             self.carry_complete = false;
@@ -674,25 +716,42 @@ impl<O: Output> Engine<O> {
         }
     }
 
-    /// Pushes `audio` (interleaved, device channels) into the queue without blocking; what does
-    /// not fit waits in `carry`.
-    fn push_head(&mut self, audio: &[f32]) {
+    /// Pushes `head` (interleaved, device channels) into the queue without blocking, attaching
+    /// the skipped song time in `skips` (`(wall offset, skip)` pairs) to the blocks where the
+    /// silences were. What does not fit waits in `carry` (with its skips rebased to it).
+    fn push_head_skipped(&mut self, head: &[f32], skips: &[(u64, Duration)]) {
         let channels = self.format.channels.max(1);
-        let mut at = 0;
-        let frames_total = audio.len() / channels;
+        let frames_total = head.len() / channels;
+        let base = self.carry.len() / channels;
+        let mut at = 0usize;
+        let mut pending: VecDeque<(u64, Duration)> = skips.iter().copied().collect();
         while at < frames_total {
             let frames = (frames_total - at).min(2048);
+            let mut block_skip = Duration::ZERO;
+            while let Some(&(offset, _)) = pending.front() {
+                if offset >= (at + frames) as u64 {
+                    break;
+                }
+                let (offset, amount) = pending.pop_front().expect("the skip was there");
+                if offset >= at as u64 {
+                    block_skip += amount;
+                }
+            }
             let block = crate::queue::Block {
-                samples: audio[at * channels..(at + frames) * channels].to_vec(),
+                samples: head[at * channels..(at + frames) * channels].to_vec(),
                 frames,
                 channels,
+                skip: block_skip,
             };
             if !self.shared.queue.try_push(self.epoch, block) {
                 break;
             }
             at += frames;
         }
-        self.carry.extend_from_slice(&audio[at * channels..]);
+        self.carry.extend_from_slice(&head[at * channels..]);
+        self.carry_skips.extend(
+            pending.into_iter().map(|(offset, amount)| (offset - at as u64 + base as u64, amount)),
+        );
     }
 
     /// The current track drained while a preload was ready: splice it in with no gap and no
@@ -732,6 +791,8 @@ impl<O: Output> Engine<O> {
                     self.shared.clear_track_duration();
                     let track = self.track.clone().expect("the track is there");
                     self.shared.set_normalization(track.gain_db(), track.peak());
+                    self.shared.reset_track_meters();
+                    self.shared.set_is_stream(matches!(track, Track::Http { .. }));
                     self.restart(Duration::ZERO, true);
                     true
                 } else {
@@ -747,7 +808,7 @@ impl<O: Output> Engine<O> {
     /// clock, duration, format and gain become the new track's.
     fn splice_ready(&mut self, track: Track, tag: u64, ready: ReadyTrack, start_song: Duration) {
         self.stop_decoder();
-        let epoch = self.shared.queue.reset();
+        let epoch = self.shared.reset_queue();
         self.epoch = epoch;
         let generation = self.shared.next_decoder_generation();
         self.shared.set_format(generation, ready.format.clone());
@@ -756,6 +817,8 @@ impl<O: Output> Engine<O> {
             None => self.shared.clear_track_duration(),
         }
         self.shared.set_normalization(track.gain_db(), track.peak());
+        self.shared.reset_track_meters();
+        self.shared.set_is_stream(matches!(track, Track::Http { .. }));
         self.shared.seek_clock(start_song);
         self.shared.set_clock_running(true);
         self.shared.push_track_change(TrackChange { tag, position: start_song });
@@ -764,7 +827,7 @@ impl<O: Output> Engine<O> {
         self.running = true;
         self.output.play();
         self.shared.note_progress();
-        self.push_head(&ready.head);
+        self.push_head_skipped(&ready.head, &ready.head_skips);
         if ready.complete {
             // The head is the whole track: finish it once it is fully queued.
             self.carry_complete = true;
@@ -821,11 +884,12 @@ impl<O: Output> Engine<O> {
         if !self.decoder.as_ref().is_some_and(|decoder| decoder.is_finished()) {
             return;
         }
-        let (head, head_frames, head_song, format, duration, tag, track, complete) = match &self.pending {
+        let (head, head_frames, head_song, head_skips, format, duration, tag, track, complete) = match &self.pending {
             Some(Pending { track, tag, state: PendingState::Ready(ready) }) if !ready.needs_rate_switch => (
                 ready.head.clone(),
                 ready.head_frames,
                 ready.head_song,
+                ready.head_skips.clone(),
                 ready.format.clone(),
                 ready.duration,
                 *tag,
@@ -839,7 +903,7 @@ impl<O: Output> Engine<O> {
         }
         let channels = self.format.channels.max(1);
         let rate = self.format.rate.max(1);
-        let (tail, tail_frames) = self.shared.queue.drain_all(channels);
+        let (tail, tail_frames, tail_skip) = self.shared.queue.drain_all(channels);
         if tail_frames == 0 {
             return;
         }
@@ -853,7 +917,20 @@ impl<O: Output> Engine<O> {
         queued.extend_from_slice(&tail[..tail_extra * channels]);
         queued.extend_from_slice(&mixed);
         queued.extend_from_slice(&head[overlap * channels..]);
-        self.push_head(&queued);
+        // Skips inside what is mixed play out at the fade start (the clock would otherwise lag
+        // the song by them); skips past the overlap travel with the queued head, whose tail
+        // starts `tail_extra` frames after the overlap.
+        let mut head_advance = tail_skip;
+        let mut queued_skips = Vec::new();
+        for (offset, amount) in head_skips {
+            if offset < overlap as u64 {
+                head_advance += amount;
+            } else {
+                queued_skips.push((offset + tail_extra as u64, amount));
+            }
+        }
+        self.shared.advance_clock(head_advance);
+        self.push_head_skipped(&queued, &queued_skips);
         let overlap_song = Duration::from_secs_f64(overlap as f64 / rate as f64);
         self.fading = Some(Fading {
             track,
@@ -887,6 +964,8 @@ impl<O: Output> Engine<O> {
             None => self.shared.clear_track_duration(),
         }
         self.shared.set_normalization(fading.track.gain_db(), fading.track.peak());
+        self.shared.reset_track_meters();
+        self.shared.set_is_stream(matches!(fading.track, Track::Http { .. }));
         self.shared.seek_clock(fading.overlap_song);
         self.shared.set_clock_running(true);
         self.shared.push_track_change(TrackChange { tag: fading.tag, position: fading.overlap_song });
@@ -908,6 +987,7 @@ impl<O: Output> Engine<O> {
         self.cancel_preload();
         self.fading = None;
         self.carry.clear();
+        self.carry_skips.clear();
         self.carry_complete = false;
         self.shared.clear_format();
         self.shared.clear_track_duration();
@@ -1064,7 +1144,10 @@ mod tests {
             self.engine.tick();
             if self.device.borrow().playing {
                 let mut out = vec![0.0f32; FRAMES_PER_ROUND * self.channels];
-                let frames = self.shared.queue.take_into(&mut out, self.channels);
+                let (frames, skip) = self.shared.queue.take_into(&mut out, self.channels);
+                if !skip.is_zero() {
+                    self.shared.advance_clock(skip);
+                }
                 self.shared.render(frames as u64);
                 self.heard += frames as u64;
                 self.rounds.push(frames);
@@ -2172,5 +2255,75 @@ mod tests {
         assert_eq!(h.shared.speed(), 0.5);
         h.shared.set_speed(f32::NAN);
         assert_eq!(h.shared.speed(), 1.0);
+    }
+
+    // ---- skipping silence ----
+
+    /// An 8 s stereo song at 44.1 kHz: 2 s of 440 Hz, 3 s of silence, 3 s of 660 Hz.
+    fn silence_song() -> std::path::PathBuf {
+        let rate = RATE;
+        let tone = |freq: f64, seconds: f64| {
+            let frames = (seconds * rate as f64) as usize;
+            (0..frames)
+                .map(|n| (2.0 * std::f64::consts::PI * freq * n as f64 / rate as f64).sin() as f32 * 0.5)
+                .collect::<Vec<_>>()
+        };
+        let mut mono = tone(440.0, 2.0);
+        mono.extend(vec![0.0; rate as usize * 3]);
+        mono.extend(tone(660.0, 3.0));
+        let mut stereo = Vec::with_capacity(mono.len() * 2);
+        for &sample in &mono {
+            stereo.push(sample);
+            stereo.push(sample);
+        }
+        testing::write_wav("silence_song_engine.wav", &stereo, 2, rate)
+    }
+
+    fn skip_on(h: &Harness) {
+        h.shared.set_skip_silence(crate::SkipSilence { enabled: true, ..Default::default() });
+    }
+
+    fn silence_track(path: std::path::PathBuf) -> Track {
+        Track::File { path, options: TrackOptions::default() }
+    }
+
+    /// With skipping on, the wall audio shrinks by the dropped silence while the clock still
+    /// counts the whole song (lyrics stay aligned) and the duration stays full length.
+    #[test]
+    fn skip_silence_shortens_the_track_and_the_clock_stays_on_the_song() {
+        let path = silence_song();
+        let mut h = Harness::new();
+        skip_on(&h);
+        h.engine.handle(Command::LoadTrack(silence_track(path.clone()), Duration::ZERO));
+        h.play_to_the_end();
+        let _ = std::fs::remove_file(&path);
+        // 8 s of song with 3 s of silence shortened to ~150 ms of kept rest.
+        assert_near(h.seconds_heard(), 5.15);
+        // The position counted the song, not the shorter wall time.
+        assert_near(h.shared.position().as_secs_f64(), 8.0);
+        assert_eq!(h.shared.track_duration(), Some(Duration::from_secs(8)));
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+
+    /// A preloaded track with silences still hands over without a gap: the skips travel with
+    /// the head and the clock jumps where the silences were.
+    #[test]
+    fn a_preloaded_track_with_silences_takes_over_without_a_gap() {
+        let path = silence_song();
+        let mut h = Harness::new();
+        skip_on(&h);
+        load_file(&mut h, "chirp_16_44.flac", Duration::ZERO);
+        h.run_until("la pista sonando", |h| h.state() == State::Playing && h.heard > 2000);
+        h.engine.handle(Command::Preload(silence_track(path.clone()), 41));
+        h.run_until("la precarga lista", preload_ready);
+
+        h.play_to_the_end();
+        let _ = std::fs::remove_file(&path);
+        // 1 s of chirp plus 5.15 s of shortened song.
+        assert_near(h.seconds_heard(), 1.0 + 5.15);
+        let change = take_change(&mut h).expect("the handover");
+        assert_eq!(change.tag, 41);
+        assert_near(h.shared.position().as_secs_f64(), 8.0);
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
     }
 }

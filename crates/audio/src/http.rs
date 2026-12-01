@@ -189,6 +189,10 @@ struct Inner {
     /// mode `State::next` is where the response body is, and `State::start` plus the length of
     /// the buffer is where the reader needs the data to start (further on when it jumped forward).
     sequential: AtomicBool,
+    /// Bytes downloaded so far (for the bitrate estimate in the stats view).
+    downloaded: AtomicU64,
+    /// How many times a hiccup was retried.
+    retries: AtomicU64,
 }
 
 /// A file we read over HTTP, in ranges.
@@ -230,6 +234,8 @@ impl HttpSource {
             cancelled: AtomicBool::new(false),
             on_data: OnData(Box::new(on_data)),
             sequential: AtomicBool::new(false),
+            downloaded: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
         });
 
         if content_length.is_none() {
@@ -288,6 +294,30 @@ impl CancelHandle {
         self.inner.state.lock().unwrap_or_else(|err| err.into_inner()).error.clone()
     }
 
+    /// Bytes downloaded so far (for the bitrate estimate in the stats view).
+    pub fn downloaded(&self) -> u64 {
+        self.inner.downloaded.load(Ordering::Relaxed)
+    }
+
+    /// How many times a hiccup was retried.
+    pub fn retries(&self) -> u64 {
+        self.inner.retries.load(Ordering::Relaxed)
+    }
+
+    /// Bytes of download kept ahead of the reader.
+    pub fn buffered(&self) -> u64 {
+        let state = self.inner.state.lock().unwrap_or_else(|err| err.into_inner());
+        state.buf.len().saturating_sub(state.pos) as u64
+    }
+
+    /// The size of the file, when known.
+    pub fn total_len(&self) -> Option<u64> {
+        match self.inner.total.load(Ordering::Relaxed) {
+            0 => None,
+            total => Some(total),
+        }
+    }
+
     /// Asks the prefetcher to stop.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::Relaxed);
@@ -315,6 +345,7 @@ fn fetch_into(inner: &Inner, start: u64, end: u64, epoch: u64) -> Result<u64, Fe
             Err(FetchError::Transient(msg)) => {
                 last = Some(msg);
                 if attempt + 1 < RETRIES {
+                    inner.retries.fetch_add(1, Ordering::Relaxed);
                     thread::sleep(Duration::from_millis(250 * (attempt as u64 + 1)));
                 }
             }
@@ -433,6 +464,7 @@ fn fetch_piece(
             state.next = start + *appended + read as u64;
         }
         *appended += read as u64;
+        inner.downloaded.fetch_add(read as u64, Ordering::Relaxed);
         left -= read as u64;
         if first {
             log::debug!(
@@ -579,6 +611,7 @@ fn sequential_loop(weak: Weak<Inner>) {
             if total > 0 && state.next < total {
                 // The connection ended early: start again and skip to where we were.
                 failures += 1;
+                inner.retries.fetch_add(1, Ordering::Relaxed);
                 drop(state);
                 if failures >= RETRIES {
                     if fail(&inner, epoch, "la descarga terminó antes de tiempo".into()) {
@@ -604,6 +637,7 @@ fn sequential_loop(weak: Weak<Inner>) {
         // Keep what starts where the reader needs data to start; drop what comes before it.
         let at = state.next;
         state.next += count as u64;
+        inner.downloaded.fetch_add(count as u64, Ordering::Relaxed);
         let wanted = state.start + state.buf.len() as u64;
         if at <= wanted {
             let skip = (wanted - at) as usize;
@@ -965,6 +999,8 @@ mod tests {
             cancelled: AtomicBool::new(false),
             on_data: OnData(Box::new(|| {})),
             sequential: AtomicBool::new(false),
+            downloaded: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
         };
         assert!(!fail(&inner, 0, "old".into()));
         assert!(inner.state.lock().unwrap_or_else(|err| err.into_inner()).error.is_none());

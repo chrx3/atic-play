@@ -45,6 +45,15 @@ impl Clock {
         self.speed = speed;
     }
 
+    /// Jumps the timeline forward by `skip`. Skipped silence starts playing now: the position
+    /// keeps counting song time while the duration stays the full length.
+    pub fn advance(&mut self, skip: Duration, now: Duration) {
+        if !skip.is_zero() {
+            self.base += skip;
+            self.tick = now;
+        }
+    }
+
     /// Starts over at `position`. The timeline may jump: that is what seeking is.
     pub fn seek(&mut self, position: Duration, now: Duration) {
         self.base = position;
@@ -190,6 +199,19 @@ mod tests {
         // From here on the frames count at the new rate.
         clock.render(44_100, Duration::from_millis(2000));
         assert_eq!(clock.position(Duration::from_millis(2000)), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn skipping_jumps_the_timeline_forward() {
+        let mut clock = Clock::new(RATE);
+        clock.set_running(true, Duration::ZERO);
+        clock.render(48_000, Duration::from_millis(1000));
+        clock.advance(Duration::from_secs(2), Duration::from_millis(1000));
+        // One second of audio plus two skipped: the lyrics stay on the song.
+        assert_eq!(clock.position(Duration::from_millis(1000)), Duration::from_secs(3));
+        // And silence (zero) never moves it.
+        clock.advance(Duration::ZERO, Duration::from_millis(1000));
+        assert_eq!(clock.position(Duration::from_millis(1000)), Duration::from_secs(3));
     }
 
     #[test]
