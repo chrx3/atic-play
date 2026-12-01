@@ -1,0 +1,18 @@
+{
+  "_note": "SYNTHETIC fixture: hand-made example in the spirit of Spotify's 'Download your data' package (see https://support.spotify.com/us/article/understanding-my-data/). The real file names and shapes are NOT documented and drift; the parser only relies on the YourLibrary.json name and tolerant field names.",
+  "tracks": [
+    {
+      "trackName": "Clocks",
+      "artistName": "Coldplay",
+      "albumName": "A Rush of Blood to the Head",
+      "msPlayed": 307000,
+      "spotifyTrackUri": "spotify:track:ghi789"
+    }
+  ],
+  "albums": [
+    { "albumName": "Parachutes", "artistName": "Coldplay" }
+  ],
+  "artists": [
+    { "name": "Coldplay" }
+  ]
+}

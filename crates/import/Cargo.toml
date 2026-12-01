@@ -13,3 +13,13 @@ log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
+# OAuth PKCE (RFC 7636): random verifier, S256 challenge, callback parsing.
+getrandom = "0.2"
+sha2 = "0.10"
+base64 = "0.22"
+# Query encoding for the login url and MusicBrainz searches.
+percent-encoding = "2"
+httparse = "1"
+
+[dev-dependencies]
+play-provider = { path = "../provider", features = ["testing"] }

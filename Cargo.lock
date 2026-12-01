@@ -5167,10 +5167,15 @@ dependencies = [
 name = "play-import"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "getrandom 0.2.17",
+ "httparse",
  "log",
+ "percent-encoding",
  "play-provider",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "ureq",
 ]

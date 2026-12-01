@@ -1,0 +1,28 @@
+{
+  "_note": "SYNTHETIC fixture: hand-made example in the spirit of Spotify's 'Download your data' package (see https://support.spotify.com/us/article/understanding-my-data/). The real file names and shapes are NOT documented and drift; the parser only relies on the Playlist*.json pattern and tolerant field names.",
+  "playlists": [
+    {
+      "name": "Para correr",
+      "items": [
+        {
+          "trackName": "Yellow",
+          "artistName": "Coldplay",
+          "albumName": "Parachutes",
+          "msPlayed": 266000,
+          "spotifyTrackUri": "spotify:track:abc123"
+        },
+        {
+          "trackName": "Halo",
+          "artistName": "Beyoncé",
+          "albumName": "I Am... Sasha Fierce",
+          "msPlayed": 261000,
+          "spotifyTrackUri": "spotify:track:def456"
+        }
+      ]
+    },
+    {
+      "name": "Vacia",
+      "items": []
+    }
+  ]
+}
