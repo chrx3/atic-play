@@ -217,6 +217,7 @@ fn try_candidate(
     };
     if !prefs.audio.normalize {
         stream.gain_db = 0.;
+        stream.peak = None;
     }
     Ok(Resolved { stream, provider: candidate.provider.clone(), native_id, matched })
 }
@@ -580,14 +581,15 @@ mod tests {
         let setup = Setup::new(vec![FakeProvider::new("ytm", full_caps()).with_tracks(vec![yellow("v1")])]);
         let mut loud = StreamInfo::http("https://fake/loud");
         loud.gain_db = -6.5;
+        loud.peak = Some(1.1);
         setup.get("ytm").queue_stream("v1", Ok(loud.clone()));
         setup.get("ytm").queue_stream("v1", Ok(loud));
         let mut prefs = Prefs::default();
         let with_gain = setup.resolve(&yellow("ytm:v1"), &prefs, &ResolveCache::new()).unwrap();
-        assert_eq!(with_gain.stream.gain_db, -6.5);
+        assert_eq!((with_gain.stream.gain_db, with_gain.stream.peak), (-6.5, Some(1.1)));
         prefs.audio.normalize = false;
         let flat = setup.resolve(&yellow("ytm:v1"), &prefs, &ResolveCache::new()).unwrap();
-        assert_eq!(flat.stream.gain_db, 0.);
+        assert_eq!((flat.stream.gain_db, flat.stream.peak), (0., None));
     }
 
     // ------------------------------------------------------------ resolve: ISRC vs metadata

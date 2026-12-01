@@ -35,7 +35,7 @@ pub struct SubsonicProvider {
     id: String,
     name: String,
     client: Client,
-    replay_gain: ReplayGainMode,
+    replay_gain: Mutex<ReplayGainMode>,
     allow_transcoding: bool,
     status: Mutex<Option<(Instant, ProviderStatus)>>,
 }
@@ -65,7 +65,7 @@ impl SubsonicProvider {
             id,
             name: name.into(),
             client: Client::new(&config)?,
-            replay_gain: config.replay_gain,
+            replay_gain: Mutex::new(config.replay_gain),
             allow_transcoding: config.allow_transcoding,
             status: Mutex::new(None),
         })
@@ -75,6 +75,11 @@ impl SubsonicProvider {
     /// connection" button of the form.
     pub fn connect(&self) -> Result<ServerInfo, ProviderError> {
         self.client.connect()
+    }
+
+    /// Changes which ReplayGain value the next streams use, without rebuilding the provider.
+    pub fn set_replay_gain(&self, mode: ReplayGainMode) {
+        *self.replay_gain.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
     }
 
     /// Tells the server that the song was played (`scrobble`, which feeds play counts and
@@ -302,13 +307,16 @@ impl Provider for SubsonicProvider {
     fn stream(&self, native_id: &str, request: &StreamRequest) -> Result<StreamInfo, ProviderError> {
         let song = self.song(native_id)?;
         let format = convert::format_of(&song);
-        let gain_db = convert::gain_db(&song, self.replay_gain);
+        let mode = *self.replay_gain.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gain_db = convert::gain_db(&song, mode);
+        let peak = convert::peak(&song, mode);
 
         let too_good = format.as_ref().is_none_or(|format| format.quality() > request.max);
         if let (true, true, Some(kbps)) = (self.allow_transcoding, too_good, transcode_bitrate(request.max)) {
             let url = self.client.url("stream", &[("id", native_id), ("maxBitRate", &kbps.to_string())]);
             let mut info = StreamInfo::http(url);
             info.gain_db = gain_db;
+            info.peak = peak;
             info.bitrate = Some(kbps * 1000);
             return Ok(info);
         }
@@ -319,6 +327,7 @@ impl Provider for SubsonicProvider {
         Ok(StreamInfo {
             location: StreamLocation::Http { url, headers: Vec::new(), len },
             gain_db,
+            peak,
             mime: song.content_type.clone().filter(|mime| !mime.is_empty()),
             bitrate: song.bit_rate.filter(|kbps| *kbps > 0).map(|kbps| kbps * 1000),
             format,

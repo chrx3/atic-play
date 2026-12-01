@@ -39,6 +39,10 @@ pub struct StreamInfo {
     pub location: StreamLocation,
     /// Extra gain in dB for volume normalization.
     pub gain_db: f32,
+    /// The highest sample of the song, 1.0 being full scale (the ReplayGain peak). With it the
+    /// player keeps the gain from pushing the loudest sample past full scale. `None` when the
+    /// provider does not know it.
+    pub peak: Option<f32>,
     /// e.g. `audio/mp4; codecs="mp4a.40.2"`, for the logs.
     pub mime: Option<String>,
     /// Bits per second, for the logs.
@@ -58,7 +62,7 @@ impl StreamInfo {
     }
 
     fn at(location: StreamLocation) -> Self {
-        Self { location, gain_db: 0., mime: None, bitrate: None, format: None, expires_at: None }
+        Self { location, gain_db: 0., peak: None, mime: None, bitrate: None, format: None, expires_at: None }
     }
 
     pub fn url(&self) -> Option<&str> {
@@ -90,6 +94,7 @@ impl fmt::Debug for StreamInfo {
         f.debug_struct("StreamInfo")
             .field("location", &self.location)
             .field("gain_db", &self.gain_db)
+            .field("peak", &self.peak)
             .field("mime", &self.mime)
             .field("bitrate", &self.bitrate)
             .field("format", &self.format)
@@ -115,6 +120,12 @@ mod tests {
         assert!(!text.contains("Authorization"), "{text}");
         assert!(text.contains("<redacted>"), "{text}");
         assert!(text.contains("<2 redacted>"), "{text}");
+    }
+
+    #[test]
+    fn a_new_stream_has_no_peak() {
+        assert_eq!(StreamInfo::http("https://x/y").peak, None);
+        assert_eq!(StreamInfo::file("/music/a.flac").peak, None);
     }
 
     #[test]

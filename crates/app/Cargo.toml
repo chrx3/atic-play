@@ -18,6 +18,9 @@ play-audio = { path = "../audio" }
 play-lyrics = { path = "../lyrics" }
 # The providers (YouTube Music today) behind one hub, with composite ids and deferred streams.
 play-provider = { path = "../provider" }
+# Music sources the user adds: a Subsonic / Navidrome server and folders of files.
+play-subsonic = { path = "../subsonic" }
+play-local = { path = "../local" }
 # The session lives in the system keyring; the app only needs the library, not the login window
 # (that is a separate binary, `atic-play-login`, built from the same crate).
 play-account = { path = "../account", default-features = false }

@@ -58,6 +58,8 @@ pub(crate) struct ReplayGain {
     pub track_gain: Option<f64>,
     pub album_gain: Option<f64>,
     pub fallback_gain: Option<f64>,
+    pub track_peak: Option<f64>,
+    pub album_peak: Option<f64>,
 }
 
 /// A song (`Child` in the API).

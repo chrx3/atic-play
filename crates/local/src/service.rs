@@ -190,7 +190,9 @@ impl Provider for LocalLibrary {
             });
         }
         let mut info = StreamInfo::file(path);
-        info.gain_db = gain_db(&entry.tags, self.gain_mode);
+        let mode = self.gain_mode();
+        info.gain_db = gain_db(&entry.tags, mode);
+        info.peak = peak(&entry.tags, mode);
         info.mime = mime_of(&entry.audio);
         info.bitrate = entry.audio.bitrate_kbps.map(|kbps| kbps.saturating_mul(1000));
         info.format = Some(stream_format(&entry.audio));
@@ -289,6 +291,25 @@ fn artist_card(catalog: &Catalog, r: usize) -> ArtistCard {
 fn playlist_card(catalog: &Catalog, p: usize) -> PlaylistCard {
     let list = &catalog.playlists[p];
     PlaylistCard { id: list.id.clone(), title: list.title.clone(), author: None, thumbnail: None }
+}
+
+/// The peak (linear, 1.0 is full scale) that goes with the gain `gain_db` picks: the same kind,
+/// so an album gain is not limited by a track peak. `None` without gain, or with a peak that
+/// makes no sense.
+fn peak(tags: &Tags, mode: GainMode) -> Option<f32> {
+    let (first, second) = match mode {
+        GainMode::Off => return None,
+        GainMode::Track => (
+            (tags.replaygain_track_gain, tags.replaygain_track_peak),
+            (tags.replaygain_album_gain, tags.replaygain_album_peak),
+        ),
+        GainMode::Album => (
+            (tags.replaygain_album_gain, tags.replaygain_album_peak),
+            (tags.replaygain_track_gain, tags.replaygain_track_peak),
+        ),
+    };
+    let chosen = if first.0.is_some() { first.1 } else if second.0.is_some() { second.1 } else { first.1.or(second.1) };
+    chosen.filter(|value| value.is_finite() && *value > 0.)
 }
 
 /// ReplayGain in dB for the mode, falling back to the other kind when the chosen one is

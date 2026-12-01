@@ -21,6 +21,8 @@ use play_provider::{MatchCache, Prefs, Track, ids};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::sources::{self, GainChoice, SourceConfig};
+
 /// The provider every id saved before the app had providers belongs to.
 const LEGACY_PROVIDER: &str = "ytm";
 
@@ -172,6 +174,15 @@ where
         .collect())
 }
 
+/// The list of sources, where the entries that do not read are skipped.
+fn tolerant_sources<'de, D>(deserializer: D) -> Result<Vec<SourceConfig>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(sources::parse_list(&value))
+}
+
 /// Everything the file holds. Every field is optional so an old file still reads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -187,6 +198,11 @@ pub struct Settings {
     pub session: Option<Listening>,
     /// The providers the user has and how sound is chosen.
     pub music: Prefs,
+    /// The servers and folders the user added (name and per-kind fields; never a secret).
+    #[serde(deserialize_with = "tolerant_sources")]
+    pub sources: Vec<SourceConfig>,
+    /// Which ReplayGain value evens out the volume, when normalization is on.
+    pub replay_gain: GainChoice,
 }
 
 impl Settings {
@@ -207,6 +223,7 @@ impl Settings {
             .take()
             .map(Listening::sanitized)
             .filter(|session| !session.is_empty());
+        self.sources = sources::clean(self.sources);
         self
     }
 
@@ -242,6 +259,9 @@ impl Settings {
                 }
                 Prefs::from_value(value)
             }),
+            // Each source reads on its own: a damaged one only loses itself.
+            sources: map.get("sources").map_or_else(Vec::new, sources::parse_list),
+            replay_gain: section(&map, "replay_gain").unwrap_or_default(),
         })
     }
 }
@@ -390,6 +410,41 @@ pub fn save_listening(session: Listening) {
 /// What the user chose about the music providers and the sound (the defaults when nothing).
 pub fn music() -> Prefs {
     get().music
+}
+
+/// Saves what the user chose about providers and sound.
+pub fn save_music(prefs: &Prefs) {
+    if get().music == *prefs {
+        return;
+    }
+    update(|settings| settings.music = prefs.clone());
+}
+
+/// The servers and folders the user added.
+pub fn sources() -> Vec<SourceConfig> {
+    get().sources
+}
+
+pub fn save_sources(list: &[SourceConfig]) {
+    if get().sources == list {
+        return;
+    }
+    update(|settings| settings.sources = list.to_vec());
+}
+
+/// Which ReplayGain value is used when normalization is on.
+pub fn replay_gain() -> GainChoice {
+    get().replay_gain
+}
+
+pub fn save_replay_gain(choice: GainChoice) {
+    update(|settings| settings.replay_gain = choice);
+}
+
+/// Where a local library keeps the index of its last scan: `<data dir>/atic-play/local-<id>.json`
+/// next to the settings (its extracted covers go in a `local-<id>-covers` folder beside it).
+pub fn local_index_path(provider_id: &str) -> PathBuf {
+    path().with_file_name(format!("local-{provider_id}.json"))
 }
 
 // ---------------------------------------------------------------- matched songs
@@ -743,6 +798,94 @@ mod tests {
         let settings = Settings::parse(raw).unwrap().sanitized();
         assert_eq!(settings.session, None);
         assert!(!settings.music.audio.fallback);
+    }
+
+    // ------------------------------------------------------------ sources
+
+    fn casa() -> SourceConfig {
+        SourceConfig {
+            id: "casa".into(),
+            name: "Casa".into(),
+            settings: sources::SourceSettings::Subsonic(sources::SubsonicSettings {
+                base_url: "https://musica.example.org".into(),
+                username: "ana".into(),
+                auth: sources::AuthKind::ApiKey,
+                allow_invalid_certs: true,
+                replay_gain: GainChoice::Album,
+            }),
+        }
+    }
+
+    #[test]
+    fn music_and_sources_round_trip_together() {
+        let mut music = Prefs::default();
+        sources::set_enabled(&mut music, "casa", "subsonic", false);
+        sources::set_max_quality(&mut music, "casa", "subsonic", play_provider::Quality::High);
+        music.audio.order = vec!["casa".into(), "ytm".into()];
+        let settings = Settings {
+            music,
+            sources: vec![
+                casa(),
+                SourceConfig {
+                    id: "local".into(),
+                    name: "Biblioteca local".into(),
+                    settings: sources::SourceSettings::Local(sources::LocalSettings { folders: vec!["/Music".into()] }),
+                },
+            ],
+            replay_gain: GainChoice::Album,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string_pretty(&settings).unwrap();
+        assert_eq!(Settings::parse(&json).unwrap().sanitized(), settings);
+        let strict: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(strict.sources, settings.sources);
+        // A file from before the sections existed has no sources and tracks by default.
+        let old = Settings::parse(r#"{"dark": true}"#).unwrap();
+        assert!(old.sources.is_empty());
+        assert_eq!(old.replay_gain, GainChoice::Track);
+    }
+
+    #[test]
+    fn a_damaged_source_does_not_take_the_rest_of_the_file_with_it() {
+        let raw = r#"{"dark": true, "volume": 40,
+            "music": {"audio": {"fallback": false}},
+            "sources": [
+                {"id": "casa", "kind": "subsonic", "name": "Casa", "base_url": "https://m.example", "username": "ana"},
+                {"id": "roto", "kind": "subsonic", "allow_invalid_certs": "quizás"},
+                {"id": "ytm", "kind": "local"},
+                "basura"
+            ], "replay_gain": "nada"}"#;
+        let settings = Settings::parse(raw).unwrap().sanitized();
+        assert_eq!(settings.sources.len(), 1);
+        assert_eq!(settings.sources[0].id, "casa");
+        assert_eq!(settings.dark, Some(true));
+        assert!(!settings.music.audio.fallback);
+        assert_eq!(settings.replay_gain, GainChoice::Track);
+        // The same through plain serde, which the tests of the other sections use.
+        let strict: Settings = serde_json::from_str(raw).unwrap_or_default();
+        assert!(strict.sources.len() <= 1);
+        // `sources` that is not a list is just empty.
+        assert!(Settings::parse(r#"{"sources": 5}"#).unwrap().sources.is_empty());
+    }
+
+    #[test]
+    fn the_file_never_holds_a_secret() {
+        let settings = Settings { sources: vec![casa()], ..Settings::default() };
+        let json = serde_json::to_value(&settings).unwrap();
+        let mut keys: Vec<&str> = json["sources"][0].as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        // Only what the sheet shows: the secret has no field to be written to.
+        assert_eq!(
+            keys,
+            ["allow_invalid_certs", "auth", "base_url", "id", "kind", "name", "replay_gain", "username"]
+        );
+    }
+
+    #[test]
+    fn a_local_library_keeps_its_index_next_to_the_settings() {
+        let index = local_index_path("mi-disco");
+        assert_eq!(index.file_name().unwrap(), "local-mi-disco.json");
+        assert_eq!(index.parent(), path().parent());
     }
 
     // ------------------------------------------------------------ matches.json

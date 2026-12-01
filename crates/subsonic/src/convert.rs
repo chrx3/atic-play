@@ -145,3 +145,15 @@ pub(crate) fn gain_db(song: &Song, mode: ReplayGainMode) -> f32 {
         .filter(|value| value.is_finite())
         .map_or(0., |value| value as f32)
 }
+
+/// The peak that goes with the gain [`gain_db`] picks: the one of the same kind, so a track gain
+/// is never limited by an album peak. `None` when the server sent no usable peak.
+pub(crate) fn peak(song: &Song, mode: ReplayGainMode) -> Option<f32> {
+    let gain = song.replay_gain.as_ref()?;
+    let (first, second) = match mode {
+        ReplayGainMode::Track => ((gain.track_gain, gain.track_peak), (gain.album_gain, gain.album_peak)),
+        ReplayGainMode::Album => ((gain.album_gain, gain.album_peak), (gain.track_gain, gain.track_peak)),
+    };
+    let chosen = if first.0.is_some() { first.1 } else if second.0.is_some() { second.1 } else { first.1.or(second.1) };
+    chosen.filter(|value| value.is_finite() && *value > 0.).map(|value| value as f32)
+}

@@ -691,6 +691,15 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
             });
         })
     };
+    let sources = {
+        let model = model.clone();
+        Button::new("account-sources", "Fuentes")
+            .text()
+            .icon("plug")
+            .on_click(move |_, _, cx| {
+                model.update(cx, |model, cx| model.open_sources(cx));
+            })
+    };
     let close = Button::new("account-close", "Listo").on_click(close_sheet(model));
     // Without the macOS menu bar these two have no other way in.
     let app_links = (!cfg!(target_os = "macos")).then(|| {
@@ -796,6 +805,7 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
         )
         .when_some(paste, |dialog, paste| dialog.child(paste))
         .when_some(app_links, |dialog, links| dialog.child(links))
+        .action(sources)
         .action(shortcuts)
         .action(close);
     if signed_in {

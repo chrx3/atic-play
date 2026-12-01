@@ -325,6 +325,8 @@ pub struct Model {
     pub account: crate::account::AccountState,
     pub library: crate::library::Library,
     pub dialogs: crate::dialogs::Dialogs,
+    /// The servers and folders the user added, and the sheet that manages them.
+    pub sources: crate::sources_ui::SourcesState,
 
     pub home: Load<Arc<Vec<Shelf>>>,
     pub view: View,
@@ -412,6 +414,7 @@ impl Model {
             account: crate::account::AccountState::default(),
             library: crate::library::Library::default(),
             dialogs: crate::dialogs::Dialogs::new(cx),
+            sources: crate::sources_ui::SourcesState::new(cx),
             home: Load::Loading,
             view: View::Home,
             back: Vec::new(),
@@ -495,6 +498,7 @@ impl Model {
         })
         .detach();
         model.watch_cookie_field(cx);
+        model.watch_source_fields(cx);
         // The session is written when the app quits too, so the last seconds are not lost.
         cx.on_app_quit(|model, cx| {
             model.save_session_now(cx);
@@ -505,6 +509,10 @@ impl Model {
         model.restore_session(cx);
         model.refresh_home(cx);
         model.start_account(cx);
+        // The made-up catalog stands alone: the user's own sources are for the real app.
+        if !providers::is_fake(&model.hub) {
+            model.load_sources(cx);
+        }
         model
     }
 

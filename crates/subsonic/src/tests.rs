@@ -475,6 +475,21 @@ fn replay_gain_follows_the_configured_mode_with_fallbacks() {
     assert_eq!(crate::convert::gain_db(&song(r#"{}"#), ReplayGainMode::Track), 0.);
 }
 
+#[test]
+fn replay_gain_peak_is_the_one_of_the_kind_that_is_used() {
+    let song = |json: &str| serde_json::from_str::<crate::model::Song>(json).unwrap();
+    let both = song(r#"{"replayGain":{"trackGain":-6.5,"albumGain":-3.25,"trackPeak":0.98,"albumPeak":1.2}}"#);
+    assert_eq!(crate::convert::peak(&both, ReplayGainMode::Track), Some(0.98));
+    assert_eq!(crate::convert::peak(&both, ReplayGainMode::Album), Some(1.2));
+    // The gain falls back to the album, and so does the peak.
+    let only_album = song(r#"{"replayGain":{"albumGain":-3,"albumPeak":0.9,"trackPeak":0.5}}"#);
+    assert_eq!(crate::convert::peak(&only_album, ReplayGainMode::Track), Some(0.9));
+    // Nonsense or missing peaks are none.
+    let bad = song(r#"{"replayGain":{"trackGain":-1,"trackPeak":0}}"#);
+    assert_eq!(crate::convert::peak(&bad, ReplayGainMode::Track), None);
+    assert_eq!(crate::convert::peak(&song(r#"{}"#), ReplayGainMode::Track), None);
+}
+
 // ------------------------------------------------------------------ stream
 
 fn stream_handler(request: &Request) -> Option<Response> {
@@ -595,13 +610,14 @@ fn the_quality_cap_only_matters_when_transcoding_is_allowed() {
 fn stream_applies_the_album_gain_when_configured() {
     let with_gain = |request: &Request| match request.endpoint() {
         "getSong" => Some(Response::json(
-            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","song":{"id":"s","title":"t","size":10,"suffix":"flac","contentType":"audio/flac","bitDepth":16,"samplingRate":44100,"bitRate":900,"replayGain":{"trackGain":-7.5,"albumGain":-4.0}}}}"#,
+            r#"{"subsonic-response":{"status":"ok","version":"1.16.1","song":{"id":"s","title":"t","size":10,"suffix":"flac","contentType":"audio/flac","bitDepth":16,"samplingRate":44100,"bitRate":900,"replayGain":{"trackGain":-7.5,"albumGain":-4.0,"trackPeak":0.95,"albumPeak":1.1}}}}"#,
         )),
         _ => stream_handler(request),
     };
     let server = FakeServer::navidrome(with_gain);
     let track_mode = provider_for(&server.url).stream("s", &StreamRequest::default()).unwrap();
     assert_eq!(track_mode.gain_db, -7.5);
+    assert_eq!(track_mode.peak, Some(0.95));
     let format = track_mode.format.unwrap();
     assert_eq!((format.codec, format.bit_depth, format.sample_rate, format.bitrate_kbps), (Codec::Flac, Some(16), Some(44_100), None));
 
@@ -609,4 +625,12 @@ fn stream_applies_the_album_gain_when_configured() {
     config.replay_gain = ReplayGainMode::Album;
     let album_mode = SubsonicProvider::new("casa", "x", config).unwrap().stream("s", &StreamRequest::default()).unwrap();
     assert_eq!(album_mode.gain_db, -4.0);
+    assert_eq!(album_mode.peak, Some(1.1));
+
+    // The mode can change on a provider that is already in use.
+    let live = provider_for(&server.url);
+    live.set_replay_gain(ReplayGainMode::Album);
+    assert_eq!(live.stream("s", &StreamRequest::default()).unwrap().gain_db, -4.0);
+    live.set_replay_gain(ReplayGainMode::Track);
+    assert_eq!(live.stream("s", &StreamRequest::default()).unwrap().gain_db, -7.5);
 }

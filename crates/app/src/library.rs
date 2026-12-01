@@ -23,7 +23,17 @@ use crate::icons::icon;
 use crate::model::{Load, LoadError, Model, ViewKind};
 use crate::page::{Page, error_block, heading, loading_block};
 use crate::providers;
-use play_provider::{AlbumCard, ArtistCard, PlaylistCard, Track};
+use play_provider::{AlbumCard, ArtistCard, PlaylistCard, ProviderInfo, Track, ids};
+
+/// Whether the provider that owns a song lets the user like it or save it in a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Support {
+    Yes,
+    /// It could, with a session: the control shows and asks for the login.
+    NeedsLogin,
+    /// It cannot: the control is not shown.
+    No,
+}
 
 /// The tabs, in the order the segmented buttons show them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -176,9 +186,59 @@ impl Model {
         cx.notify();
     }
 
+    /// The provider the Biblioteca page shows: the first one that has a library.
+    pub fn library_info(&self) -> Option<ProviderInfo> {
+        providers::library_provider(&self.hub)
+            .ok()
+            .and_then(|id| self.hub.by_id(&id).map(|provider| provider.info()))
+    }
+
+    /// Whether some provider has a library to show (the account's, a server's or a folder's).
+    pub fn library_available(&self) -> bool {
+        self.library_info().is_some()
+    }
+
+    /// What the first tab is called: a folder has no likes, it has every song.
+    pub fn liked_label(&self) -> &'static str {
+        match self.library_info() {
+            Some(info) if providers::is_local(&info) => "Canciones",
+            _ => LibTab::Liked.label(),
+        }
+    }
+
+    /// Whether the owner of `track_id` lets the user like the song and save it in a list. Only
+    /// the provider the library shows counts, so the lists on screen are the ones that change.
+    pub fn write_support(&self, track_id: &str) -> Support {
+        let Some(owner) = ids::provider_of(track_id).and_then(|id| self.hub.by_id(id)) else {
+            return Support::No;
+        };
+        let info = owner.info();
+        let library = providers::library_provider(&self.hub).ok();
+        if info.capabilities.write && library.as_deref() == Some(info.id.as_str()) {
+            Support::Yes
+        } else if providers::has_account(&info) && !info.capabilities.write {
+            Support::NeedsLogin
+        } else {
+            Support::No
+        }
+    }
+
+    /// The provider behind the library changed (a source was added, moved or scanned): forget the
+    /// lists and bring back the ones that are on screen or that the hearts need.
+    pub fn library_reset(&mut self, cx: &mut Context<Self>) {
+        self.library_clear();
+        if self.library_available() {
+            self.library_load(LibTab::Liked, cx);
+            if self.view.kind() == ViewKind::Library {
+                self.library_load(self.library.tab, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Starts the load of `tab` when it has never run.
     fn library_load(&mut self, tab: LibTab, cx: &mut Context<Self>) {
-        if !self.provider_signed_in() {
+        if !self.library_available() {
             return;
         }
         if self.library.state(tab).is_idle() {
@@ -188,7 +248,7 @@ impl Model {
 
     /// Loads every list once, so the tabs and the hearts are ready before they are opened.
     pub fn library_load_all(&mut self, cx: &mut Context<Self>) {
-        if !self.provider_signed_in() {
+        if !self.library_available() {
             return;
         }
         for tab in LibTab::ALL {
@@ -320,9 +380,16 @@ impl Model {
 
     /// Marks the current song as liked (or not), the way the heart does.
     pub fn toggle_like(&mut self, track: Track, cx: &mut Context<Self>) {
-        if !self.account.signed_in {
-            self.say("Inicia sesión para dar «Me gusta»", cx);
-            return;
+        match self.write_support(&track.id) {
+            Support::Yes => {}
+            Support::NeedsLogin => {
+                self.say("Inicia sesión para dar «Me gusta»", cx);
+                return;
+            }
+            Support::No => {
+                self.say("Esta fuente no tiene «Me gusta»", cx);
+                return;
+            }
         }
         let was_liked = self.is_liked(&track.id);
         let liked = !was_liked;
@@ -482,18 +549,19 @@ pub fn body(
     window: &mut gpui::Window,
     cx: &mut Context<Page>,
 ) -> AnyElement {
-    let (tab, dark, signed_in, titles) = {
+    let (tab, dark, source, liked_label, titles) = {
         let model = model.read(cx);
         (
             model.library.tab,
             model.dark,
-            model.account.signed_in,
+            model.library_info(),
+            model.liked_label(),
             counts(&model.library),
         )
     };
     let s = *s;
 
-    if !signed_in {
+    let Some(source) = source else {
         return div()
             .flex()
             .flex_col()
@@ -505,16 +573,22 @@ pub fn body(
                 "Inicia sesión para tener tus Me gusta, tus listas, tus álbumes y tu historial.",
             ))
             .into_any_element();
-    }
+    };
+    // A folder or a server has no account: its pages say where the music is, and the tabs it
+    // cannot fill (the history) are not offered.
+    let account_library = providers::has_account(&source);
+    let local_library = providers::is_local(&source);
 
     let tabs: Vec<Segment> = LibTab::ALL
         .into_iter()
         .zip(titles)
+        .filter(|(tab, _)| *tab != LibTab::History || source.capabilities.history)
         .map(|(tab, count)| {
+            let label = if tab == LibTab::Liked { liked_label } else { tab.label() };
             Segment::label(if count.is_empty() {
-                tab.label().to_string()
+                label.to_string()
             } else {
-                format!("{} · {count}", tab.label())
+                format!("{label} · {count}")
             })
         })
         .collect();
@@ -533,7 +607,15 @@ pub fn body(
         .flex_col()
         .px(px(20.))
         .pb(px(44.))
-        .child(heading(&s, "Biblioteca", "Lo que guardó tu cuenta"))
+        .child(heading(
+            &s,
+            "Biblioteca",
+            &if account_library {
+                "Lo que guardó tu cuenta".to_string()
+            } else {
+                format!("Lo que hay en {}", source.name)
+            },
+        ))
         .child(switch)
         .child(div().h(px(18.)));
 
@@ -548,14 +630,26 @@ pub fn body(
         LibTab::Liked => {
             let state = model.read(cx).library.liked.clone();
             column = column.child(match state {
-                Load::Idle | Load::Loading => loading_block(&s, "Cargando tus Me gusta…"),
+                Load::Idle | Load::Loading => loading_block(
+                    &s,
+                    if local_library { "Cargando tus canciones…" } else { "Cargando tus Me gusta…" },
+                ),
                 Load::Failed(err) => {
                     let retry = retry.clone();
-                    error_block(&s, &err, "No se pudieron cargar tus Me gusta", retry)
+                    let title = if local_library {
+                        "No se pudieron cargar tus canciones"
+                    } else {
+                        "No se pudieron cargar tus Me gusta"
+                    };
+                    error_block(&s, &err, title, retry)
                 }
                 Load::Ready(list) if list.is_empty() => hint(
                     &s,
-                    "Todavía no le diste «Me gusta» a nada. El corazón de cada canción lo guarda aquí.",
+                    if local_library {
+                        "Todavía no hay canciones. Agrega una carpeta en «Fuentes de música» y actualiza la biblioteca."
+                    } else {
+                        "Todavía no le diste «Me gusta» a nada. El corazón de cada canción lo guarda aquí."
+                    },
                 ),
                 Load::Ready(list) => page.song_list(&s, &list, true, dark, window, cx),
             });
@@ -570,7 +664,11 @@ pub fn body(
                 }
                 Load::Ready(list) if list.is_empty() => hint(
                     &s,
-                    "No tienes listas todavía. Puedes crear una desde el menú de cualquier canción.",
+                    if source.capabilities.write {
+                        "No tienes listas todavía. Puedes crear una desde el menú de cualquier canción."
+                    } else {
+                        "No hay listas en esta fuente."
+                    },
                 ),
                 Load::Ready(list) => page.playlist_grid(&s, &list, dark, window, cx),
             });
@@ -583,9 +681,14 @@ pub fn body(
                     let retry = retry.clone();
                     error_block(&s, &err, "No se pudieron cargar tus álbumes", retry)
                 }
-                Load::Ready(list) if list.is_empty() => {
-                    hint(&s, "Todavía no guardaste ningún álbum.")
-                }
+                Load::Ready(list) if list.is_empty() => hint(
+                    &s,
+                    if account_library {
+                        "Todavía no guardaste ningún álbum."
+                    } else {
+                        "No hay álbumes en esta fuente todavía."
+                    },
+                ),
                 Load::Ready(list) => page.album_grid(&s, &list, dark, window, cx),
             });
         }
@@ -597,9 +700,14 @@ pub fn body(
                     let retry = retry.clone();
                     error_block(&s, &err, "No se pudieron cargar tus artistas", retry)
                 }
-                Load::Ready(list) if list.is_empty() => {
-                    hint(&s, "Todavía no sigues a ningún artista.")
-                }
+                Load::Ready(list) if list.is_empty() => hint(
+                    &s,
+                    if account_library {
+                        "Todavía no sigues a ningún artista."
+                    } else {
+                        "No hay artistas en esta fuente todavía."
+                    },
+                ),
                 Load::Ready(list) => page.artist_grid(&s, &list, dark, window, cx),
             });
         }
@@ -666,13 +774,18 @@ pub fn heart(
     size: f32,
     cx: &mut gpui::App,
 ) -> AnyElement {
-    let (signed_in, liked) = {
+    let (support, liked) = {
         let model = model.read(cx);
         (
-            model.account.signed_in,
+            track.map(|track| model.write_support(&track.id)),
             track.is_some_and(|track| model.is_liked(&track.id)),
         )
     };
+    // A source with no likes (a folder) has no heart: leave its place empty so nothing moves.
+    if support == Some(Support::No) {
+        return div().size(px(size)).into_any_element();
+    }
+    let signed_in = support != Some(Support::NeedsLogin);
     let has_song = track.is_some();
     let track = track.cloned();
     let entity = model.clone();

@@ -33,7 +33,7 @@ pub struct LibraryStats {
 pub struct LocalLibrary {
     pub(crate) id: String,
     pub(crate) name: String,
-    pub(crate) gain_mode: GainMode,
+    gain_mode: Mutex<GainMode>,
     index_path: PathBuf,
     roots: RwLock<Vec<PathBuf>>,
     catalog: RwLock<Arc<Catalog>>,
@@ -50,7 +50,7 @@ impl LocalLibrary {
         LocalLibrary {
             id: config.provider_id,
             name: config.name,
-            gain_mode: config.gain_mode,
+            gain_mode: Mutex::new(config.gain_mode),
             index_path: config.index_path,
             roots: RwLock::new(config.roots),
             catalog: RwLock::new(Arc::new(Catalog::build(loaded.index))),
@@ -62,6 +62,15 @@ impl LocalLibrary {
     /// The index existed but could not be used when the library was opened.
     pub fn index_was_rebuilt(&self) -> bool {
         self.index_rebuilt
+    }
+
+    /// Which ReplayGain value the next streams use. It takes effect at once, with no rescan.
+    pub fn set_gain_mode(&self, mode: GainMode) {
+        *self.gain_mode.lock().unwrap_or_else(|e| e.into_inner()) = mode;
+    }
+
+    pub(crate) fn gain_mode(&self) -> GainMode {
+        *self.gain_mode.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn roots(&self) -> Vec<PathBuf> {

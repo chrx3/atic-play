@@ -67,10 +67,10 @@ impl Engine {
                     content_length: *len,
                     gain_db: stream.gain_db,
                 };
-                self.with(|player| player.load_at(source, start))
+                self.with(|player| player.load_at_with_peak(source, start, stream.peak))
             }
             StreamLocation::File(path) => {
-                let options = TrackOptions { gain_db: stream.gain_db, peak: None };
+                let options = TrackOptions { gain_db: stream.gain_db, peak: stream.peak };
                 self.with(|player| player.load_file_at(path.clone(), start, options))
             }
         }

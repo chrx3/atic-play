@@ -40,6 +40,8 @@ pub enum Open {
     About,
     /// The Preferencias dialog.
     Preferences,
+    /// The "Fuentes de música" sheet.
+    Sources,
 }
 
 /// `ATIC_PLAY_SEED`: a search whose first song seeds the "now" sheet, for looking at the lyrics
@@ -175,6 +177,7 @@ pub fn parse_open(value: &str) -> Option<Open> {
         "library" => Open::Library(crate::library::LibTab::from_name(text).unwrap_or_default()),
         "about" => Open::About,
         "preferences" => Open::Preferences,
+        "sources" | "fuentes" => Open::Sources,
         _ => return None,
     };
     Some(open)
@@ -232,6 +235,7 @@ mod tests {
             parse_open("SUGGEST:amber"),
             Some(Open::Suggest("amber".into()))
         );
+        assert_eq!(parse_open("sources"), Some(Open::Sources));
         assert_eq!(parse_open("album"), Some(Open::Album));
         assert_eq!(parse_open("artist"), Some(Open::Artist));
         assert_eq!(parse_open("playlist"), Some(Open::Playlist));

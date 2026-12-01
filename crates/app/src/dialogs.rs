@@ -7,7 +7,7 @@
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
-    WindowAppearance, div, px,
+    WindowAppearance, div, prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
     Button, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, Switch, TextArea,
@@ -18,9 +18,10 @@ use gpui_m3::{
 };
 
 use crate::icons::icon;
-use crate::library::LibTab;
+use crate::library::{LibTab, Support};
 use crate::model::{Load, Model};
 use crate::settings;
+use crate::sources;
 use play_provider::Track;
 
 /// What is open, if anything.
@@ -88,13 +89,16 @@ impl Model {
     pub fn open_add_to_playlist(&mut self, track: Track, cx: &mut Context<Model>) {
         self.dialogs.song = None;
         self.dialogs.shortcuts = false;
+        let support = self.write_support(&track.id);
         self.dialogs.add = Some(track);
-        if self.provider_signed_in() {
-            if self.library.playlists.ready().is_none() {
-                self.library_retry(LibTab::Playlists, cx);
+        match support {
+            Support::Yes => {
+                if self.library.playlists.ready().is_none() {
+                    self.library_retry(LibTab::Playlists, cx);
+                }
             }
-        } else {
-            self.say("Inicia sesión para guardar canciones en tus listas", cx);
+            Support::NeedsLogin => self.say("Inicia sesión para guardar canciones en tus listas", cx),
+            Support::No => self.say("Esta fuente no guarda listas", cx),
         }
         cx.notify();
     }
@@ -119,7 +123,7 @@ pub fn song_menu_button(
 
 /// Every dialog that is open, as one element for the shell to place over the window.
 pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
-    let (song, add, shortcuts, about, preferences) = {
+    let (song, add, shortcuts, about, preferences, sources) = {
         let model = model.read(cx);
         (
             model.dialogs.song.clone(),
@@ -127,8 +131,12 @@ pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
             model.dialogs.shortcuts,
             model.dialogs.about,
             model.dialogs.preferences,
+            model.sources.open,
         )
     };
+    if sources {
+        return Some(crate::sources_ui::dialog(model, cx));
+    }
     if about {
         return Some(about_dialog(model, cx));
     }
@@ -157,13 +165,13 @@ fn dismiss(model: &Entity<Model>) -> impl Fn(&ClickEvent, &mut Window, &mut App)
 /// "Me gusta / Agregar a lista / a la cola" for one song.
 fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
-    let (liked, signed_in) = {
+    let (liked, support) = {
         let model = model.read(cx);
-        (
-            model.is_liked(&track.id),
-            model.account.signed_in,
-        )
+        (model.is_liked(&track.id), model.write_support(&track.id))
     };
+    // What the source of the song cannot do is not offered.
+    let signed_in = support == Support::Yes;
+    let writable = support != Support::No;
     let subtitle = track.subtitle();
 
     let like = {
@@ -277,8 +285,7 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
                 .rounded(px(20.))
                 .bg(s.surface_container)
                 .p(px(4.))
-                .child(like)
-                .child(add)
+                .when(writable, |list| list.child(like).child(add))
                 .child(play)
                 .child(play_next)
                 .child(to_queue),
@@ -564,6 +571,9 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .width(px(460.))
         .child(
             div()
+                .id("preferences-scroll")
+                .max_h(px(500.))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(16.))
@@ -605,6 +615,8 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                         )
                         .child(motion),
                 )
+                .child(sources_row(model))
+                .child(audio_block(model, cx))
                 .child(
                     div()
                         .flex()
@@ -634,6 +646,142 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 ),
         )
         .action(Button::new("preferences-close", "Listo").on_click(dismiss(model)))
+        .into_any_element()
+}
+
+/// A title with what it does under it, and its control at the end.
+fn pref_row(s: &gpui_m3::Scheme, title: &'static str, help: &'static str, control: impl IntoElement) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(div().text_size(px(13.)).text_color(s.on_surface).child(title))
+                .child(div().text_size(px(11.5)).text_color(s.on_surface_variant).child(help)),
+        )
+        .child(control)
+        .into_any_element()
+}
+
+/// The way into the sheet of sources.
+fn sources_row(model: &Entity<Model>) -> AnyElement {
+    let model = model.clone();
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            Button::new("preferences-sources", "Fuentes de música")
+                .tonal()
+                .icon("plug")
+                .on_click(move |_, _, cx| model.update(cx, |model, cx| model.open_sources(cx))),
+        )
+        .into_any_element()
+}
+
+/// "Audio": the quality, the data saver, the volume and what to do when a source fails. Every
+/// change is saved and reaches the next song at once.
+fn audio_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+    let s = *Theme::of(cx);
+    let (audio, normalization) = {
+        let model = model.read(cx);
+        (model.prefs.audio.clone(), model.normalization_choice())
+    };
+
+    let quality = SegmentedButtons::new(
+        "audio-quality",
+        sources::CAP_CHOICES.map(|quality| Segment::label(sources::quality_name(quality))),
+        sources::cap_index(audio.max_quality),
+    )
+    .dense(true)
+    .on_change({
+        let model = model.clone();
+        move |index, _, cx| {
+            let quality = sources::cap_from_index(index);
+            model.update(cx, |model, cx| model.update_prefs(|prefs| prefs.audio.max_quality = quality, cx));
+        }
+    });
+    let saver = Switch::new("audio-saver", audio.data_saver).on_toggle({
+        let model = model.clone();
+        move |on, _, cx| {
+            model.update(cx, |model, cx| model.update_prefs(|prefs| prefs.audio.data_saver = on, cx));
+        }
+    });
+    let saver_cap = SegmentedButtons::new(
+        "audio-saver-cap",
+        sources::SAVER_CHOICES.map(|quality| Segment::label(sources::quality_name(quality))),
+        sources::saver_index(audio.data_saver_max_quality),
+    )
+    .dense(true)
+    .on_change({
+        let model = model.clone();
+        move |index, _, cx| {
+            let quality = sources::saver_from_index(index);
+            model.update(cx, |model, cx| {
+                model.update_prefs(|prefs| prefs.audio.data_saver_max_quality = quality, cx)
+            });
+        }
+    });
+    let normalize = SegmentedButtons::new(
+        "audio-normalize",
+        [Segment::label("Apagada"), Segment::label("Por canción"), Segment::label("Por álbum")],
+        normalization,
+    )
+    .dense(true)
+    .on_change({
+        let model = model.clone();
+        move |index, _, cx| model.update(cx, |model, cx| model.set_normalization(index, cx))
+    });
+    let fallback = Switch::new("audio-fallback", audio.fallback).on_toggle({
+        let model = model.clone();
+        move |on, _, cx| {
+            model.update(cx, |model, cx| model.update_prefs(|prefs| prefs.audio.fallback = on, cx));
+        }
+    });
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Audio"))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(13.)).text_color(s.on_surface).child("Calidad máxima"))
+                .child(quality),
+        )
+        .child(pref_row(&s, "Ahorrar datos", "Pide menos calidad para gastar menos datos.", saver))
+        .when(audio.data_saver, |block| {
+            block.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_size(px(13.)).text_color(s.on_surface).child("Tope al ahorrar datos"))
+                    .child(saver_cap),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_size(px(13.)).text_color(s.on_surface).child("Normalizar volumen"))
+                .child(normalize),
+        )
+        .child(pref_row(
+            &s,
+            "Probar la siguiente fuente si falla",
+            "Si una fuente no puede sonar la canción, se intenta con la que sigue.",
+            fallback,
+        ))
         .into_any_element()
 }
 

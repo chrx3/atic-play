@@ -354,6 +354,7 @@ fn stream_info(stream: play_ytmusic::Stream, now: Instant, system_now: SystemTim
             len: stream.content_length,
         },
         gain_db: stream.loudness_db.unwrap_or(0.),
+        peak: None,
         mime: Some(stream.mime_type),
         bitrate,
     }

@@ -1,8 +1,9 @@
 //! The music providers the app is built with, and the words it uses to talk about them.
 //!
 //! The app holds one [`Hub`] of [`Provider`]s and only ever sees composite ids (`ytm:<id>`); see
-//! [`play_provider::ids`]. Today the hub has one provider: [`YtMusicSource`] (id `ytm`), or
-//! [`FakeSource`] (id `fake`) under `ATIC_PLAY_SOURCE=fake`.
+//! [`play_provider::ids`]. The hub starts with [`YtMusicSource`] (id `ytm`), or [`FakeSource`]
+//! (id `fake`) under `ATIC_PLAY_SOURCE=fake`; the servers and folders the user added are built by
+//! [`build_source`] on a background thread and put in by the model, in the order of preference.
 //!
 //! Every call is blocking, and every call is made on a background thread: never from `render`.
 
@@ -11,7 +12,13 @@ mod ytmusic;
 
 use std::sync::Arc;
 
-use play_provider::{Capabilities, Hub, Provider, ProviderError, Track};
+use play_local::{LocalConfig, LocalLibrary};
+use play_provider::{
+    Capabilities, Hub, Prefs, Provider, ProviderError, ProviderInfo, ProviderStatus, Track,
+};
+use play_subsonic::SubsonicProvider;
+
+use crate::sources::{self, GainChoice, KIND_LOCAL, KIND_SUBSONIC, SourceConfig, SourceSettings};
 
 pub use fake::FakeSource;
 #[cfg(test)]
@@ -64,6 +71,124 @@ pub fn anonymous_ytm(language: &str, region: &str) -> Arc<dyn Provider> {
     Arc::new(YtMusicSource::new(language, region))
 }
 
+// ---------------------------------------------------------------- the sources the user added
+
+/// A source the user added, built: the provider the hub uses and, by kind, the handle the app
+/// keeps to change it while it runs.
+pub struct Built {
+    pub provider: Arc<dyn Provider>,
+    pub subsonic: Option<Arc<SubsonicProvider>>,
+    pub local: Option<Arc<LocalLibrary>>,
+}
+
+impl Built {
+    fn plain(provider: Arc<dyn Provider>) -> Self {
+        Self { provider, subsonic: None, local: None }
+    }
+}
+
+/// A source that exists but cannot be used yet (no secret saved, the keyring could not be read):
+/// it sits in the hub with no capabilities, so no page picks it and no song is asked of it, and
+/// the sources sheet says why.
+pub struct UnusableSource {
+    info: ProviderInfo,
+    status: ProviderStatus,
+}
+
+impl UnusableSource {
+    pub fn new(id: &str, kind: &str, name: &str, status: ProviderStatus) -> Self {
+        Self {
+            info: ProviderInfo {
+                id: id.to_string(),
+                kind: kind.to_string(),
+                name: name.to_string(),
+                capabilities: Capabilities::default(),
+            },
+            status,
+        }
+    }
+}
+
+impl Provider for UnusableSource {
+    fn info(&self) -> ProviderInfo {
+        self.info.clone()
+    }
+
+    fn status(&self) -> ProviderStatus {
+        self.status
+    }
+}
+
+/// Makes the provider of a source from what is kept. Blocking: it reads the keyring (Subsonic) or
+/// the index file (local), so it runs on a background thread. A missing secret is a signed-out
+/// source, not an error; neither the secret nor the error text of the keyring is logged.
+pub fn build_source(config: &SourceConfig, gain: GainChoice) -> Built {
+    match &config.settings {
+        SourceSettings::Subsonic(kept) => {
+            let secret = match play_account::load_provider_secret(&config.id) {
+                Ok(Some(secret)) => secret,
+                Ok(None) => {
+                    log::info!("source {}: no secret saved yet", config.id);
+                    return unusable(config, KIND_SUBSONIC, ProviderStatus::SignedOut);
+                }
+                Err(_) => {
+                    log::warn!("source {}: the keyring could not be read", config.id);
+                    return unusable(config, KIND_SUBSONIC, ProviderStatus::Unavailable);
+                }
+            };
+            let subsonic_config = sources::subsonic_config(kept, secret.expose());
+            match SubsonicProvider::new(&config.id, &config.name, subsonic_config) {
+                Ok(provider) => {
+                    let provider = Arc::new(provider);
+                    Built {
+                        provider: provider.clone(),
+                        subsonic: Some(provider),
+                        local: None,
+                    }
+                }
+                Err(error) => {
+                    log::warn!("source {}: could not start ({error})", config.id);
+                    unusable(config, KIND_SUBSONIC, ProviderStatus::Unavailable)
+                }
+            }
+        }
+        SourceSettings::Local(kept) => {
+            let mut local = LocalConfig::new(kept.paths(), crate::settings::local_index_path(&config.id));
+            local.provider_id = config.id.clone();
+            local.name = config.name.clone();
+            local.gain_mode = gain.local();
+            let library = Arc::new(LocalLibrary::open(local));
+            Built { provider: library.clone(), subsonic: None, local: Some(library) }
+        }
+    }
+}
+
+fn unusable(config: &SourceConfig, kind: &str, status: ProviderStatus) -> Built {
+    Built::plain(Arc::new(UnusableSource::new(&config.id, kind, &config.name, status)))
+}
+
+/// A hub with `providers` in the order of preference of `prefs`.
+pub fn hub_in_order(mut providers: Vec<Arc<dyn Provider>>, prefs: &Prefs) -> Hub {
+    let known: Vec<String> = providers.iter().map(|provider| provider.info().id).collect();
+    let order = sources::effective_order(prefs, &known);
+    providers.sort_by_key(|provider| {
+        let id = provider.info().id;
+        order.iter().position(|listed| *listed == id).unwrap_or(usize::MAX)
+    });
+    Hub::new(providers)
+}
+
+/// Whether the provider is one of the two that carry the account.
+pub fn has_account(info: &ProviderInfo) -> bool {
+    info.kind == YTM_KIND || info.kind == FAKE_KIND
+}
+
+/// Whether this kind of provider is a folder of files (its songs are not "liked", they are all
+/// the songs).
+pub fn is_local(info: &ProviderInfo) -> bool {
+    info.kind == KIND_LOCAL
+}
+
 // ---------------------------------------------------------------- choosing a provider
 
 /// The provider that the pages with no composite id behind them (home, search, library) use:
@@ -94,10 +219,7 @@ pub fn history_provider(hub: &Hub) -> Result<String, ProviderError> {
 pub fn account_provider(hub: &Hub) -> Option<Arc<dyn Provider>> {
     hub.providers()
         .iter()
-        .find(|provider| {
-            let kind = provider.info().kind;
-            kind == YTM_KIND || kind == FAKE_KIND
-        })
+        .find(|provider| has_account(&provider.info()))
         .cloned()
 }
 
@@ -469,5 +591,51 @@ mod tests {
         assert!(!Arc::ptr_eq(in_flight.by_id("ytm").unwrap(), swapped.by_id("ytm").unwrap()));
         swapped.set_liked("ytm:t1", true).unwrap();
         assert_eq!(newer.calls(), ["like:t1:true"]);
+    }
+
+    // ------------------------------------------------------------ the sources the user added
+
+    #[test]
+    fn the_hub_follows_the_order_of_preference() {
+        let make = |ids: &[&str]| -> Vec<Arc<dyn Provider>> {
+            ids.iter().map(|id| Arc::new(FakeProvider::new(id, full_caps())) as Arc<dyn Provider>).collect()
+        };
+        let ids = |hub: &Hub| hub.infos().into_iter().map(|info| info.id).collect::<Vec<_>>();
+        let mut prefs = Prefs::default();
+        assert_eq!(ids(&hub_in_order(make(&["ytm", "casa", "disco"]), &prefs)), ["ytm", "casa", "disco"]);
+        prefs.audio.order = vec!["disco".into(), "ytm".into()];
+        assert_eq!(ids(&hub_in_order(make(&["ytm", "casa", "disco"]), &prefs)), ["disco", "ytm", "casa"]);
+        // A disabled source is simply not in the list it is given.
+        assert_eq!(ids(&hub_in_order(make(&["ytm", "disco"]), &prefs)), ["disco", "ytm"]);
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_used_yet_is_in_the_hub_but_no_page_picks_it() {
+        let casa = UnusableSource::new("casa", KIND_SUBSONIC, "Casa", ProviderStatus::SignedOut);
+        let hub = Hub::new(vec![Arc::new(casa)]);
+        let entry = &hub.entries()[0];
+        assert_eq!(entry.status, ProviderStatus::SignedOut);
+        assert_eq!(entry.info.kind, KIND_SUBSONIC);
+        assert_eq!(catalog_provider(&hub), Err(ProviderError::Unsupported));
+        assert_eq!(library_provider(&hub), Err(ProviderError::Unsupported));
+        assert!(account_provider(&hub).is_none());
+        assert_eq!(hub.home("casa"), Err(ProviderError::Unsupported));
+    }
+
+    #[test]
+    fn a_local_source_opens_without_scanning_and_keeps_its_id_and_name() {
+        let config = SourceConfig {
+            id: "prueba-no-existe".into(),
+            name: "Mi música".into(),
+            settings: SourceSettings::Local(sources::LocalSettings { folders: vec!["/no/existe".into()] }),
+        };
+        let built = build_source(&config, GainChoice::Track);
+        let info = built.provider.info();
+        assert_eq!((info.id.as_str(), info.kind.as_str(), info.name.as_str()), ("prueba-no-existe", "local", "Mi música"));
+        assert!(info.capabilities.catalog && info.capabilities.stream);
+        let library = built.local.expect("the handle to rescan it");
+        assert_eq!(library.roots().len(), 1);
+        assert!(built.subsonic.is_none());
+        assert!(is_local(&info) && !has_account(&info));
     }
 }

@@ -38,6 +38,7 @@
 //!     "Reproduciendo" sheet open.
 //!   - `lyrics`: like `now`, on the Letra tab.
 //!   - `queue`: like `now`, paused, with the queue sheet open instead.
+//!   - `sources`: the "Fuentes de música" sheet.
 //!
 //! `ATIC_PLAY_OPEN` never starts playback and leaves the volume alone: the states that need the
 //! catalog wait for it in the background, so the window still opens right away.
@@ -61,6 +62,8 @@ mod providers;
 mod queue;
 mod settings;
 mod shortcuts;
+mod sources;
+mod sources_ui;
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -385,6 +388,9 @@ impl Shell {
                     cx.notify();
                 });
             }
+            dev::Open::Sources => {
+                let _ = model.update(cx, |model, cx| model.open_sources(cx));
+            }
             dev::Open::Library(tab) => {
                 // With a session the library loads on its own; the wait is only for the account.
                 wait_for(&model, cx, 10, |model| model.account.signed_in).await;
@@ -521,9 +527,9 @@ impl Shell {
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let s = *Theme::of(cx);
-        let (kind, dark, signed_in) = {
+        let (kind, dark, has_library) = {
             let model = self.model.read(cx);
-            (model.view.kind(), model.dark, model.account.signed_in)
+            (model.view.kind(), model.dark, model.library_available())
         };
         let model = self.model.clone();
         let page = self.page.clone();
@@ -552,8 +558,9 @@ impl Shell {
                     page.update(cx, |page, cx| page.open_search(window, cx));
                 }
             });
-        // The library only exists with an account: it is the account's music.
-        let library = signed_in.then(|| {
+        // The library is the music a provider keeps for the user: an account's, a server's or a
+        // folder's. Without any of them there is nothing to show.
+        let library = has_library.then(|| {
             let model = model.clone();
             let page = page.clone();
             RailItem::new("rail-library", icon("library"), "Biblioteca")
@@ -843,6 +850,17 @@ impl Render for Shell {
                     shell
                         .model
                         .update(cx, |model, cx| model.close_account_sheet(cx));
+                    return;
+                }
+                // The sources sheet comes next: Escape leaves the form first, then the sheet.
+                if shell.model.read(cx).sources.open {
+                    shell.model.update(cx, |model, cx| {
+                        if model.sources.screen == sources_ui::Screen::Form {
+                            model.close_form(cx);
+                        } else {
+                            model.close_sources(cx);
+                        }
+                    });
                     return;
                 }
                 let open = {

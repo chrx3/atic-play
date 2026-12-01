@@ -97,6 +97,29 @@ fn replaygain_mode_picks_track_album_or_nothing() {
 }
 
 #[test]
+fn replaygain_peak_follows_the_mode_and_the_mode_can_change_live() {
+    let music = TempDir::new();
+    let state = TempDir::new();
+    copy_fixture("tagged.flac", &music.join("rg.flac"));
+    write_song(&music.join("none.wav"), &Song::new("Sin ganancia"));
+    let library = library_with(music.path(), &state, GainMode::Track);
+    scan(&library);
+    let tagged = id_of(&library, "Canción de Prueba");
+    let plain = id_of(&library, "Sin ganancia");
+    let stream = |id: &str| library.stream(id, &StreamRequest::default()).unwrap();
+    assert_eq!(stream(&tagged).peak, Some(0.977));
+    assert_eq!(stream(&plain).peak, None);
+
+    library.set_gain_mode(GainMode::Album);
+    let album = stream(&tagged);
+    assert_eq!((album.gain_db, album.peak), (-7.2, Some(0.99)));
+
+    library.set_gain_mode(GainMode::Off);
+    let off = stream(&tagged);
+    assert_eq!((off.gain_db, off.peak), (0.0, None));
+}
+
+#[test]
 fn every_format_maps_to_the_provider_codec_and_a_mime() {
     let music = TempDir::new();
     let state = TempDir::new();

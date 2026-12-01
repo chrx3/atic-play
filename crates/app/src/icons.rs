@@ -125,6 +125,20 @@ const ICONS: &[(&str, &str)] = &[
         ),
     ),
     (
+        "arrow-up",
+        stroke!(r#"<path d="M12 19V5" /><path d="m5 12 7-7 7 7" />"#),
+    ),
+    (
+        "arrow-down",
+        stroke!(r#"<path d="M12 5v14" /><path d="m19 12-7 7-7-7" />"#),
+    ),
+    (
+        "server",
+        stroke!(
+            r#"<rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01" /><path d="M7 16.5h.01" />"#
+        ),
+    ),
+    (
         "grip",
         solid!(
             r#"<circle cx="9" cy="6" r="1.2" /><circle cx="15" cy="6" r="1.2" /><circle cx="9" cy="12" r="1.2" /><circle cx="15" cy="12" r="1.2" /><circle cx="9" cy="18" r="1.2" /><circle cx="15" cy="18" r="1.2" />"#
