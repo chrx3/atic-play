@@ -11,6 +11,9 @@ use std::time::Duration;
 pub struct Clock {
     /// Sample rate of the output device.
     rate: f64,
+    /// How fast the song moves: 1.0 is normal, 1.5 counts a song second and a half per wall
+    /// second. The device still takes `rate` frames per wall second; the clock multiplies.
+    speed: f64,
     /// Position of the first frame of the current run.
     base: Duration,
     /// Frames the device took since the current run started.
@@ -24,7 +27,22 @@ pub struct Clock {
 impl Clock {
     /// A clock for a device running at `rate` samples per second.
     pub fn new(rate: f64) -> Self {
-        Clock { rate: rate.max(1.0), base: Duration::ZERO, rendered: 0, tick: Duration::ZERO, running: false }
+        Clock { rate: rate.max(1.0), speed: 1.0, base: Duration::ZERO, rendered: 0, tick: Duration::ZERO, running: false }
+    }
+
+    /// How fast the song moves (0.5..=2.0). The position stays where it is.
+    pub fn set_speed(&mut self, speed: f64, now: Duration) {
+        let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+        // Fold what the old speed counted so far into the base first.
+        let extra = if self.running {
+            now.saturating_sub(self.tick).as_secs_f64() * self.rate * self.speed
+        } else {
+            0.0
+        };
+        self.base += Duration::from_secs_f64(extra / self.rate);
+        self.rendered = 0;
+        self.tick = now;
+        self.speed = speed;
     }
 
     /// Starts over at `position`. The timeline may jump: that is what seeking is.
@@ -38,11 +56,11 @@ impl Clock {
     /// old rate counted so far is folded into the base first.
     pub fn set_rate(&mut self, rate: f64, now: Duration) {
         let extra = if self.running {
-            now.saturating_sub(self.tick).as_secs_f64() * self.rate
+            now.saturating_sub(self.tick).as_secs_f64() * self.rate * self.speed
         } else {
             0.0
         };
-        self.base += Duration::from_secs_f64((self.rendered as f64 + extra) / self.rate);
+        self.base += Duration::from_secs_f64((self.rendered as f64 * self.speed + extra) / self.rate);
         self.rendered = 0;
         self.tick = now;
         self.rate = rate.max(1.0);
@@ -64,8 +82,8 @@ impl Clock {
         }
         if !running {
             // Freeze the interpolation into the base so the position does not jump back.
-            let extra = now.saturating_sub(self.tick).as_secs_f64() * self.rate;
-            self.base += Duration::from_secs_f64((self.rendered as f64 + extra) / self.rate);
+            let extra = now.saturating_sub(self.tick).as_secs_f64() * self.rate * self.speed;
+            self.base += Duration::from_secs_f64((self.rendered as f64 * self.speed + extra) / self.rate);
             self.rendered = 0;
         }
         self.running = running;
@@ -75,11 +93,11 @@ impl Clock {
     /// Where the audio is right now. `now` is the time since the clock's zero.
     pub fn position(&self, now: Duration) -> Duration {
         let extra = if self.running {
-            now.saturating_sub(self.tick).as_secs_f64() * self.rate
+            now.saturating_sub(self.tick).as_secs_f64() * self.rate * self.speed
         } else {
             0.0
         };
-        let frames = self.rendered as f64 + extra;
+        let frames = self.rendered as f64 * self.speed + extra;
         self.base + Duration::from_secs_f64(frames / self.rate)
     }
 }
@@ -182,5 +200,18 @@ mod tests {
         assert_eq!(clock.position(Duration::from_millis(10)), Duration::from_secs(30));
         clock.render(48_000, Duration::from_millis(1010));
         assert_eq!(clock.position(Duration::from_millis(1010)), Duration::from_secs(31));
+    }
+
+    #[test]
+    fn speed_counts_song_time_not_wall_time() {
+        let mut clock = Clock::new(RATE);
+        clock.set_running(true, Duration::ZERO);
+        clock.set_speed(1.5, Duration::ZERO);
+        clock.render(48_000, Duration::from_millis(1000));
+        assert_eq!(clock.position(Duration::from_millis(1000)), Duration::from_millis(1500));
+        // And seeking at speed keeps counting from there.
+        clock.seek(Duration::from_millis(500), Duration::from_millis(1000));
+        clock.render(24_000, Duration::from_millis(1500));
+        assert_eq!(clock.position(Duration::from_millis(1500)), Duration::from_millis(1250));
     }
 }

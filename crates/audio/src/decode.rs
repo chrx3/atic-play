@@ -132,6 +132,359 @@ pub fn spawn(
     })
 }
 
+/// How much of the next track the preloader decodes ahead (wall time): enough for the longest
+/// crossfade (12 s) plus a head start for the continuing decoder.
+const PRELOAD_WALL_SECONDS: u64 = 15;
+
+/// What the background preloader learned about the next track.
+pub struct Preloaded {
+    /// What the track is, for the format line.
+    pub format: PlayedFormat,
+    /// Total length, when the container knows it.
+    pub duration: Option<Duration>,
+    /// The start of the track, decoded ahead at the device rate and channel count (interleaved).
+    pub head: Vec<f32>,
+    /// Wall frames in `head`.
+    pub head_frames: usize,
+    /// Song time `head` covers (wall time times the speed it was decoded with).
+    pub head_song: Duration,
+    /// Whether the head holds the whole track (the worker saw the end of the file).
+    pub complete: bool,
+    /// The preloader probed a rate the device should switch to (native-rate mode): the engine
+    /// then does a normal transition instead of a gapless one.
+    pub needs_rate_switch: bool,
+}
+
+/// Opens `track` and decodes its start in the background while the current track plays.
+///
+/// `speed`/`preserve_pitch` are baked into `head`, so a speed change discards the preload.
+/// Returns the format, the duration (when known) and the first seconds of audio at the device
+/// rate; the engine pushes `head` straight into the queue at the handover and carries on with a
+/// normal decoder from `head_song`. A track that fails to open or decode is an `Err` (the engine
+/// drops it and ends the current track normally).
+pub fn preload_head(
+    track: &Track,
+    device_rate: u32,
+    device_channels: usize,
+    speed: f32,
+    preserve_pitch: bool,
+    native: bool,
+    cancel: &AtomicBool,
+) -> Result<Preloaded, String> {
+    let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+    // Open the input: a ranged download for a URL, the file itself for a path.
+    let (stream, feed, extension) = match track {
+        Track::Http { source, .. } => {
+            let http = HttpSource::new(&source.url, &source.headers, source.content_length, || {})
+                .map_err(|err| err.to_string())?;
+            let cancel_http = http.cancel_handle();
+            (Box::new(http) as Box<dyn MediaSource>, Feed(Some(cancel_http)), guess_extension(&source.url))
+        }
+        Track::File { path, .. } => {
+            let file = std::fs::File::open(path).map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    format!("el archivo no existe: {}", path.display())
+                } else {
+                    format!("no se pudo abrir {}: {err}", path.display())
+                }
+            })?;
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .and_then(known_extension);
+            (Box::new(file) as Box<dyn MediaSource>, Feed(None), extension)
+        }
+    };
+
+    let mut hint = Hint::new();
+    if let Some(extension) = &extension {
+        hint.with_extension(extension);
+    }
+    let stream = MediaSourceStream::new(stream, MediaSourceStreamOptions::default());
+    let probed = symphonia::default::get_probe().format(
+        &hint,
+        stream,
+        // Gapless: drop the padding the encoder added, so albums do not click between songs.
+        &FormatOptions { enable_gapless: true, ..FormatOptions::default() },
+        &MetadataOptions::default(),
+    );
+    let mut format = match probed {
+        Ok(probed) => probed.format,
+        Err(err) => {
+            feed.cancel();
+            return Err(describe("no se pudo leer el archivo de audio", &err, feed.failure()));
+        }
+    };
+
+    let (track_id, params) = {
+        let track = format
+            .tracks()
+            .iter()
+            .find(|track| track.codec_params.sample_rate.is_some())
+            .or_else(|| format.default_track());
+        match track {
+            Some(track) => (track.id, track.codec_params.clone()),
+            None => {
+                feed.cancel();
+                return Err("el archivo no tiene pistas de audio".into());
+            }
+        }
+    };
+
+    let file_rate = params.sample_rate.unwrap_or(device_rate);
+    let file_channels = params.channels.map(|channels| channels.count()).unwrap_or(2).max(1);
+
+    if native && file_rate != device_rate {
+        feed.cancel();
+        return Ok(Preloaded {
+            format: played_format(&params, file_rate, file_channels, device_rate),
+            duration: duration_of(&params),
+            head: Vec::new(),
+            head_frames: 0,
+            head_song: Duration::ZERO,
+            complete: false,
+            needs_rate_switch: true,
+        });
+    }
+
+    let duration = duration_of(&params);
+    let mut decoder =
+        match symphonia::default::get_codecs().make(&params, &DecoderOptions::default()) {
+            Ok(decoder) => decoder,
+            Err(err) => {
+                feed.cancel();
+                return Err(decoder_error(&params, &err));
+            }
+        };
+    let played = played_format(&params, file_rate, file_channels, device_rate);
+
+    let stretcher_needed = preserve_pitch && (speed - 1.0).abs() > f32::EPSILON;
+    let resample_speed = if preserve_pitch { 1.0 } else { speed };
+    let mut resampling: Option<Resampling> = None;
+    let mut stretcher: Option<dsp::TimeStretcher> = None;
+    let mut interleaved: Vec<f32> = Vec::new();
+    let mut remixed: Vec<f32> = Vec::new();
+    let mut stretched: Vec<f32> = Vec::new();
+    let mut head: Vec<f32> = Vec::new();
+    let mut head_frames = 0usize;
+    let mut saw_eof = false;
+    let limit = device_rate as usize * PRELOAD_WALL_SECONDS as usize;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            feed.cancel();
+            return Err("precarga cancelada".into());
+        }
+        if head_frames >= limit {
+            break;
+        }
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                saw_eof = true;
+                break;
+            }
+            Err(err) => {
+                if head_frames > 0 {
+                    log::warn!("preload: {err}");
+                    break;
+                }
+                feed.cancel();
+                return Err(describe("error leyendo el archivo", &err, feed.failure()));
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                log::warn!("no se pudo decodificar un paquete: {err}");
+                continue;
+            }
+        };
+        let planes = to_planar(&decoded);
+        let frames = planes.first().map_or(0, |plane| plane.len());
+        if frames == 0 {
+            continue;
+        }
+        let planes = fit_channels(planes, file_channels);
+        dsp::interleave(&planes, &mut interleaved);
+
+        if stretcher_needed {
+            // Normal rate conversion first (if needed), then the stretcher.
+            let mut chunks: Vec<Vec<f32>> = Vec::new();
+            if file_rate != device_rate {
+                if resampling.is_none() {
+                    match Resampling::new(file_rate, device_rate, file_channels) {
+                        Ok(created) => resampling = Some(created),
+                        Err(message) => {
+                            feed.cancel();
+                            return Err(message);
+                        }
+                    }
+                }
+                let resampling_now = resampling.as_mut().expect("the resampler is there");
+                resampling_now.feed(&interleaved, frames);
+                loop {
+                    match resampling_now.next_chunk(false) {
+                        Ok(Some(chunk)) => chunks.push(chunk),
+                        Ok(None) => break,
+                        Err(message) => {
+                            feed.cancel();
+                            return Err(message);
+                        }
+                    }
+                }
+            } else {
+                chunks.push(std::mem::take(&mut interleaved));
+            }
+            if stretcher.is_none() {
+                stretcher = Some(dsp::TimeStretcher::new(device_channels, speed));
+            }
+            let stretcher_now = stretcher.as_mut().expect("the stretcher is there");
+            for chunk in chunks {
+                remixed.clear();
+                dsp::remix(&chunk, file_channels, device_channels, &mut remixed);
+                let frames = remixed.len() / device_channels.max(1);
+                stretcher_now.feed(&remixed, frames);
+                loop {
+                    let got = stretcher_now.take(&mut stretched, 4096);
+                    if got == 0 {
+                        break;
+                    }
+                    head.extend_from_slice(&stretched);
+                    head_frames += got;
+                    if head_frames >= limit {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (file_rate == device_rate) && (resample_speed - 1.0).abs() <= f32::EPSILON {
+            remixed.clear();
+            dsp::remix(&interleaved, file_channels, device_channels, &mut remixed);
+            head.extend_from_slice(&remixed);
+            head_frames += remixed.len() / device_channels.max(1);
+            continue;
+        }
+        if resampling.is_none() {
+            match Resampling::new_with_speed(file_rate, device_rate, file_channels, resample_speed) {
+                Ok(created) => resampling = Some(created),
+                Err(message) => {
+                    feed.cancel();
+                    return Err(message);
+                }
+            }
+        }
+        let resampling_now = resampling.as_mut().expect("the resampler is there");
+        resampling_now.feed(&interleaved, frames);
+        loop {
+            match resampling_now.next_chunk(false) {
+                Ok(Some(chunk)) => {
+                    remixed.clear();
+                    dsp::remix(&chunk, file_channels, device_channels, &mut remixed);
+                    head.extend_from_slice(&remixed);
+                    head_frames += remixed.len() / device_channels.max(1);
+                    if head_frames >= limit {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(message) => {
+                    feed.cancel();
+                    return Err(message);
+                }
+            }
+        }
+    }
+
+    // Flush what the converters still hold (only up to the limit).
+    if head_frames < limit {
+        if let Some(resampling) = resampling.as_mut() {
+            loop {
+                match resampling.next_chunk(true) {
+                    Ok(Some(chunk)) => {
+                        if stretcher_needed {
+                            let stretcher_now = stretcher.as_mut().expect("the stretcher is there");
+                            remixed.clear();
+                            dsp::remix(&chunk, file_channels, device_channels, &mut remixed);
+                            let frames = remixed.len() / device_channels.max(1);
+                            stretcher_now.feed(&remixed, frames);
+                            loop {
+                                let got = stretcher_now.take(&mut stretched, 4096);
+                                if got == 0 {
+                                    break;
+                                }
+                                head.extend_from_slice(&stretched);
+                                head_frames += got;
+                                if head_frames >= limit {
+                                    break;
+                                }
+                            }
+                        } else {
+                            remixed.clear();
+                            dsp::remix(&chunk, file_channels, device_channels, &mut remixed);
+                            head.extend_from_slice(&remixed);
+                            head_frames += remixed.len() / device_channels.max(1);
+                        }
+                        if head_frames >= limit {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(message) => {
+                        log::warn!("{message}");
+                        break;
+                    }
+                }
+            }
+        }
+        if stretcher_needed
+            && let Some(stretcher_now) = stretcher.as_mut()
+        {
+            stretcher_now.flush();
+            loop {
+                let got = stretcher_now.take(&mut stretched, 4096);
+                if got == 0 {
+                    break;
+                }
+                head.extend_from_slice(&stretched);
+                head_frames += got;
+                if head_frames >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    feed.cancel();
+    if head.is_empty() {
+        return Err("el archivo no tiene audio que reproducir".into());
+    }
+    let head_song = Duration::from_secs_f64(head_frames as f64 * speed as f64 / device_rate.max(1) as f64);
+    let complete = saw_eof || duration.is_some_and(|total| head_song >= total);
+    Ok(Preloaded {
+        format: played,
+        duration,
+        head,
+        head_frames,
+        head_song,
+        complete,
+        needs_rate_switch: false,
+    })
+}
+
+/// The total length the container reports, when it knows it.
+fn duration_of(params: &CodecParameters) -> Option<Duration> {
+    match (params.n_frames, params.sample_rate) {
+        (Some(frames), Some(rate)) if rate > 0 => Some(Duration::from_secs_f64(frames as f64 / rate as f64)),
+        _ => None,
+    }
+}
+
 /// Sets the flag when the decoder thread leaves, however it leaves.
 struct DoneOnExit(Arc<AtomicBool>);
 
@@ -313,7 +666,7 @@ impl AudioDecoder {
             && rate > 0
         {
             let duration = Duration::from_secs_f64(frames as f64 / rate as f64);
-            self.shared.push_event(crate::Event::Duration(duration));
+            self.shared.set_track_duration(duration);
         }
 
         let mut decoder =
@@ -330,8 +683,19 @@ impl AudioDecoder {
             played_format(&params, file_rate, file_channels, self.device_rate),
         );
 
+        let speed = self.shared.speed();
+        let preserve_pitch = self.shared.preserve_pitch();
+        // Varispeed folds the tempo into the resampling ratio (the pitch follows, like tape);
+        // with preserve_pitch the rate is converted normally and an overlap-add stretcher of
+        // ours changes the tempo at the same pitch afterwards.
+        let stretcher_needed = preserve_pitch && (speed - 1.0).abs() > f32::EPSILON;
+        let resample_ratio_speed = if preserve_pitch { 1.0 } else { speed };
+
         let mut resampling: Option<Resampling> = None;
+        let mut stretcher: Option<dsp::TimeStretcher> = None;
         let mut interleaved: Vec<f32> = Vec::new();
+        let mut remixed: Vec<f32> = Vec::new();
+        let mut stretched: Vec<f32> = Vec::new();
         let mut block: Vec<f32> = Vec::new();
         let mut started = false;
         let mut failed = false;
@@ -358,6 +722,7 @@ impl AudioDecoder {
                         skip_frames = skip;
                         decoder.reset();
                         resampling = None;
+                        stretcher = None;
                     }
                     Err(err) if is_past_the_end(&err) => {
                         // A jump to the end (or beyond) is the end of the track, not a failure.
@@ -433,7 +798,51 @@ impl AudioDecoder {
             let planes = fit_channels(planes, file_channels);
             dsp::interleave(&planes, &mut interleaved);
 
-            if file_rate == self.device_rate {
+            if stretcher_needed {
+                // Normal rate conversion first (if the rates differ), then the stretcher.
+                if file_rate != self.device_rate {
+                    if resampling.is_none() {
+                        match Resampling::new(file_rate, self.device_rate, file_channels) {
+                            Ok(created) => resampling = Some(created),
+                            Err(message) => {
+                                failed = true;
+                                self.shared.report_error(message);
+                                break;
+                            }
+                        }
+                    }
+                    let resampling_now = resampling.as_mut().expect("the resampler is there");
+                    resampling_now.feed(&interleaved, frames);
+                    loop {
+                        match resampling_now.next_chunk(false) {
+                            Ok(Some(chunk)) => {
+                                if !self.push_stretched(epoch, &chunk, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut started) {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(message) => {
+                                failed = true;
+                                self.shared.report_error(message);
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    continue;
+                }
+                if !self.push_stretched(epoch, &interleaved, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut started) {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                continue;
+            }
+
+            if (file_rate == self.device_rate) && (resample_ratio_speed - 1.0).abs() <= f32::EPSILON {
                 block.clear();
                 dsp::remix(
                     &interleaved,
@@ -453,7 +862,7 @@ impl AudioDecoder {
             }
 
             if resampling.is_none() {
-                match Resampling::new(file_rate, self.device_rate, file_channels) {
+                match Resampling::new_with_speed(file_rate, self.device_rate, file_channels, resample_ratio_speed) {
                     Ok(created) => resampling = Some(created),
                     Err(message) => {
                         failed = true;
@@ -504,7 +913,11 @@ impl AudioDecoder {
             loop {
                 match resampling.next_chunk(true) {
                     Ok(Some(chunk)) => {
-                        if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut started) {
+                        if stretcher_needed {
+                            if !self.push_stretched(epoch, &chunk, file_channels, &mut stretcher, &mut remixed, &mut stretched, &mut block, &mut started) {
+                                break;
+                            }
+                        } else if !self.push_remixed(epoch, &chunk, file_channels, &mut block, &mut started) {
                             break;
                         }
                     }
@@ -513,6 +926,23 @@ impl AudioDecoder {
                         log::warn!("{message}");
                         break;
                     }
+                }
+            }
+        }
+
+        // The end of the file: what the stretcher still holds is part of the track.
+        if reached_the_end && stretcher_needed && !failed && !cancel.load(Ordering::Relaxed)
+            && let Some(stretcher) = stretcher.as_mut()
+        {
+            stretcher.flush();
+            loop {
+                let frames = stretcher.take(&mut stretched, 1024).min(1024);
+                if frames == 0 {
+                    break;
+                }
+                let out = std::mem::take(&mut stretched);
+                if !self.push(epoch, out, frames, &mut started) {
+                    break;
                 }
             }
         }
@@ -541,6 +971,43 @@ impl AudioDecoder {
         dsp::remix(audio, channels, self.device_channels, block);
         let frames = block.len() / self.device_channels;
         self.push(epoch, std::mem::take(block), frames, started)
+    }
+
+    /// Remixes `audio` to the device channels, stretches its tempo at the same pitch and hands
+    /// the stretched output over in small blocks. Returns false when it was too old.
+    #[allow(clippy::too_many_arguments)]
+    fn push_stretched(
+        &self,
+        epoch: u64,
+        audio: &[f32],
+        channels: usize,
+        stretcher: &mut Option<dsp::TimeStretcher>,
+        remixed: &mut Vec<f32>,
+        stretched: &mut Vec<f32>,
+        block: &mut Vec<f32>,
+        started: &mut bool,
+    ) -> bool {
+        if stretcher.is_none() {
+            *stretcher = Some(dsp::TimeStretcher::new(self.device_channels, self.shared.speed()));
+        }
+        let stretcher = stretcher.as_mut().expect("the stretcher is there");
+        remixed.clear();
+        dsp::remix(audio, channels, self.device_channels, remixed);
+        let frames = remixed.len() / self.device_channels;
+        stretcher.feed(remixed, frames);
+        loop {
+            let out_frames = stretcher.take(stretched, 1024);
+            if out_frames == 0 {
+                break;
+            }
+            let out = std::mem::take(stretched);
+            block.clear();
+            block.extend_from_slice(&out);
+            if !self.push(epoch, std::mem::take(block), out_frames, started) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Hands a block of audio to the device. Returns false when the block was too old.
@@ -589,7 +1056,15 @@ struct Resampling {
 
 impl Resampling {
     fn new(file_rate: u32, device_rate: u32, channels: usize) -> Result<Self, String> {
-        let ratio = device_rate as f64 / file_rate as f64;
+        Self::new_with_speed(file_rate, device_rate, channels, 1.0)
+    }
+
+    /// A converter that also changes the tempo (varispeed): at `speed` the output holds
+    /// `device_rate / (file_rate * speed)` frames per input frame, so the pitch follows the
+    /// tempo like tape. `speed` is clamped to 0.5..=2.0.
+    fn new_with_speed(file_rate: u32, device_rate: u32, channels: usize, speed: f32) -> Result<Self, String> {
+        let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+        let ratio = device_rate as f64 / (file_rate.max(1) as f64 * speed as f64);
         let resampler = Async::<f32>::new_sinc(
             ratio,
             1.0,

@@ -25,6 +25,18 @@
 //! * The **device callback** takes the audio out of the queue, applies the volume with a short
 //!   ramp so there are no clicks, and hands it to the sound card.
 //!
+//! * **Gapless**: with [`Player::preload_next`] (or `preload_next_file`) the engine decodes the
+//!   start of the next track in a background thread while the current one plays; when the
+//!   current one runs out, the preloaded audio is already queued and the clock, duration,
+//!   format ([`Player::current_format`]) and gain flip to the new track with no `Ended` in
+//!   between. The handover is announced through [`Player::take_track_change`], which the app
+//!   polls next to [`Player::poll_events`]. A preload that fails to open is quietly dropped.
+//! * **Crossfade**: with [`Player::set_crossfade`] the queued tail of the current track is mixed
+//!   with the preloaded head (equal-power cosine curves) instead of spliced; the clock and the
+//!   track change flip when the fade ends.
+//! * **Speed**: with [`Player::set_speed`] (0.5..=2.0, varispeed by default, or pitch-preserving
+//!   with [`Player::set_preserve_pitch`]) the tempo changes and the clock counts song time.
+//!
 //! None of the public methods block: the work happens on those threads and the results come back
 //! as [`Event`]s.
 //!
@@ -108,6 +120,21 @@ pub struct TrackOptions {
 enum Track {
     Http { source: Source, peak: Option<f32> },
     File { path: PathBuf, options: TrackOptions },
+}
+
+/// A preloaded track taking over: what the app reads with [`Player::take_track_change`].
+///
+/// The engine cannot add [`Event`] variants (the app matches them exhaustively), so the handover
+/// travels here instead: when the current track ends (or its crossfade ends) the clock, the
+/// position, the duration and [`Player::current_format`] become the new track's without a gap,
+/// and one `TrackChange` with its `tag` waits in [`Player::take_track_change`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrackChange {
+    /// The `tag` the app gave to the `preload_next*` call.
+    pub tag: u64,
+    /// Where the clock is right after the switch: zero for a clean splice, the overlap length
+    /// once a crossfade melted into the new track.
+    pub position: Duration,
 }
 
 impl Track {
@@ -209,7 +236,17 @@ enum Command {
     Seek(Duration),
     /// Another output device (`None`: the system default).
     SetDevice(Option<String>),
+    /// Decode the next track in the background (gapless handover with `tag`).
+    Preload(Track, u64),
+    /// Forget the preloaded track, if any.
+    ClearPreload,
+    /// Restart the current track where it is (a speed change): unlike `Seek` it does not cancel
+    /// the preload nor suppress the next crossfade.
+    ApplySpeed,
 }
+
+/// The most crossfade the app can ask for.
+pub const MAX_CROSSFADE: Duration = Duration::from_secs(12);
 
 /// Everything the engine's threads share.
 struct Shared {
@@ -247,6 +284,16 @@ struct Shared {
     rate_request: Mutex<Option<(u64, u32)>>,
     /// Whether the engine should try the device at the rate of each track.
     native_rate: AtomicBool,
+    /// Total length of the current track, once its decoder knows it.
+    track_duration: Mutex<Option<Duration>>,
+    /// Handovers waiting for `take_track_change`.
+    track_changes: Mutex<std::collections::VecDeque<TrackChange>>,
+    /// Playback speed (0.5..=2.0), as f32 bits. 1.0 is normal.
+    speed: AtomicU32,
+    /// Whether tempo changes keep the pitch (own overlap-add stretcher in `dsp`).
+    preserve_pitch: AtomicBool,
+    /// Crossfade between preloaded tracks, in milliseconds (0 = gapless only).
+    crossfade_ms: AtomicU32,
 }
 
 impl Shared {
@@ -269,6 +316,11 @@ impl Shared {
             decoder_generation: AtomicU64::new(0),
             rate_request: Mutex::new(None),
             native_rate: AtomicBool::new(false),
+            track_duration: Mutex::new(None),
+            track_changes: Mutex::new(std::collections::VecDeque::new()),
+            speed: AtomicU32::new(1.0f32.to_bits()),
+            preserve_pitch: AtomicBool::new(false),
+            crossfade_ms: AtomicU32::new(0),
         }
     }
 
@@ -471,6 +523,60 @@ impl Shared {
     fn take_seek(&self) -> Option<(u64, Duration)> {
         self.seek.lock().unwrap_or_else(|err| err.into_inner()).take()
     }
+
+    /// The total length the decoder reported for the current track, if known.
+    fn track_duration(&self) -> Option<Duration> {
+        *self.track_duration.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Remembers the total length and tells the app about it.
+    fn set_track_duration(&self, duration: Duration) {
+        *self.track_duration.lock().unwrap_or_else(|err| err.into_inner()) = Some(duration);
+        self.push_event(Event::Duration(duration));
+    }
+
+    fn clear_track_duration(&self) {
+        *self.track_duration.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+
+    fn push_track_change(&self, change: TrackChange) {
+        self.track_changes.lock().unwrap_or_else(|err| err.into_inner()).push_back(change);
+    }
+
+    fn take_track_change(&self) -> Option<TrackChange> {
+        self.track_changes.lock().unwrap_or_else(|err| err.into_inner()).pop_front()
+    }
+
+    /// Playback speed: 0.5..=2.0, 1.0 is normal. Out-of-range values are clamped.
+    fn speed(&self) -> f32 {
+        f32::from_bits(self.speed.load(Ordering::Relaxed))
+    }
+
+    /// Sets the playback speed and retunes the song clock from now on.
+    fn set_speed(&self, speed: f32) {
+        let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+        self.speed.store(speed.to_bits(), Ordering::Relaxed);
+        let now = self.now();
+        self.clock.lock().unwrap_or_else(|err| err.into_inner()).set_speed(speed as f64, now);
+    }
+
+    fn preserve_pitch(&self) -> bool {
+        self.preserve_pitch.load(Ordering::Relaxed)
+    }
+
+    fn set_preserve_pitch(&self, preserve: bool) {
+        self.preserve_pitch.store(preserve, Ordering::Relaxed);
+    }
+
+    /// Crossfade between preloaded tracks (zero = gapless only, capped at 12 s).
+    fn crossfade(&self) -> Duration {
+        Duration::from_millis(self.crossfade_ms.load(Ordering::Relaxed) as u64)
+    }
+
+    fn set_crossfade(&self, crossfade: Duration) {
+        let capped = crossfade.min(MAX_CROSSFADE);
+        self.crossfade_ms.store(capped.as_millis() as u32, Ordering::Relaxed);
+    }
 }
 
 impl Player {
@@ -573,6 +679,103 @@ impl Player {
     /// resampled as usual. Off by default; it takes effect from the next track (or seek restart).
     pub fn set_native_sample_rate(&self, enabled: bool) {
         self.shared.native_rate.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Decodes `source` in the background while the current track plays: when the current track
+    /// ends, the preloaded one takes over with no gap (no `Ended` in between, no device restart,
+    /// the queue keeps what it holds) and one [`TrackChange`] with `tag` waits in
+    /// [`Player::take_track_change`].
+    ///
+    /// Call it once the current track starts (right after `load*`), with the song that comes
+    /// next in the queue. Calling it again replaces the pending track. A preload that fails to
+    /// open is quietly dropped: the current track then ends normally. `Load*`, `Stop` and `Seek`
+    /// cancel the pending track; a manual `Load` cuts cleanly (no crossfade into it).
+    pub fn preload_next(&self, source: Source, tag: u64) {
+        self.preload_next_with_peak(source, tag, None);
+    }
+
+    /// Like [`Player::preload_next`], with the `peak` of the next track (see
+    /// [`TrackOptions::peak`]): it limits the normalization gain so its loudest sample does not
+    /// go over full scale. The gain changes at the splice point (with the usual short ramp, so
+    /// there is no click); during a crossfade the old gain holds until the fade ends.
+    pub fn preload_next_with_peak(&self, source: Source, tag: u64, peak: Option<f32>) {
+        let _ = self.commands.send(Command::Preload(Track::Http { source, peak }, tag));
+    }
+
+    /// Like [`Player::preload_next`], for a local file. The file is probed and its start decoded
+    /// ahead; a missing file is dropped like any preload that fails to open.
+    pub fn preload_next_file(&self, path: impl Into<PathBuf>, options: TrackOptions, tag: u64) {
+        let track = Track::File { path: path.into(), options };
+        let _ = self.commands.send(Command::Preload(track, tag));
+    }
+
+    /// Forgets the preloaded track, if any. The current track plays on to a normal end.
+    pub fn clear_preload(&self) {
+        let _ = self.commands.send(Command::ClearPreload);
+    }
+
+    /// The handover of a preloaded track, if one happened since the last call. The app should
+    /// poll it on each frame (next to [`Player::poll_events`]) and move its queue, artwork and
+    /// lyrics to the next song. The position, duration and [`Player::current_format`] already
+    /// belong to the new track; `TrackChange::position` says where its clock is (zero for a
+    /// clean splice, the overlap length after a crossfade).
+    pub fn take_track_change(&self) -> Option<TrackChange> {
+        self.shared.take_track_change()
+    }
+
+    /// Total length of the current track, once its decoder knows it (same value as the last
+    /// `Event::Duration`). Needed to know when a crossfade starts; `None` before that.
+    pub fn current_duration(&self) -> Option<Duration> {
+        self.shared.track_duration()
+    }
+
+    /// Melts the end of the current track into the start of the preloaded one with equal-power
+    /// (cosine) curves. `0` (the default) means gapless only; the maximum is 12 s.
+    ///
+    /// Policy: with a preloaded track and a known duration, the fade starts that long before the
+    /// end of the current track; the queued tail is mixed with the preloaded head and the queue
+    /// receives the mix. The clock and [`Player::take_track_change`] still flip at the end of
+    /// the fade (the new track then reads the overlap length), and the total wall time is the
+    /// sum minus the overlap. No crossfade without a preload, without a known duration, after a
+    /// manual seek/`Load` (that jump cuts cleanly), while paused mid-fade the mix waits, or at a
+    /// speed other than 1.0 (then the handover stays gapless).
+    pub fn set_crossfade(&self, crossfade: Duration) {
+        self.shared.set_crossfade(crossfade);
+    }
+
+    /// The crossfade between preloaded tracks (zero = gapless only).
+    pub fn crossfade(&self) -> Duration {
+        self.shared.crossfade()
+    }
+
+    /// Playback speed, 0.5..=2.0 (1.0 is normal). Out-of-range values are clamped.
+    ///
+    /// This is varispeed by default: the pitch follows the tempo (like tape). With
+    /// [`Player::set_preserve_pitch`] the tempo changes at the same pitch instead, through an
+    /// overlap-add stretcher of ours (no new dependencies). The position counts song time, so at
+    /// 1.5x it moves a second and a half per wall second; the duration does not change. A speed
+    /// change restarts the current track at the same song position (a clean cut, no crossfade);
+    /// with a speed other than 1.0 crossfades are skipped (gapless handovers stay).
+    pub fn set_speed(&self, speed: f32) {
+        self.shared.set_speed(speed);
+        let _ = self.commands.send(Command::ApplySpeed);
+    }
+
+    /// The playback speed (1.0 is normal).
+    pub fn speed(&self) -> f32 {
+        self.shared.speed()
+    }
+
+    /// Whether speed changes keep the pitch (default off = varispeed). Takes effect like
+    /// [`Player::set_speed`]: the current track restarts at the same song position.
+    pub fn set_preserve_pitch(&self, preserve: bool) {
+        self.shared.set_preserve_pitch(preserve);
+        let _ = self.commands.send(Command::ApplySpeed);
+    }
+
+    /// Whether tempo changes keep the pitch.
+    pub fn preserve_pitch(&self) -> bool {
+        self.shared.preserve_pitch()
     }
 
     /// 0.0 ..= 1.0.
