@@ -28,6 +28,9 @@ pub const ACCOUNT_COOKIE: &str = "SAPISID";
 /// The other cookie that proves the account is signed in.
 pub const ACCOUNT_COOKIE_SECURE: &str = "__Secure-3PAPISID";
 
+/// The third cookie that proves it: Google signs some sessions with this one instead.
+pub const ACCOUNT_COOKIE_SECURE_1: &str = "__Secure-1PAPISID";
+
 /// One cookie of the web view.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Cookie {
@@ -146,7 +149,9 @@ pub fn header(cookies: &[Cookie]) -> String {
 /// `true` when the cookies say that an account is signed in.
 pub fn has_account(cookies: &[Cookie]) -> bool {
     cookies.iter().any(|cookie| {
-        (cookie.name == ACCOUNT_COOKIE || cookie.name == ACCOUNT_COOKIE_SECURE)
+        (cookie.name == ACCOUNT_COOKIE
+            || cookie.name == ACCOUNT_COOKIE_SECURE
+            || cookie.name == ACCOUNT_COOKIE_SECURE_1)
             && !cookie.value.trim().is_empty()
     })
 }
@@ -203,9 +208,10 @@ mod tests {
     }
 
     #[test]
-    fn the_account_needs_one_of_the_two_cookies() {
+    fn the_account_needs_one_of_the_three_cookies() {
         assert!(has_account(&[Cookie::new("SAPISID", "x")]));
         assert!(has_account(&[Cookie::new("__Secure-3PAPISID", "x")]));
+        assert!(has_account(&[Cookie::new("__Secure-1PAPISID", "x")]));
         assert!(!has_account(&[Cookie::new("SID", "x")]));
         assert!(!has_account(&[]));
     }
