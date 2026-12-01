@@ -175,18 +175,17 @@ pub fn build_source(config: &SourceConfig, gain: GainChoice) -> Built {
             }
         }
         SourceSettings::Jellyfin(kept) => {
+            // An empty password is a real login on home servers without one; the keyring refuses
+            // empty secrets, so "nothing saved" also means "try without a password" and the
+            // server itself says whether that works.
             let secret = match play_account::load_provider_secret(&config.id) {
-                Ok(Some(secret)) => secret,
-                Ok(None) => {
-                    log::info!("source {}: no secret saved yet", config.id);
-                    return unusable(config, KIND_JELLYFIN, ProviderStatus::SignedOut);
-                }
+                Ok(secret) => secret.map(|secret| secret.expose().to_string()).unwrap_or_default(),
                 Err(_) => {
                     log::warn!("source {}: the keyring could not be read", config.id);
                     return unusable(config, KIND_JELLYFIN, ProviderStatus::Unavailable);
                 }
             };
-            let jellyfin_config = sources::jellyfin_config(&config.id, kept, secret.expose());
+            let jellyfin_config = sources::jellyfin_config(&config.id, kept, &secret);
             match JellyfinProvider::new(&config.id, &config.name, jellyfin_config) {
                 Ok(provider) => {
                     let provider = Arc::new(provider);
@@ -774,13 +773,13 @@ mod tests {
                 ..sources::JellyfinSettings::default()
             }),
         };
-        // The keyring has no secret for this id in the tests: the source stays in the hub with
-        // no capabilities, so no page picks it.
+        // The keyring has no secret for this id in the tests: the source still builds, with an
+        // empty password, and the server itself says whether that works.
         let built = build_source(&config, GainChoice::Track);
         let info = built.provider.info();
         assert_eq!((info.id.as_str(), info.kind.as_str()), ("jelly-prueba", KIND_JELLYFIN));
-        assert!(!info.capabilities.catalog);
-        assert!(built.jellyfin.is_none() && built.subsonic.is_none());
+        assert!(info.capabilities.catalog);
+        assert!(built.jellyfin.is_some() && built.subsonic.is_none());
     }
 
     #[test]

@@ -523,17 +523,15 @@ impl fmt::Debug for JellyfinForm {
 
 /// Checks the Jellyfin form. `keep_secret` is for editing a server whose secret is already saved:
 /// an empty field then means "keep the one I have". The user is always needed: an API key
-/// belongs to one user of the server.
+/// belongs to one user of the server. An empty password is allowed: home servers often have a
+/// user without one, and trying it is what says whether it works.
 pub fn validate_jellyfin(form: &JellyfinForm, keep_secret: bool) -> FormErrors {
     let mut errors = FormErrors { url: normalize_url(&form.url).err(), ..FormErrors::default() };
     if form.username.trim().is_empty() {
         errors.username = Some("Escribe tu usuario");
     }
-    if form.secret.trim().is_empty() && !keep_secret {
-        errors.secret = Some(match form.auth {
-            AuthKind::Password => "Escribe tu contraseña",
-            AuthKind::ApiKey => "Escribe la clave de API",
-        });
+    if form.auth == AuthKind::ApiKey && form.secret.trim().is_empty() && !keep_secret {
+        errors.secret = Some("Escribe la clave de API");
     }
     errors
 }
@@ -1076,8 +1074,11 @@ mod tests {
     fn the_jellyfin_form_needs_an_address_a_user_and_a_secret() {
         assert!(validate_jellyfin(&jellyform("https://j.example", "ana", "clave"), false).is_empty());
         let empty = validate_jellyfin(&jellyform("", "", ""), false);
-        assert!(empty.url.is_some() && empty.username.is_some() && empty.secret.is_some());
-        // An API key still needs its user: the key belongs to one user of the server.
+        assert!(empty.url.is_some() && empty.username.is_some());
+        // A home server may have a user without a password: empty is allowed and the server
+        // itself says whether it works.
+        assert!(validate_jellyfin(&jellyform("https://j.example", "ana", ""), false).is_empty());
+        // An API key, instead, is always needed.
         let mut with_key = jellyform("https://j.example", "", "clave-api");
         with_key.auth = AuthKind::ApiKey;
         assert_eq!(validate_jellyfin(&with_key, false).username, Some("Escribe tu usuario"));
