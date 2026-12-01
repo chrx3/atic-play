@@ -31,12 +31,13 @@ use play_provider::{Prefs, ProviderError, Quality};
 use play_subsonic::{ServerInfo, SubsonicProvider};
 
 use crate::icons::icon;
+use crate::listen;
 use crate::model::Model;
-use crate::providers::{self, Built, YTM_ID};
+use crate::providers::{self, Built, IMPORTED_ID, IMPORTED_NAME, YTM_ID};
 use crate::settings;
 use crate::sources::{
     self, AuthKind, ExternalSettings, ExternalSummary, FormErrors, GainChoice, JellyfinForm,
-    KIND_EXTERNAL, KIND_JELLYFIN, KIND_LOCAL, KIND_SUBSONIC, LocalSettings, SourceConfig, SourceRow,
+    KIND_EXTERNAL, KIND_IMPORTED, KIND_JELLYFIN, KIND_LOCAL, KIND_SUBSONIC, LocalSettings, SourceConfig, SourceRow,
     SourceSettings, SourceStatus, SubsonicForm,
 };
 
@@ -49,7 +50,75 @@ const WATCH_POLL: Duration = Duration::from_millis(500);
 /// The name the first folder gives to the local library.
 const LOCAL_NAME: &str = "Biblioteca local";
 
-// ---------------------------------------------------------------- state
+/// How often the sheet picks up the progress of the Spotify import.
+const IMPORT_POLL: Duration = Duration::from_millis(300);
+
+/// The loopback port the Spotify login listens on. Fixed, so the URI the user registers in their
+/// dashboard app is always the same: `http://127.0.0.1:51234/callback`.
+pub const SPOTIFY_PORT: u16 = 51234;
+
+/// What the Spotify import is doing, for the "Importar" section.
+#[derive(Clone, Debug)]
+pub enum SpotifyBusy {
+    /// Waiting for the browser redirect; the url is in `SpotifyUi::auth_url`.
+    Connecting,
+    /// Downloading the library (`done` of `total` playlists, when known).
+    Importing { done: usize, total: usize },
+    /// Completing ISRCs with MusicBrainz (`done` of `total` songs).
+    Enriching { done: usize, total: usize },
+}
+
+/// Progress messages of the import thread, picked up by the sheet.
+enum SpotifyMessage {
+    /// The login url the user has to open.
+    AuthUrl(String),
+    /// How far the download or the enrichment got.
+    Progress(SpotifyBusy),
+    /// The import finished: the summary sentence for the sheet.
+    Done(String),
+    /// The import failed or was cancelled: words for the sheet.
+    Failed(String),
+}
+
+impl SpotifyBusy {
+    fn progress_text(&self) -> String {
+        match self {
+            SpotifyBusy::Connecting => "Esperando tu autorización en el navegador…".to_string(),
+            SpotifyBusy::Importing { done, total } if *total > 0 => {
+                format!("Copiando playlists {done} de {total}…")
+            }
+            SpotifyBusy::Importing { .. } => "Copiando tu biblioteca…".to_string(),
+            SpotifyBusy::Enriching { done, total } if *total > 0 => {
+                format!("Completando ISRC {done} de {total}…")
+            }
+            SpotifyBusy::Enriching { .. } => "Completando ISRC…".to_string(),
+        }
+    }
+}
+
+/// The state of the Spotify import. Secrets never land here: the client id and the tokens travel
+/// from the field to the keyring inside the background thread.
+#[derive(Clone, Debug, Default)]
+pub struct SpotifyUi {
+    /// The keyring holds a login.
+    pub connected: bool,
+    /// Whether the next import also completes ISRCs with MusicBrainz.
+    pub enrich: bool,
+    /// A connect or import thread is running.
+    pub busy: Option<SpotifyBusy>,
+    /// The browser url of the current login, to show and to open on demand.
+    pub auth_url: Option<String>,
+    /// What the last import brought.
+    pub summary: Option<String>,
+    /// The last failure, in words for the user.
+    pub error: Option<String>,
+    /// Cancelling the work: the second click on "Quitar" arms the removal of the import.
+    pub confirm_disconnect: bool,
+    /// Stops the running thread; the work ends as cancelled. Closing the sheet sets it too.
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Which job the busy state belongs to: a thread that answers late never clears a newer job.
+    pub job: u64,
+}
 
 /// Which page of the sheet is up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +207,15 @@ pub struct SourcesState {
     pub configs: Vec<SourceConfig>,
     /// The providers made from them, with the handles to change them while they run.
     built: HashMap<String, Built>,
+    /// The read-only provider of the user's own imports ("Importadas"), loaded from
+    /// `imported.json`. It never plays: the resolver matches its songs with the sources above.
+    pub imported: Option<Arc<play_import::ImportedProvider>>,
+    /// What the last import brought, as a sentence. `None` until something is imported.
+    pub imported_summary: Option<String>,
+    /// The Spotify import: login, download and enrichment.
+    pub spotify: SpotifyUi,
+    /// The user's own Spotify client id, typed here and saved to the keyring by the import thread.
+    pub client_id: Entity<TextField>,
     /// What each provider said the last time it was asked (on a background thread).
     pub status: HashMap<String, SourceStatus>,
     pub scans: HashMap<String, ScanState>,
@@ -211,6 +289,10 @@ impl SourcesState {
             screen: Screen::List,
             configs: settings::sources(),
             built: HashMap::new(),
+            imported: None,
+            imported_summary: None,
+            spotify: SpotifyUi::default(),
+            client_id: cx.new(|cx| TextField::new(cx).label("Client ID").placeholder("Tu client ID de Spotify")),
             status: HashMap::new(),
             scans: HashMap::new(),
             reports: HashMap::new(),
@@ -243,6 +325,12 @@ impl SourcesState {
         self.built.get(id).and_then(|built| built.local.clone())
     }
 
+    /// The handles of a source that is already built (its provider and, by kind, the handle to
+    /// report playback to it), if it is in the hub's plans.
+    pub fn built(&self, id: &str) -> Option<&Built> {
+        self.built.get(id)
+    }
+
     fn config(&self, id: &str) -> Option<&SourceConfig> {
         self.configs.iter().find(|config| config.id == id)
     }
@@ -253,7 +341,7 @@ impl SourcesState {
     }
 
     fn ids(&self) -> Vec<String> {
-        let mut ids = vec![YTM_ID.to_string()];
+        let mut ids = vec![YTM_ID.to_string(), IMPORTED_ID.to_string()];
         ids.extend(self.configs.iter().map(|config| config.id.clone()));
         ids
     }
@@ -333,6 +421,251 @@ pub fn jellyfin_server_text(info: &play_jellyfin::ServerInfo) -> String {
     }
 }
 
+/// What an import of the read-only provider brought, as a sentence; `None` when empty.
+pub(crate) fn imported_summary_of(provider: &play_import::ImportedProvider) -> Option<String> {
+    let (playlists, tracks, without_isrc, metadata_only) = listen::summarize_library(&provider.snapshot());
+    if playlists == 0 && tracks == 0 {
+        return None;
+    }
+    Some(listen::import_summary(playlists, tracks, without_isrc, metadata_only))
+}
+
+/// Seconds since the epoch, for the secret blobs that remember when a token stops working.
+fn unix_secs(time: std::time::SystemTime) -> i64 {
+    time.duration_since(std::time::UNIX_EPOCH).map(|ago| ago.as_secs() as i64).unwrap_or(0)
+}
+
+fn system_time(secs: i64) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs.max(0) as u64)
+}
+
+/// The login and the download, on a background thread: waits for the browser redirect, trades
+/// the code for tokens, saves the login to the keyring and downloads the library. Secrets travel
+/// from the field to the keyring inside this thread and never reach a log or an error.
+fn spotify_login_job(
+    client_id: &str,
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+) {
+    let failed = |error: play_import::ImportError| {
+        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+    };
+    let verifier = match play_import::generate_verifier() {
+        Ok(verifier) => verifier,
+        Err(error) => return failed(error),
+    };
+    let state = match play_import::generate_state() {
+        Ok(state) => state,
+        Err(error) => return failed(error),
+    };
+    let url = match play_import::authorize_url(
+        client_id,
+        SPOTIFY_PORT,
+        &state,
+        &play_import::challenge_s256(&verifier),
+    ) {
+        Ok(url) => url,
+        Err(error) => return failed(error),
+    };
+    let _ = sender.send(SpotifyMessage::AuthUrl(url));
+    let code = match play_import::wait_for_code(SPOTIFY_PORT, &state, play_import::DEFAULT_TIMEOUT, cancel) {
+        Ok(code) => code,
+        Err(error) => {
+            if error == play_import::ImportError::Timeout {
+                let _ = sender.send(SpotifyMessage::Failed(format!(
+                    "{error}; pulsa «Conectar con Spotify» de nuevo"
+                )));
+            } else {
+                failed(error);
+            }
+            return;
+        }
+    };
+    let tokens = match play_import::exchange_code(play_import::TOKEN_URL, client_id, &code, &verifier, SPOTIFY_PORT) {
+        Ok(tokens) => tokens,
+        Err(error) => return failed(error),
+    };
+    let secret = listen::SpotifySecret {
+        client_id: client_id.to_string(),
+        access_token: tokens.access_token().to_string(),
+        refresh_token: tokens.refresh_token().unwrap_or_default().to_string(),
+        expires_at: unix_secs(tokens.expires_at),
+    };
+    if let Err(err) = play_account::save_provider_secret("spotify", &secret.encode()) {
+        log::warn!("spotify: the secret could not be saved ({err:#})");
+        let _ = sender.send(SpotifyMessage::Failed("No se pudo guardar la sesión en el llavero".to_string()));
+        return;
+    }
+    spotify_download_job(&secret, enrich, cancel, sender);
+}
+
+/// Imports again with the login that is saved, refreshing the token when it ran dry.
+fn spotify_reimport_job(
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+) {
+    let raw = match play_account::load_provider_secret("spotify") {
+        Ok(Some(secret)) => secret.expose().to_string(),
+        _ => {
+            let _ = sender.send(SpotifyMessage::Failed("Falta iniciar sesión con Spotify".to_string()));
+            return;
+        }
+    };
+    let Some(secret) = listen::SpotifySecret::decode(&raw) else {
+        let _ = sender.send(SpotifyMessage::Failed("La sesión guardada no sirve; conecta de nuevo".to_string()));
+        return;
+    };
+    spotify_download_job(&secret, enrich, cancel, sender);
+}
+
+/// Downloads the library with the login, refreshing the token when it ran dry, then saves it.
+fn spotify_download_job(
+    secret: &listen::SpotifySecret,
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+) {
+    let failed = |error: play_import::ImportError| {
+        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+    };
+    let mut secret = secret.clone();
+    let tokens = play_import::Tokens::new(
+        secret.access_token.clone(),
+        (!secret.refresh_token.trim().is_empty()).then(|| secret.refresh_token.clone()),
+        system_time(secret.expires_at),
+    );
+    if tokens.needs_refresh() {
+        match play_import::refresh_tokens(play_import::TOKEN_URL, &secret.client_id, &secret.refresh_token) {
+            Ok(fresh) => {
+                secret.access_token = fresh.access_token().to_string();
+                if let Some(rotated) = fresh.refresh_token() {
+                    secret.refresh_token = rotated.to_string();
+                }
+                secret.expires_at = unix_secs(fresh.expires_at);
+                if let Err(err) = play_account::save_provider_secret("spotify", &secret.encode()) {
+                    log::warn!("spotify: the refreshed secret could not be saved ({err:#})");
+                }
+            }
+            Err(error) => return failed(error),
+        }
+    }
+    let client = play_import::SpotifyClient::new(&secret.access_token);
+    let progress = |progress: play_import::Progress| {
+        let busy = if progress.stage == play_import::spotify::stage::ITEMS {
+            SpotifyBusy::Importing { done: progress.done, total: progress.total.unwrap_or(0) }
+        } else {
+            SpotifyBusy::Importing { done: 0, total: 0 }
+        };
+        let _ = sender.send(SpotifyMessage::Progress(busy));
+    };
+    let mut library = match client.import(cancel, &progress) {
+        Ok(library) => library,
+        Err(error) => return failed(error),
+    };
+    finish_spotify_library(&mut library, enrich, cancel, sender);
+}
+
+/// Imports the unzipped "Download your data" package of Spotify. The caller unzipped first: the
+/// `zip` format is not a dependency, so the folder is read as it is.
+fn spotify_folder_job(
+    dir: &std::path::Path,
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+) {
+    match play_import::takeout::import_dir(dir) {
+        Ok(mut library) => finish_spotify_library(&mut library, enrich, cancel, sender),
+        Err(error) => {
+            let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+        }
+    }
+}
+
+/// Completes the ISRCs the saved library still misses, on a background thread.
+fn spotify_enrich_job(cancel: &AtomicBool, sender: &std::sync::mpsc::Sender<SpotifyMessage>) {
+    let dir = settings::scrobble_dir();
+    let mut library = match play_import::load(&dir) {
+        Ok(library) => library,
+        Err(error) => {
+            let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+            return;
+        }
+    };
+    if let Err(message) = enrich_with_musicbrainz(&mut library, cancel, sender) {
+        let _ = sender.send(SpotifyMessage::Failed(message));
+        return;
+    }
+    if let Err(error) = play_import::save(&dir, &library) {
+        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+        return;
+    }
+    let (playlists, tracks, without_isrc, metadata_only) = listen::summarize_library(&library);
+    let _ = sender.send(SpotifyMessage::Done(listen::import_summary(playlists, tracks, without_isrc, metadata_only)));
+}
+
+/// Saves the library and answers the summary sentence for the sheet.
+fn finish_spotify_library(
+    library: &mut play_import::ImportedLibrary,
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+) {
+    if enrich
+        && let Err(message) = enrich_with_musicbrainz(library, cancel, sender)
+    {
+        let _ = sender.send(SpotifyMessage::Failed(message));
+        return;
+    }
+    if let Err(error) = play_import::save(&settings::scrobble_dir(), library) {
+        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+        return;
+    }
+    let (playlists, tracks, without_isrc, metadata_only) = listen::summarize_library(library);
+    let _ = sender.send(SpotifyMessage::Done(listen::import_summary(playlists, tracks, without_isrc, metadata_only)));
+}
+
+/// Completes the ISRCs of the songs that miss one, with MusicBrainz, at most one request per
+/// second. Best effort per song; cancelling stops the walk.
+fn enrich_with_musicbrainz(
+    library: &mut play_import::ImportedLibrary,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+) -> Result<(), String> {
+    fn missing(track: &play_import::ImportedTrack) -> bool {
+        track.isrc.as_deref().is_none_or(|isrc| isrc.trim().is_empty())
+    }
+    let total = library.liked.iter().filter(|track| missing(track)).count()
+        + library.playlists.iter().flat_map(|playlist| playlist.tracks.iter()).filter(|track| missing(track)).count();
+    if total == 0 {
+        return Ok(());
+    }
+    let client = play_import::MusicBrainzClient::new(format!("atic-play/{}", env!("CARGO_PKG_VERSION")))
+        .map_err(|error| error.to_string())?;
+    let mut done = 0;
+    let mut enrich = |track: &mut play_import::ImportedTrack| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("La importación se canceló".to_string());
+        }
+        if missing(track) {
+            *track = client.complete_track(track);
+            done += 1;
+            let _ = sender.send(SpotifyMessage::Progress(SpotifyBusy::Enriching { done, total }));
+        }
+        Ok(())
+    };
+    for track in &mut library.liked {
+        enrich(track)?;
+    }
+    for playlist in &mut library.playlists {
+        for track in &mut playlist.tracks {
+            enrich(track)?;
+        }
+    }
+    Ok(())
+}
+
 /// What a failed external-adapter call says, in words that say what to do. It never carries
 /// technical details (paths, hashes, urls).
 pub fn external_error_text(error: &play_external::ExternalError) -> String {
@@ -390,6 +723,8 @@ impl Model {
         self.sources.open = true;
         self.sources.screen = Screen::List;
         self.sources.removing = None;
+        self.sources.spotify.confirm_disconnect = false;
+        self.refresh_spotify(cx);
         self.refresh_source_status(cx);
         self.refresh_external(cx);
         cx.notify();
@@ -403,6 +738,8 @@ impl Model {
         self.sources.consent_ack = false;
         self.sources.external_auth = None;
         self.sources.logs = None;
+        // The dialog may close mid-import: the work stops cleanly instead of running unseen.
+        self.cancel_spotify();
         self.clear_form(cx);
         cx.notify();
     }
@@ -453,7 +790,7 @@ impl Model {
     /// Makes the hub again from YouTube Music (or the fake catalog) and the sources that are on,
     /// in the order of preference. When that changes which provider the pages come from, they
     /// load again.
-    fn rebuild_hub(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn rebuild_hub(&mut self, cx: &mut Context<Self>) {
         let catalog_before = providers::catalog_provider(&self.hub).ok();
         let mut list: Vec<Arc<dyn play_provider::Provider>> = self
             .hub
@@ -469,6 +806,13 @@ impl Model {
             if let Some(built) = self.sources.built.get(&config.id) {
                 list.push(built.provider.clone());
             }
+        }
+        // The user's own imports, when they are on: they never play, so they stand last and the
+        // resolver matches their songs with the sources above.
+        if sources::is_enabled(&self.prefs, IMPORTED_ID)
+            && let Some(imported) = self.sources.imported.clone()
+        {
+            list.push(imported as Arc<dyn play_provider::Provider>);
         }
         self.hub = Arc::new(providers::hub_in_order(list, &self.prefs));
         let names: Vec<String> = self.hub.infos().into_iter().map(|info| info.id).collect();
@@ -557,8 +901,14 @@ impl Model {
     }
 
     pub fn set_source_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
-        let Some(kind) = self.sources.config(id).map(|config| config.kind()) else {
-            return;
+        // "Importadas" is built in, not configured: only its switch and its place live in the prefs.
+        let kind = if id == IMPORTED_ID {
+            KIND_IMPORTED
+        } else {
+            let Some(kind) = self.sources.config(id).map(|config| config.kind()) else {
+                return;
+            };
+            kind
         };
         self.update_prefs(|prefs| sources::set_enabled(prefs, id, kind, enabled), cx);
         if kind == KIND_EXTERNAL {
@@ -606,6 +956,12 @@ impl Model {
             return;
         }
         self.sources.removing = None;
+        // "Importadas" has no settings entry: removing it only deletes the library it holds. The
+        // Spotify login stays, so importing again does not ask the browser.
+        if id == IMPORTED_ID {
+            self.forget_imported(cx);
+            return;
+        }
         let Some(config) = self.sources.config(id).cloned() else {
             return;
         };
@@ -640,6 +996,359 @@ impl Model {
         })
         .detach();
         self.say(format!("Quitaste «{name}»"), cx);
+    }
+
+    // ------------------------------------------------------------ the imported library
+
+    /// Loads `imported.json` on a background thread and registers it in the hub. A missing file
+    /// is an empty library; the sheet shows the row as soon as there is something in it.
+    pub fn load_imported(&mut self, cx: &mut Context<Self>) {
+        let dir = settings::scrobble_dir();
+        cx.spawn(async move |this, cx| {
+            let (provider, summary, connected) = cx
+                .background_spawn(async move {
+                    let provider = providers::build_imported(&dir);
+                    let summary = imported_summary_of(&provider);
+                    let connected = play_account::load_provider_secret("spotify")
+                        .ok()
+                        .flatten()
+                        .and_then(|secret| listen::SpotifySecret::decode(secret.expose()))
+                        .is_some();
+                    (provider, summary, connected)
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.sources.imported = Some(provider);
+                model.sources.imported_summary = summary;
+                if model.sources.spotify.busy.is_none() {
+                    model.sources.spotify.connected = connected;
+                }
+                model.rebuild_hub(cx);
+                model.refresh_source_status(cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Asks the keyring whether a Spotify login is saved. Called when the sheet opens, away from
+    /// the window; the import threads set the flag themselves when they finish.
+    pub fn refresh_spotify(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let connected = cx
+                .background_spawn(async move {
+                    play_account::load_provider_secret("spotify")
+                        .ok()
+                        .flatten()
+                        .and_then(|secret| listen::SpotifySecret::decode(secret.expose()))
+                        .is_some()
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                // A running thread owns the flag while it works.
+                if model.sources.spotify.busy.is_none() {
+                    model.sources.spotify.connected = connected;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------ spotify import
+
+    /// Starts the Spotify login: the sheet shows the link, and the browser opens only when the
+    /// user asks for it. Everything (redirect, tokens, download) runs on a background thread.
+    pub fn start_spotify_connect(&mut self, cx: &mut Context<Self>) {
+        if self.sources.spotify.busy.is_some() {
+            return;
+        }
+        let typed = self.sources.client_id.read(cx).text().to_string();
+        let client_id = match listen::validate_client_id(&typed) {
+            Ok(id) => id,
+            Err(message) => {
+                self.sources.spotify.error = Some(message.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.sources.spotify.error = None;
+        self.sources.spotify.auth_url = None;
+        self.sources.spotify.summary = None;
+        self.sources.spotify.confirm_disconnect = false;
+        self.sources.spotify.busy = Some(SpotifyBusy::Connecting);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sources.spotify.cancel = Some(cancel.clone());
+        let enrich = self.sources.spotify.enrich;
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("spotify-connect".to_string())
+            .spawn(move || spotify_login_job(&client_id, enrich, &cancel, &sender))
+            .ok();
+        self.sources.spotify.job += 1;
+        let job = self.sources.spotify.job;
+        self.poll_spotify(messages, job, cx);
+        cx.notify();
+    }
+
+    /// Imports again with the login that is saved, without asking the browser.
+    pub fn import_spotify_again(&mut self, cx: &mut Context<Self>) {
+        if self.sources.spotify.busy.is_some() {
+            return;
+        }
+        self.sources.spotify.error = None;
+        self.sources.spotify.summary = None;
+        self.sources.spotify.confirm_disconnect = false;
+        self.sources.spotify.busy = Some(SpotifyBusy::Importing { done: 0, total: 0 });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sources.spotify.cancel = Some(cancel.clone());
+        let enrich = self.sources.spotify.enrich;
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("spotify-import".to_string())
+            .spawn(move || spotify_reimport_job(enrich, &cancel, &sender))
+            .ok();
+        self.sources.spotify.job += 1;
+        let job = self.sources.spotify.job;
+        self.poll_spotify(messages, job, cx);
+        cx.notify();
+    }
+
+    /// Opens the folder picker for the unzipped "Download your data" package of Spotify.
+    pub fn pick_spotify_folder(&mut self, cx: &mut Context<Self>) {
+        if self.sources.spotify.busy.is_some() {
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Elige la carpeta descomprimida de Spotify".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            this.update(cx, |model, cx| model.import_spotify_folder(paths.into_iter().next(), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn import_spotify_folder(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(dir) = dir else {
+            return;
+        };
+        self.sources.spotify.error = None;
+        self.sources.spotify.summary = None;
+        self.sources.spotify.confirm_disconnect = false;
+        self.sources.spotify.busy = Some(SpotifyBusy::Importing { done: 0, total: 0 });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sources.spotify.cancel = Some(cancel.clone());
+        let enrich = self.sources.spotify.enrich;
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("spotify-takeout".to_string())
+            .spawn(move || spotify_folder_job(&dir, enrich, &cancel, &sender))
+            .ok();
+        self.sources.spotify.job += 1;
+        let job = self.sources.spotify.job;
+        self.poll_spotify(messages, job, cx);
+        cx.notify();
+    }
+
+    /// Completes the ISRCs the library still misses, with MusicBrainz (at most one request per
+    /// second), on a background thread with progress and cancellation.
+    pub fn enrich_imported(&mut self, cx: &mut Context<Self>) {
+        if self.sources.spotify.busy.is_some() {
+            return;
+        }
+        if self.sources.imported_summary.is_none() {
+            self.sources.spotify.error = Some("Importa primero tu biblioteca".to_string());
+            cx.notify();
+            return;
+        }
+        self.sources.spotify.error = None;
+        self.sources.spotify.busy = Some(SpotifyBusy::Enriching { done: 0, total: 0 });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sources.spotify.cancel = Some(cancel.clone());
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("spotify-enrich".to_string())
+            .spawn(move || spotify_enrich_job(&cancel, &sender))
+            .ok();
+        self.sources.spotify.job += 1;
+        let job = self.sources.spotify.job;
+        self.poll_spotify(messages, job, cx);
+        cx.notify();
+    }
+
+    /// Stops the running login, download or enrichment. The thread answers as cancelled.
+    pub fn cancel_spotify(&mut self) {
+        if let Some(cancel) = self.sources.spotify.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Forgets the Spotify login (keyring and client id) and the imported library. The first
+    /// click arms the button, the second removes everything.
+    pub fn disconnect_spotify(&mut self, cx: &mut Context<Self>) {
+        if self.sources.spotify.busy.is_some() {
+            return;
+        }
+        if !self.sources.spotify.confirm_disconnect {
+            self.sources.spotify.confirm_disconnect = true;
+            cx.notify();
+            return;
+        }
+        self.sources.spotify.confirm_disconnect = false;
+        self.cancel_spotify();
+        let dir = settings::scrobble_dir();
+        cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move {
+                if let Err(err) = play_account::delete_provider_secret("spotify") {
+                    log::warn!("spotify: the secret could not be deleted ({err:#})");
+                }
+                if let Err(err) = play_import::forget_all(&dir) {
+                    log::warn!("spotify: the library could not be deleted ({err})");
+                }
+            })
+            .await;
+            this.update(cx, |model, cx| {
+                if let Some(imported) = model.sources.imported.clone() {
+                    imported.forget();
+                }
+                model.sources.imported_summary = None;
+                model.sources.spotify.connected = false;
+                model.sources.spotify.summary = None;
+                model.sources.spotify.error = None;
+                model.sources.spotify.auth_url = None;
+                model.update_prefs(|prefs| sources::forget(prefs, IMPORTED_ID), cx);
+                model.rebuild_hub(cx);
+                model.refresh_source_status(cx);
+                model.library_sources_changed(cx);
+                model.say("Desconectaste Spotify y borraste lo importado", cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Picks up the progress of the import thread until it answers. Closing the sheet cancels the
+    /// work; the loop then only puts the thread to rest.
+    fn poll_spotify(&mut self, messages: std::sync::mpsc::Receiver<SpotifyMessage>, job: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(IMPORT_POLL).await;
+                let running = this.update(cx, |model, cx| {
+                    if model.sources.spotify.busy.is_none() || model.sources.spotify.job != job {
+                        return false;
+                    }
+                    let mut finished = false;
+                    loop {
+                        match messages.try_recv() {
+                            Ok(SpotifyMessage::AuthUrl(url)) => {
+                                model.sources.spotify.auth_url = Some(url);
+                            }
+                            Ok(SpotifyMessage::Progress(busy)) => {
+                                model.sources.spotify.busy = Some(busy);
+                            }
+                            Ok(SpotifyMessage::Done(summary)) => {
+                                model.spotify_import_done(summary, job, cx);
+                                finished = true;
+                                break;
+                            }
+                            Ok(SpotifyMessage::Failed(error)) => {
+                                model.sources.spotify.busy = None;
+                                model.sources.spotify.auth_url = None;
+                                model.sources.spotify.cancel = None;
+                                model.sources.spotify.error = Some(error);
+                                finished = true;
+                                break;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                            // The thread died without answering: stop waiting instead of polling
+                            // forever.
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                model.sources.spotify.busy = None;
+                                model.sources.spotify.auth_url = None;
+                                model.sources.spotify.cancel = None;
+                                model.sources.spotify.error =
+                                    Some("La importación se interrumpió".to_string());
+                                finished = true;
+                                break;
+                            }
+                        }
+                    }
+                    cx.notify();
+                    !finished
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The import thread answered: reload the provider from disk and show it. The file read runs
+    /// away from the window; only then does the hub and the library learn about the import.
+    fn spotify_import_done(&mut self, summary: String, job: u64, cx: &mut Context<Self>) {
+        self.sources.spotify.busy = None;
+        self.sources.spotify.auth_url = None;
+        self.sources.spotify.cancel = None;
+        self.sources.spotify.error = None;
+        self.sources.spotify.connected = true;
+        self.sources.spotify.summary = Some(summary.clone());
+        cx.spawn(async move |this, cx| {
+            let dir = settings::scrobble_dir();
+            let (provider, summary) = cx
+                .background_spawn(async move {
+                    let provider = providers::build_imported(&dir);
+                    let summary = imported_summary_of(&provider).unwrap_or(summary);
+                    (provider, summary)
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                if model.sources.spotify.job != job {
+                    return;
+                }
+                model.sources.imported = Some(provider);
+                model.sources.imported_summary = Some(summary);
+                model.rebuild_hub(cx);
+                model.refresh_source_status(cx);
+                model.library_sources_changed(cx);
+                model.say("Listo: tu biblioteca de Spotify ya está en Importadas", cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Deletes the imported library (file and memory) but keeps the Spotify login.
+    pub fn forget_imported(&mut self, cx: &mut Context<Self>) {
+        let dir = settings::scrobble_dir();
+        cx.background_spawn(async move {
+            if let Err(err) = play_import::forget_all(&dir) {
+                log::warn!("imported: the library could not be deleted ({err})");
+            }
+        })
+        .detach();
+        if let Some(imported) = self.sources.imported.clone() {
+            imported.forget();
+        }
+        self.sources.imported_summary = None;
+        self.update_prefs(|prefs| sources::forget(prefs, IMPORTED_ID), cx);
+        self.rebuild_hub(cx);
+        self.refresh_source_status(cx);
+        self.library_sources_changed(cx);
+        self.say("Quitaste lo importado", cx);
+        cx.notify();
     }
 
     // ------------------------------------------------------------ local folders
@@ -1983,7 +2692,24 @@ fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let (rows, loading) = {
         let state = model.read(cx);
-        (sources::rows(&state.prefs, &state.sources.configs), state.sources.loading)
+        let mut rows = sources::rows(&state.prefs, &state.sources.configs);
+        // "Importadas" is built in, like YouTube Music, but removable: it stands where the order says.
+        let imported = SourceRow {
+            id: IMPORTED_ID.to_string(),
+            kind: KIND_IMPORTED.to_string(),
+            name: IMPORTED_NAME.to_string(),
+            enabled: sources::is_enabled(&state.prefs, IMPORTED_ID),
+            max_quality: sources::max_quality(&state.prefs, IMPORTED_ID),
+            built_in: false,
+        };
+        let known: Vec<String> = state.sources.ids();
+        let at = sources::effective_order(&state.prefs, &known)
+            .iter()
+            .position(|id| id == IMPORTED_ID)
+            .unwrap_or(rows.len())
+            .min(rows.len());
+        rows.insert(at, imported);
+        (rows, state.sources.loading)
     };
     let last = rows.len().saturating_sub(1);
 
@@ -2058,6 +2784,7 @@ fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             )
         })
         .child(div().id("sources-scroll").max_h(px(430.)).overflow_y_scroll().child(cards))
+        .child(spotify_section(model, &s, cx))
         .child(external_section(model, &s, cx))
         .action(add_folder)
         .action(add_server)
@@ -2089,6 +2816,11 @@ fn source_card(
             (KIND_SUBSONIC, Some(SourceSettings::Subsonic(kept))) => Some(kept.base_url.clone()),
             (KIND_JELLYFIN, Some(SourceSettings::Jellyfin(kept))) => Some(kept.base_url.clone()),
             (KIND_EXTERNAL, _) => Some("Adaptador externo".to_string()),
+            (KIND_IMPORTED, _) => state
+                .sources
+                .imported_summary
+                .clone()
+                .or(Some("Todavía no hay nada importado".to_string())),
             (_, _) if row.built_in => Some(
                 if state.account.signed_in { "con tu cuenta" } else { "sin cuenta" }.to_string(),
             ),
@@ -2341,7 +3073,9 @@ fn source_card(
         .rounded(px(20.))
         .bg(s.surface_container)
         .child(header)
-        .child(quality_row)
+        // "Importadas" never sounds itself: the resolver matches its songs with the sources that
+        // do, so there is no quality to cap.
+        .when(row.kind != KIND_IMPORTED, |card| card.child(quality_row))
         .when_some(scan, |card, scan| card.child(scan))
         .when_some(folder_list, |card, list| card.child(list))
         .child(actions)
@@ -2548,6 +3282,200 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .action(back)
         .action(test_button)
         .action(save)
+        .into_any_element()
+}
+
+/// "Importar": copy your own Spotify playlists and library to this machine, once or whenever
+/// you ask. Atic Play never touches or plays Spotify audio: the songs sound from your other
+/// sources, matched by ISRC or metadata.
+fn spotify_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement {
+    let (spotify, client_id) = {
+        let state = model.read(cx);
+        (state.sources.spotify.clone(), state.sources.client_id.clone())
+    };
+    let redirect = listen::redirect_uri(SPOTIFY_PORT);
+
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .p(px(16.))
+        .rounded(px(20.))
+        .bg(s.surface_container)
+        .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child("Importar"))
+        .child(
+            div()
+                .type_style(BODY_MEDIUM)
+                .text_color(muted(s))
+                .child("Copia TUS playlists y tu biblioteca a este equipo, una sola vez o cuando tú lo pidas. Atic Play no toca ni reproduce el audio de Spotify: las canciones suenan desde tus otras fuentes."),
+        );
+
+    // The state of the work: error, progress or summary.
+    if let Some(error) = spotify.error.clone() {
+        section = section.child(div().type_style(BODY_MEDIUM).text_color(s.error).child(error));
+    }
+    if let Some(busy) = spotify.busy.clone() {
+        section = section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(LoadingIndicator::new().size(px(20.)))
+                .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child(busy.progress_text())),
+        );
+    }
+    if let Some(summary) = spotify.summary.clone() {
+        section = section.child(
+            div().type_style(BODY_MEDIUM).text_color(s.primary).child(format!("Listo: {summary}")),
+        );
+    }
+
+    match (spotify.busy.clone(), spotify.auth_url.clone()) {
+        // Waiting for the browser redirect: show the link, open it only on demand.
+        (Some(SpotifyBusy::Connecting), Some(url)) => {
+            let open = {
+                let url = url.clone();
+                Button::new("spotify-open", "Abrir en el navegador").tonal().on_click(move |_, _, _| open_url(&url))
+            };
+            let cancel = {
+                let model = model.clone();
+                Button::new("spotify-cancel", "Cancelar")
+                    .text()
+                    .on_click(move |_, _, cx| model.update(cx, |model, _| model.cancel_spotify()))
+            };
+            section = section
+                .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child("Abre este enlace en tu navegador y autoriza a tu app:"))
+                .child(div().type_style(BODY_MEDIUM).text_color(s.on_surface).child(url))
+                .child(div().flex().items_center().gap(px(8.)).child(open).child(cancel))
+                .child(
+                    div()
+                        .type_style(BODY_SMALL)
+                        .text_color(muted(s))
+                        .child("Tienes unos 3 minutos; cerrar la hoja cancela la conexión."),
+                );
+        }
+        // Working: only cancellation is offered.
+        (Some(_), _) => {
+            let model = model.clone();
+            section = section.child(
+                Button::new("spotify-cancel", "Cancelar")
+                    .text()
+                    .on_click(move |_, _, cx| model.update(cx, |model, _| model.cancel_spotify())),
+            );
+        }
+        // Idle, never connected: the client id and the why.
+        (None, _) if !spotify.connected => {
+            section = section
+                .child(
+                    div()
+                        .type_style(BODY_MEDIUM)
+                        .text_color(muted(s))
+                        .child("Necesitas tu propio client ID: crea una app en developer.spotify.com (modo desarrollo) y registra esta URI de redirección:"),
+                )
+                .child(div().type_style(BODY_MEDIUM).text_color(s.on_surface).child(redirect))
+                .child(AnyView::from(client_id));
+            let connect = {
+                let model = model.clone();
+                Button::new("spotify-connect", "Conectar con Spotify")
+                    .filled()
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.start_spotify_connect(cx)))
+            };
+            section = section.child(
+                div().flex().items_center().gap(px(8.)).child(connect),
+            );
+            section = section.child(spotify_folder_row(model, s));
+        }
+        // Idle, connected: import again, enrich, or forget everything.
+        (None, _) => {
+            let again = {
+                let model = model.clone();
+                Button::new("spotify-again", "Importar de nuevo")
+                    .tonal()
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.import_spotify_again(cx)))
+            };
+            let folder = spotify_folder_row(model, s);
+            let enrich = {
+                let model = model.clone();
+                Switch::new("spotify-enrich", spotify.enrich).on_toggle(move |on, _, cx| {
+                    model.update(cx, |model, cx| {
+                        model.sources.spotify.enrich = on;
+                        cx.notify();
+                    });
+                })
+            };
+            let complete = {
+                let model = model.clone();
+                Button::new("spotify-complete", "Completar ISRC ahora")
+                    .text()
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.enrich_imported(cx)))
+            };
+            let disconnect = {
+                let model = model.clone();
+                let label = if spotify.confirm_disconnect {
+                    "¿Desconectar y borrar? Toca de nuevo"
+                } else {
+                    "Desconectar y borrar datos de Spotify"
+                };
+                let button = Button::new("spotify-disconnect", label);
+                (if spotify.confirm_disconnect { button.filled() } else { button.text() })
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.disconnect_spotify(cx)))
+            };
+            section = section
+                .child(div().type_style(BODY_MEDIUM).text_color(s.primary).child("Conectado con Spotify"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Completar ISRC con MusicBrainz"))
+                                .child(
+                                    div()
+                                        .type_style(BODY_SMALL)
+                                        .text_color(muted(s))
+                                        .child("Para las canciones sin ISRC, una petición por segundo."),
+                                ),
+                        )
+                        .child(enrich),
+                )
+                .child(div().flex().items_center().gap(px(8.)).child(again).child(complete))
+                .child(folder)
+                .child(
+                    div()
+                        .type_style(BODY_SMALL)
+                        .text_color(muted(s))
+                        .child("Desconectar borra los tokens del llavero, el client ID y la biblioteca importada."),
+                )
+                .child(disconnect);
+        }
+    }
+    section.into_any_element()
+}
+
+/// "Importar desde el ZIP/carpeta de Spotify": reads the unzipped data package, with no login.
+fn spotify_folder_row(model: &Entity<Model>, s: &Scheme) -> AnyElement {
+    let model = model.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            Button::new("spotify-folder", "Importar desde carpeta…")
+                .tonal()
+                .on_click(move |_, _, cx| model.update(cx, |model, cx| model.pick_spotify_folder(cx))),
+        )
+        .child(
+            div()
+                .type_style(BODY_SMALL)
+                .text_color(muted(s))
+                .child("Con el ZIP de «Download your data» ya descomprimido; no trae ISRC, usa «Completar ISRC» después."),
+        )
         .into_any_element()
 }
 

@@ -60,7 +60,12 @@ impl ImportedProvider {
         self.snapshot().track_count()
     }
 
-    fn snapshot(&self) -> ImportedLibrary {
+    /// A copy of the whole library, for summaries and saving.
+    pub fn snapshot(&self) -> ImportedLibrary {
+        self.snapshot_inner()
+    }
+
+    fn snapshot_inner(&self) -> ImportedLibrary {
         self.inner.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 }
@@ -274,6 +279,14 @@ mod tests {
     #[test]
     fn rejects_a_bad_instance_id() {
         assert!(matches!(ImportedProvider::new("Mal Id", "x", sample_library()), Err(ImportError::Config(_))));
+    }
+
+    #[test]
+    fn the_snapshot_copies_the_library_for_summaries() {
+        let library = provider().snapshot();
+        assert_eq!(library.track_count(), 2);
+        assert_eq!(library.playlists.len(), 1);
+        assert_eq!(library.playlists[0].tracks.len(), 1);
     }
 
     #[test]

@@ -127,6 +127,18 @@ impl Model {
     pub fn open_preferences(&mut self, cx: &mut Context<Self>) {
         self.dialogs.preferences = true;
         self.refresh_output_devices(cx);
+        self.refresh_scrobble_queue();
+        // The account names show what the prefs keep; the secret fields always start empty.
+        let listen = settings::listen();
+        for (field, name) in [
+            (&self.dialogs.lb_user, listen.listenbrainz_username.clone()),
+            (&self.dialogs.lfm_user, listen.lastfm_username.clone()),
+        ] {
+            field.update(cx, |field, cx| {
+                field.set_text(name, cx);
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 

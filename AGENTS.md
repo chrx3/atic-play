@@ -17,6 +17,8 @@ Atic Play es un reproductor de música de escritorio en Rust puro, con
 | `crates/jellyfin` (`play-jellyfin`) | Proveedor Jellyfin: tu música del servidor, con portadas y letras |
 | `crates/external` (`play-external`) | Adaptadores externos: programas de terceros que traen música de otros servicios (ver `docs/EXTERNAL_PROVIDERS.md`) |
 | `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas y suena desde el disco |
+| `crates/import` (`play-import`) | Importación de tu propia biblioteca de Spotify (API con tu client ID o carpeta de «Download your data»), completado de ISRC con MusicBrainz y proveedor de solo lectura `ImportedProvider` («Importadas») |
+| `crates/scrobble` (`play-scrobble`) | Scrobbling a ListenBrainz y Last.fm (cola persistente, reintentos), e importación de queridas |
 | `crates/app` (`atic-play`) | La app GPUI. Habla con un `Hub` de proveedores (`src/providers/`: YouTube Music `ytm`, el catálogo de prueba `fake` y las fuentes del usuario, que arma `providers::build_source`). Las fuentes (servidores Subsonic y Jellyfin, adaptadores externos, carpetas) se administran en `src/sources_ui.rs` y su lógica pura está en `src/sources.rs` |
 
 La API pública de cada `lib.rs` es el contrato entre crates: no cambies nombres

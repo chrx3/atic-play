@@ -40,6 +40,8 @@ crates y ningún código de otros reproductores.
 | `crates/jellyfin` (`play-jellyfin`) | Proveedor Jellyfin: tu música del servidor, con portadas y letras. |
 | `crates/external` (`play-external`) | Adaptadores externos: programas de terceros que traen música de otros servicios (ver `docs/EXTERNAL_PROVIDERS.md`). |
 | `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas, suena desde el disco y puede vigilarlas (`LocalLibrary::watch`, con `notify`) para reescanear solas al cambiar. |
+| `crates/import` (`play-import`) | Importación de tu propia biblioteca de Spotify (API con tu client ID o carpeta de «Download your data»), completado de ISRC con MusicBrainz y proveedor de solo lectura `ImportedProvider` («Importadas»). |
+| `crates/scrobble` (`play-scrobble`) | Scrobbling a ListenBrainz y Last.fm (con cola persistente y reintentos), e importación de queridas. |
 | `crates/app` (`atic-play`) | La app GPUI: riel, páginas, cola, letra, panel de medios, ajustes. Hoy usa YouTube Music como único proveedor del `Hub`. |
 
 ## Fuentes soportadas
@@ -52,6 +54,30 @@ Además de YouTube Music y tu biblioteca local, Atic Play se conecta a:
 - **Adaptadores externos**: programas aparte que traen música de otros servicios. Viven en la
   carpeta `providers` junto a los ajustes, se activan con tu aprobación explícita y nunca se
   ejecutan sin ella. Cómo escribir uno: `docs/EXTERNAL_PROVIDERS.md`.
+- **Spotify (importar, no reproducir)**: desde «Fuentes de música › Importar», con TU propio
+  client ID (una app en modo desarrollo en developer.spotify.com, con la URI de redirección
+  `http://127.0.0.1:51234/callback`). Copia tus playlists y tu biblioteca a este equipo
+  (`imported.json` junto a los ajustes); el audio suena desde tus otras fuentes, emparejado por
+  ISRC o metadatos. También lee la carpeta descomprimida de «Download your data», y completa
+  los ISRC que falten con MusicBrainz (una petición por segundo).
+
+## Cuentas de escucha
+
+En Preferencias, Atic Play informa lo que suena a:
+
+- **ListenBrainz**: con tu token (de tu perfil) y tu usuario; «Probar» lo verifica y muestra tu
+  nombre.
+- **Last.fm**: con la API key y el API secret de tu propia app (de last.fm/api); tu usuario y
+  tu contraseña solo piden la sesión y no se guardan. Solo se cuenta lo escuchado de verdad (sin
+  pausas ni saltos), con la regla de siempre: al menos la mitad de la canción o cuatro minutos
+  (las de menos de 30 segundos nunca cuentan).
+
+Cada cuenta se activa aparte y muestra su estado (`Conectado`, `Falta iniciar sesión`,
+`Sin conexión (se enviará después)`, `Desactivado`). Lo que no se puede enviar espera en
+`scrobble-queue.json` y sale solo. Desde cada cuenta puedes «Importar mis Me gusta», que agrega
+esas canciones a «Importadas» como una lista («Queridas (Last.fm)» o
+«Queridas (ListenBrainz)»). «Informar reproducciones a mi servidor» (activado) cuenta lo que
+suena en tu Subsonic o Jellyfin.
 
 ## Requisitos
 

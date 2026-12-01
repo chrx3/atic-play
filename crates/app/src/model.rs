@@ -16,10 +16,12 @@ use play_provider::{
     ProviderError, ProviderInfo, ResolveCache, Resolved, SearchResults, Shelf, StreamFormat,
     StreamInfo, Track, ids,
 };
+use play_scrobble::{LastFmConfig, ListenBrainzConfig, ScrobbleConfig, Scrobbler, track_info_from_provider};
 
 use crate::audio::Engine;
 use crate::covers::CoverCache;
 use crate::dev;
+use crate::listen::PlayWatch;
 use crate::lyrics_view;
 #[path = "tint.rs"]
 mod tint;
@@ -254,6 +256,38 @@ pub fn same_playlist(a: &str, b: &str) -> bool {
     !native_a.is_empty() && owner_a == owner_b && bare(native_a) == bare(native_b)
 }
 
+/// The scrobbler configuration from the prefs and the keyring. Blocking (keyring reads): call
+/// it on a background thread. A missing or damaged secret is no login for that service; the
+/// secret itself never reaches a log or an error.
+fn listen_config() -> ScrobbleConfig {
+    let prefs = settings::listen();
+    let secret_of = |id: &str| {
+        play_account::load_provider_secret(id)
+            .ok()
+            .flatten()
+            .map(|secret| secret.expose().to_string())
+            .unwrap_or_default()
+    };
+    let username = |name: &str| (!name.trim().is_empty()).then(|| name.trim().to_string());
+    let listenbrainz = prefs.listenbrainz_enabled.then(|| ListenBrainzConfig {
+        token: secret_of("listenbrainz"),
+        username: username(&prefs.listenbrainz_username),
+        user_agent: format!("atic-play/{}", env!("CARGO_PKG_VERSION")),
+        enabled: true,
+    });
+    let lastfm = prefs.lastfm_enabled.then(|| {
+        let secret = crate::listen::LastFmSecret::decode(&secret_of("lastfm")).unwrap_or_default();
+        LastFmConfig {
+            api_key: secret.api_key,
+            api_secret: secret.api_secret,
+            session_key: (!secret.session_key.trim().is_empty()).then(|| secret.session_key.clone()),
+            username: username(&prefs.lastfm_username),
+            enabled: true,
+        }
+    });
+    ScrobbleConfig { listenbrainz, lastfm }
+}
+
 /// What the lyrics cache is keyed by: the song as the listener knows it — title, artist and
 /// length, since the same title can be a different version — and not the provider's id, so the
 /// same song played from another provider shows the lyrics already fetched.
@@ -414,6 +448,16 @@ pub struct Model {
     persist_session: bool,
     session_dirty: bool,
     session_saved: (Instant, f32),
+    /// The scrobbler thread (ListenBrainz, Last.fm), when the app runs with a real hub. Its
+    /// methods only queue; the network never touches the UI thread.
+    pub scrobbler: Option<Scrobbler>,
+    /// How many seconds of the current play counted, without pauses and seeks.
+    scrobble_watch: PlayWatch,
+    /// The composite id of the play the scrobbler is watching; `None` when nothing is watched.
+    scrobble_id: Option<String>,
+    /// How many scrobbles wait per service (ListenBrainz, Last.fm), for the Preferencias block.
+    /// Refreshed when the dialog opens and after the actions that change it.
+    pub scrobble_queue: (usize, usize),
 }
 
 impl Model {
@@ -491,6 +535,10 @@ impl Model {
             persist_session: false,
             session_dirty: false,
             session_saved: (Instant::now(), 0.),
+            scrobbler: None,
+            scrobble_watch: PlayWatch::default(),
+            scrobble_id: None,
+            scrobble_queue: (0, 0),
         };
         model.persist_session = !providers::is_fake(&model.hub)
             && std::env::var_os("ATIC_PLAY_OPEN").is_none()
@@ -542,6 +590,8 @@ impl Model {
         // The made-up catalog stands alone: the user's own sources are for the real app.
         if !providers::is_fake(&model.hub) {
             model.load_sources(cx);
+            model.load_imported(cx);
+            model.rebuild_scrobbler(cx);
         }
         model
     }
@@ -1337,6 +1387,7 @@ impl Model {
     /// Shows `track`, silences the song before and asks for the new stream. `resume` is where in
     /// the song to start (a restored session).
     fn begin_track(&mut self, track: Track, resume: Option<Duration>, cx: &mut Context<Self>) {
+        self.finish_scrobble(self.clock.read(cx).position);
         log::info!("play {} «{}» — {}", track.id, track.title, track.artist);
         self.show_track(track.clone(), cx);
         // The song before must not go on sounding while the new stream resolves, and what the
@@ -1586,6 +1637,28 @@ impl Model {
     /// The current song cannot play. Instead of staying stuck on it the app moves to the next
     /// one and says so; after [`MAX_FAILED_SKIPS`] in a row it stops and tells why.
     fn skip_failed_track(&mut self, why: Option<String>, cx: &mut Context<Self>) {
+        self.finish_scrobble(self.clock.read(cx).position);
+        // An imported song with no match anywhere: say so and offer to look for it, instead of
+        // skipping to the next song on its own.
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|track| ids::provider_of(&track.id) == Some(providers::IMPORTED_ID))
+        {
+            self.playing = false;
+            self.loading_audio = false;
+            self.resolving = false;
+            self.audio_ready = false;
+            self.failed_streak = 0;
+            let title = self
+                .current
+                .as_ref()
+                .map_or_else(String::new, |track| track.title.clone());
+            self.say(format!("No encontré «{title}» en tus fuentes activas"), cx);
+            self.dialogs.not_found = self.current.clone();
+            cx.notify();
+            return;
+        }
         self.playing = false;
         self.loading_audio = false;
         self.resolving = false;
@@ -1708,6 +1781,7 @@ impl Model {
         if self.playing {
             self.playing = false;
             self.audio.pause();
+            self.report_server_pause(self.clock.read(cx).position);
             self.session_dirty = true;
             cx.notify();
             return;
@@ -1784,6 +1858,9 @@ impl Model {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
+        // Repeat-one starts the song over: the play that ended counts, and the next tick watches
+        // a new one.
+        self.finish_scrobble(self.clock.read(cx).position);
         self.seek(0., cx);
         self.playing = true;
         self.audio.play();
@@ -1792,6 +1869,7 @@ impl Model {
 
     /// The list is over: nothing plays, and the play button starts the song again.
     fn stop_playback(&mut self, cx: &mut Context<Self>) {
+        self.finish_scrobble(self.clock.read(cx).position);
         self.playing = false;
         self.loading_audio = false;
         // The engine forgets the song on `stop`, so `play` alone would do nothing.
@@ -1859,6 +1937,225 @@ impl Model {
         self.repeat = self.repeat.next();
         self.session_dirty = true;
         cx.notify();
+    }
+
+    // ------------------------------------------------------------ scrobbling
+
+    /// (Re)starts the scrobbler thread from the prefs and the keyring. The old thread is dropped
+    /// on a background thread (it may be waiting on the network), which saves its queue; the new
+    /// one picks the pending songs up. Call it on start and when the listening accounts change.
+    /// The secrets are read on a background thread and never touch the file, a log or an error.
+    pub fn rebuild_scrobbler(&mut self, cx: &mut Context<Self>) {
+        self.finish_scrobble(0.);
+        if let Some(old) = self.scrobbler.take() {
+            cx.background_spawn(async move {
+                drop(old);
+            })
+            .detach();
+        }
+        let dir = settings::scrobble_dir();
+        cx.spawn(async move |this, cx| {
+            let config = cx.background_spawn(async move { listen_config() }).await;
+            this.update(cx, |model, _| {
+                model.scrobbler = Some(Scrobbler::start(config, dir));
+                model.refresh_scrobble_queue();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// How many scrobbles wait per service, read again from the queue file.
+    pub fn refresh_scrobble_queue(&mut self) {
+        let store = play_scrobble::QueueStore::open(&settings::scrobble_dir());
+        self.scrobble_queue = (
+            store.len(play_scrobble::Destination::ListenBrainz),
+            store.len(play_scrobble::Destination::LastFm),
+        );
+    }
+
+    /// The song the scrobbler may report: never the fake catalog, never a blank title or artist.
+    fn scrobble_info(&self) -> Option<play_scrobble::TrackInfo> {
+        if providers::is_fake(&self.hub) {
+            return None;
+        }
+        let track = self.current.as_ref()?;
+        let info = track_info_from_provider(track);
+        info.is_valid().then_some(info)
+    }
+
+    /// The engine started (or resumed) sounding: watch the play, announce it and tell the user's
+    /// own server. A new song starts a new play; a resume only announces itself again.
+    fn scrobble_sounding(&mut self) {
+        let Some(info) = self.scrobble_info() else {
+            return;
+        };
+        let id = self.current.as_ref().map(|track| track.id.clone());
+        if self.scrobble_id != id {
+            self.scrobble_id = id;
+            self.scrobble_watch.start();
+            if let Some(scrobbler) = &self.scrobbler {
+                scrobbler.track_started(info);
+            }
+            self.report_server_start();
+        } else {
+            if let Some(scrobbler) = &self.scrobbler {
+                scrobbler.now_playing(info);
+            }
+            self.report_server_resume();
+        }
+    }
+
+    /// The play ended, was skipped or stopped: register it with the heard seconds and tell the
+    /// user's own server. At most one scrobble per play; repeats start with a new play.
+    fn finish_scrobble(&mut self, position: f32) {
+        let Some(id) = self.scrobble_id.take() else {
+            return;
+        };
+        let heard = self.scrobble_watch.heard_secs();
+        self.scrobble_watch.start();
+        log::debug!("scrobble finished {id}: {heard}s heard");
+        if let Some(scrobbler) = &self.scrobbler {
+            scrobbler.track_finished(heard);
+        }
+        self.report_server_stop(position);
+    }
+
+    /// Whether finished songs may be told to the user's own server.
+    fn server_report_on(&self) -> bool {
+        settings::listen().report_server && !providers::is_fake(&self.hub)
+    }
+
+    /// The handles of the user's own server behind the provider that owns the stream, if any.
+    fn server_handles(&self) -> (Option<std::sync::Arc<play_subsonic::SubsonicProvider>>, Option<std::sync::Arc<play_jellyfin::JellyfinProvider>>) {
+        let Some(now) = self.now_source.clone() else {
+            return (None, None);
+        };
+        match self.sources.built(&now.provider_id) {
+            Some(built) => (built.subsonic.clone(), built.jellyfin.clone()),
+            None => (None, None),
+        }
+    }
+
+    /// The song started sounding: tell the server that owns the stream, on a background thread.
+    fn report_server_start(&self) {
+        if !self.server_report_on() {
+            return;
+        }
+        let (subsonic, jellyfin) = self.server_handles();
+        if subsonic.is_none() && jellyfin.is_none() {
+            return;
+        }
+        let native = self.now_source.as_ref().map(|now| now.native_id.clone()).unwrap_or_default();
+        std::thread::Builder::new()
+            .name("server-report".to_string())
+            .spawn(move || {
+                if let Some(subsonic) = subsonic
+                    && let Err(err) = subsonic.scrobble(&native)
+                {
+                    log::debug!("server scrobble failed: {err}");
+                }
+                if let Some(jellyfin) = jellyfin
+                    && let Err(err) = jellyfin.report_playing(&native)
+                {
+                    log::debug!("server report failed: {err}");
+                }
+            })
+            .ok();
+    }
+
+    /// The song resumed after a pause, or announced itself again.
+    fn report_server_resume(&self) {
+        if !self.server_report_on() {
+            return;
+        }
+        let Some(jellyfin) = self.server_handles().1 else {
+            return;
+        };
+        let native = self.now_source.as_ref().map(|now| now.native_id.clone()).unwrap_or_default();
+        std::thread::Builder::new()
+            .name("server-report".to_string())
+            .spawn(move || {
+                if let Err(err) = jellyfin.report_playing(&native) {
+                    log::debug!("server report failed: {err}");
+                }
+            })
+            .ok();
+    }
+
+    /// The song paused: the progress, marked as paused, for Jellyfin.
+    fn report_server_pause(&self, position: f32) {
+        if !self.server_report_on() {
+            return;
+        }
+        let Some(jellyfin) = self.server_handles().1 else {
+            return;
+        };
+        let native = self.now_source.as_ref().map(|now| now.native_id.clone()).unwrap_or_default();
+        std::thread::Builder::new()
+            .name("server-report".to_string())
+            .spawn(move || {
+                if let Err(err) =
+                    jellyfin.report_progress(&native, std::time::Duration::from_secs_f32(position.max(0.)), true)
+                {
+                    log::debug!("server report failed: {err}");
+                }
+            })
+            .ok();
+    }
+
+    /// The play ended, was skipped or stopped.
+    fn report_server_stop(&self, position: f32) {
+        if !self.server_report_on() {
+            return;
+        }
+        let Some(jellyfin) = self.server_handles().1 else {
+            return;
+        };
+        let native = self.now_source.as_ref().map(|now| now.native_id.clone()).unwrap_or_default();
+        std::thread::Builder::new()
+            .name("server-report".to_string())
+            .spawn(move || {
+                if let Err(err) =
+                    jellyfin.report_stopped(&native, std::time::Duration::from_secs_f32(position.max(0.)))
+                {
+                    log::debug!("server report failed: {err}");
+                }
+            })
+            .ok();
+    }
+
+    /// Asks the scrobbler for the state of both destinations, for the Preferencias block.
+    pub fn scrobble_statuses(&self) -> play_scrobble::DestinationStatuses {
+        self.scrobbler
+            .as_ref()
+            .map(|scrobbler| scrobbler.statuses())
+            .unwrap_or_default()
+    }    /// The ids of `tracks` with no known match in any enabled source that plays, for the "no
+    /// encontrada" mark of the imported lists. A match that was never tried is not listed.
+    pub fn unmatched_ids(&self, tracks: &[Track]) -> std::collections::HashSet<String> {
+        let targets: Vec<String> = self
+            .hub
+            .infos()
+            .into_iter()
+            .filter(|info| info.id != providers::IMPORTED_ID && info.capabilities.stream)
+            .map(|info| info.id)
+            .collect();
+        let matches = self.resolve_cache.matches_snapshot();
+        crate::listen::unmatched_ids(tracks, &matches, &targets, std::time::SystemTime::now())
+            .into_iter()
+            .collect()
+    }
+
+    /// Opens the search with the title and the artist, to find an imported song elsewhere.
+    pub fn search_not_found(&mut self, track: Track, cx: &mut Context<Self>) {
+        let query = if track.artist.trim().is_empty() {
+            track.title.clone()
+        } else {
+            format!("{} {}", track.title, track.artist)
+        };
+        self.dialogs.not_found = None;
+        self.submit_query(SharedString::from(query), cx);
     }
 
     // ------------------------------------------------------------ the queue
@@ -1994,6 +2291,9 @@ impl Model {
         let mut state_changed = false;
         let mut ended = false;
         let mut duration = None;
+        // Whether the engine was sounding when the tick started: the transitions below start a
+        // new scrobble play or announce the resume.
+        let was_sounding = self.playing && self.audio_ready && !self.resolving;
         for event in self.audio.poll_events() {
             // While a stream resolves, what the engine says is about the song before.
             if self.resolving {
@@ -2058,7 +2358,17 @@ impl Model {
         if state_changed {
             cx.notify();
         }
+        // The song sounds (or sounds again after a pause, a seek or a reconnect): the scrobbler
+        // watches the play from here, and only while the clock moves with the sound.
+        let sounding = self.playing && self.audio_ready && !self.resolving && self.current.is_some();
+        if sounding {
+            if !was_sounding {
+                self.scrobble_sounding();
+            }
+            self.scrobble_watch.sounding(position);
+        }
         if ended && !self.resolving {
+            self.finish_scrobble(position);
             self.next(cx);
         }
         self.save_session_if_due(cx);

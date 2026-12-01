@@ -42,7 +42,7 @@ use crate::model::{Load, LoadError, Model, View, ViewKind, length_text, total_du
 use crate::motion::{CALM, CALM_SECS, calm_ease};
 use crate::scope::SearchScope;
 use crate::model::clock_text;
-use play_provider::{AlbumCard, AlbumDetail, ArtistCard, Card, PlaylistCard, Shelf, Track};
+use play_provider::{AlbumCard, AlbumDetail, ArtistCard, Card, PlaylistCard, Shelf, Track, ids};
 
 const PAD: f32 = 20.;
 const TILE: f32 = 164.;
@@ -128,6 +128,9 @@ struct RowHints<'a> {
     artist: Option<&'a str>,
     /// Each row says which source it comes from: a search that mixes several.
     origin: bool,
+    /// The ids with no known match in the active sources: an imported playlist marks them with a
+    /// dim icon instead of blocking playback.
+    unmatched: Option<&'a std::collections::HashSet<String>>,
 }
 
 impl Page {
@@ -928,6 +931,17 @@ impl Page {
                     .muted(true)
                     .max_w(px(120.))
             }))
+            // An imported song with no known match anywhere: a dim icon says so, and the tooltip
+            // explains it. The row still plays: the resolver tries again when asked.
+            .children(hints
+                .unmatched
+                .filter(|unmatched| unmatched.contains(track.id.as_str()))
+                .map(|_| {
+                    div()
+                        .id(("row-unmatched", index))
+                        .tooltip(Tooltip::text("Sin coincidencia en tus fuentes activas"))
+                        .child(Icon::new(icon("disc")).size(px(16.)).color(s.on_surface_variant))
+                }))
             // The menu of the song (Me gusta, agregar a lista, a la cola) is on every row: albums,
             // playlists, Me gusta and Historial play as a queue, and need it as much as search does.
             .child(crate::dialogs::song_menu_button(
@@ -1427,8 +1441,7 @@ impl Page {
             }
             Load::Ready(tracks) => {
                 let cover_url = tracks.first().and_then(|t| t.thumbnail.clone());
-                let image = self.cover(cover_url.as_deref(), CoverUse::Header.art_size(), cx);
-                let play = {
+                let image = self.cover(cover_url.as_deref(), CoverUse::Header.art_size(), cx);                let play = {
                     let model = self.model.clone();
                     let tracks = tracks.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -1480,6 +1493,15 @@ impl Page {
                                     ),
                             ),
                     );
+                // An imported playlist marks the songs with no known match in the active
+                // sources. A page always lists one provider, so the first song says whose list
+                // this is. The match cache only knows what was tried before, so a song that was
+                // never tried is not listed.
+                let unmatched = tracks
+                    .first()
+                    .filter(|first| ids::provider_of(&first.id) == Some(crate::providers::IMPORTED_ID))
+                    .map(|_| self.model.read(cx).unmatched_ids(&tracks))
+                    .filter(|unmatched| !unmatched.is_empty());
                 div()
                     .flex()
                     .flex_col()
@@ -1492,7 +1514,7 @@ impl Page {
                         &tracks,
                         true,
                         "playlist",
-                        RowHints::default(),
+                        RowHints { unmatched: unmatched.as_ref(), ..RowHints::default() },
                         dark,
                         Some(window),
                         cx,
