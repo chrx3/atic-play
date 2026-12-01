@@ -11,7 +11,7 @@ use gpui_m3::{
     theme::type_scale::{BODY_MEDIUM, TypeScaleExt},
 };
 
-use crate::covers::CoverCache;
+use crate::covers::{CoverCache, CoverUse};
 use crate::icons::icon;
 use crate::model::{Model, click, total_duration};
 use crate::page::art;
@@ -88,19 +88,28 @@ impl QueuePanel {
     }
 
     fn cover(&mut self, url: Option<&str>, cx: &mut Context<Self>) -> Option<Arc<gpui::RenderImage>> {
-        let peeked = { self.covers.read(cx).peek(url) };
+        // Queue rows are drawn at 44 px: the thumbnail is plenty.
+        let peeked = {
+            self.covers
+                .read(cx)
+                .peek_size(url, CoverUse::Row.art_size())
+        };
         if peeked.is_some() {
             return peeked;
         }
         self.covers.update(cx, |covers, cx| {
-            covers.image(url, cx);
+            covers.image_size(url, CoverUse::Row.art_size(), cx);
         });
         None
     }
 }
 
 impl Render for QueuePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // See `Page::render`: release the GPU texture of covers evicted since the last frame.
+        for image in self.covers.update(cx, |covers, _| covers.take_dropped()) {
+            let _ = window.drop_image(image);
+        }
         let s = *Theme::of(cx);
         let (queue, current, playing, dark, can_undo) = {
             let model = self.model.read(cx);
