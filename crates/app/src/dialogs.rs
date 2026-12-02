@@ -600,7 +600,7 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
             div()
                 .flex()
                 .flex_col()
-                .rounded(px(20.))
+                .rounded(corner::LI)
                 .bg(s.surface_container)
                 .p(px(4.))
                 .when(writable, |list| list.child(like).child(add))
@@ -765,7 +765,7 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .width(px(470.))
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(TEXT_LABEL)
                 .text_color(s.on_surface_variant)
                 .child(crate::shortcuts::summary()),
         )
@@ -1646,7 +1646,7 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(
                     div()
                         .w(px(64.))
-                        .text_size(px(12.5))
+                        .text_size(TEXT_LABEL)
                         .text_color(s.on_surface)
                         .child(freq_label(*freq)),
                 )
@@ -1655,7 +1655,7 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                     div()
                         .w(px(64.))
                         .text_right()
-                        .text_size(px(12.5))
+                        .text_size(TEXT_LABEL)
                         .text_color(s.on_surface_variant)
                         .child(crate::eq::db_label(gain)),
                 ),
@@ -1703,7 +1703,7 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                             div()
                                 .w(px(64.))
                                 .text_right()
-                                .text_size(px(12.5))
+                                .text_size(TEXT_LABEL)
                                 .text_color(s.on_surface_variant)
                                 .child(crate::eq::db_label(eq.preamp_db)),
                         ),
