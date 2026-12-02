@@ -655,10 +655,11 @@ impl Page {
         let image = self.cover(card.thumbnail(), CoverUse::Card.art_size(), cx);
         let shown = size * scale;
         let art = match window.as_deref_mut() {
-            Some(window) => art_animated(
+            Some(window) => art_animated_in(
                 &card.key(),
                 image,
                 shown,
+                size,
                 radius * scale,
                 dark,
                 window,
@@ -694,14 +695,15 @@ impl Page {
                     .child(art)
                     .children(layer)
                     .when_some(now_playing, |d, playing| {
+                        // Inside the cover, not around it: the shelves clip what sticks out.
                         d.child(
                             div()
                                 .absolute()
-                                .top(px(-3.))
-                                .left(px(-3.))
-                                .right(px(-3.))
-                                .bottom(px(-3.))
-                                .rounded(px(radius * scale + 3.))
+                                .top(px(0.))
+                                .left(px(0.))
+                                .right(px(0.))
+                                .bottom(px(0.))
+                                .rounded(px(radius * scale))
                                 .border_2()
                                 .border_color(s.primary),
                         )
@@ -2139,9 +2141,31 @@ fn art_animated(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    art_animated_in(key, image, size, size, radius, dark, window, cx)
+}
+
+/// What the fade-in of a cover is keyed by: the cover and the slot it fills.
+fn art_fade_key(key: &str, slot: f32) -> String {
+    format!("art|{key}|{slot:.0}")
+}
+
+/// [`art_animated`] for a cover whose drawn `size` moves (a card shrinking under the pointer):
+/// the fade-in is keyed by the `slot` it belongs to, which does not. Keyed by the drawn size,
+/// every pixel of the spring started a new fade from transparent and the image blinked.
+#[allow(clippy::too_many_arguments)]
+fn art_animated_in(
+    key: &str,
+    image: Option<Arc<gpui::RenderImage>>,
+    size: f32,
+    slot: f32,
+    radius: f32,
+    dark: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let fade = if image.is_some() {
         entrance(
-            ElementId::Name(SharedString::from(format!("art|{key}|{size:.0}"))),
+            ElementId::Name(SharedString::from(art_fade_key(key, slot))),
             Spring::EFFECTS_SLOW,
             0.,
             window,
@@ -2531,6 +2555,20 @@ pub(crate) fn human_error(error: &LoadError) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_card_pressed_keeps_one_fade_key_while_its_size_moves() {
+        // The sizes the press spring passes through on a 216 px cover shrinking to 96 %.
+        let drawn = [216., 214.6, 212.9, 211.3, 210.1, 209.5, 207.4];
+        let slot = 216.;
+        let keyed_by_slot: std::collections::HashSet<_> =
+            drawn.iter().map(|_| art_fade_key("song-1", slot)).collect();
+        assert_eq!(keyed_by_slot.len(), 1, "one key: the image fades in once");
+        // Keyed by the drawn size, as it used to be, every pixel of the spring was a new fade.
+        let keyed_by_drawn: std::collections::HashSet<_> =
+            drawn.iter().map(|size| art_fade_key("song-1", *size)).collect();
+        assert!(keyed_by_drawn.len() > 3, "the old key changed {} times", keyed_by_drawn.len());
+    }
+
     use super::*;
 
     #[test]
