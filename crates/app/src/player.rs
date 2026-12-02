@@ -17,7 +17,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
-    Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
+    Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
     Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress,
     motion::{MotionSettings, animate_f32, clock, replay},
     theme::{
@@ -1603,10 +1603,14 @@ impl Render for NowPlaying {
         let speed_button = {
             let model = self.model.clone();
             let view = view.clone();
-            gpui_m3::Button::new("now-speed", crate::playback::speed_label(speed))
+            let mut button = gpui_m3::Button::new("now-speed", crate::playback::speed_label(speed))
                 .text()
-                .disabled(!has_track)
-                .tooltip("Velocidad")
+                .disabled(!has_track);
+            // The tip would sit on top of the options that open right under the button.
+            if !self.speed_open {
+                button = button.tooltip("Velocidad");
+            }
+            button
                 .on_click(move |_, _, cx| {
                     view.update(cx, |view, cx| {
                         view.speed_open = !view.speed_open;
@@ -1623,15 +1627,18 @@ impl Render for NowPlaying {
             } else {
                 "Apagado".to_string()
             };
-            gpui_m3::Button::new("now-sleep", label)
+            let mut button = gpui_m3::Button::new("now-sleep", label)
                 .text()
                 .icon("moon")
-                .disabled(!has_track)
-                .tooltip(if sleep_active {
+                .disabled(!has_track);
+            if !self.sleep_open {
+                button = button.tooltip(if sleep_active {
                     format!("Temporizador: {sleep_text}")
                 } else {
                     "Temporizador de apagado".to_string()
-                })
+                });
+            }
+            button
                 .on_click(move |_, _, cx| {
                     view.update(cx, |view, cx| {
                         view.sleep_open = !view.sleep_open;
@@ -1654,45 +1661,50 @@ impl Render for NowPlaying {
                 })
         };
         let mut extra = div().flex().items_center().gap(px(8.)).pt(px(8.)).child(speed_button).child(sleep_button).child(eq_button);
+        // The options open under the buttons as chips that wrap inside the column: a plain row
+        // of text buttons ran out of it and sat on top of the lyrics.
+        let options_row = || {
+            div().flex().flex_wrap().items_center().gap(px(6.)).w_full().pt(px(8.))
+        };
         if self.speed_open {
-            let mut row = div().flex().items_center().gap(px(6.)).pt(px(6.));
+            let mut row = options_row();
             for step in crate::playback::SPEED_STEPS {
                 let model = self.model.clone();
                 let view = view.clone();
-                let selected = (step - speed).abs() < 1e-6;
-                let mut button = gpui_m3::Button::new(
-                    SharedString::from(format!("now-speed-{step}")),
-                    crate::playback::speed_label(step),
-                )
-                .text()
-                .disabled(!has_track);
-                if selected {
-                    button = button.filled();
-                }
-                button = button.on_click(move |_, _, cx| {
-                    let view = view.clone();
-                    model.update(cx, |model, cx| model.set_speed(step, cx));
-                    view.update(cx, |view, cx| {
-                        view.speed_open = false;
-                        cx.notify();
-                    });
-                });
-                row = row.child(button);
+                row = row.child(
+                    Chip::new(
+                        SharedString::from(format!("now-speed-{step}")),
+                        crate::playback::speed_label(step),
+                    )
+                    .size(ChipSize::Small)
+                    .filter((step - speed).abs() < 1e-6)
+                    .muted(!has_track)
+                    .inert(!has_track)
+                    .on_click(move |_, _, cx| {
+                        let view = view.clone();
+                        model.update(cx, |model, cx| model.set_speed(step, cx));
+                        view.update(cx, |view, cx| {
+                            view.speed_open = false;
+                            cx.notify();
+                        });
+                    }),
+                );
             }
-            extra = div().flex().flex_col().child(extra).child(row);
+            extra = div().flex().flex_col().w_full().child(extra).child(row);
         }
         if self.sleep_open {
-            let mut row = div().flex().items_center().gap(px(6.)).pt(px(6.));
+            let mut row = options_row();
             for minutes in [15u32, 30, 45, 60, 90] {
                 let model = self.model.clone();
                 let view = view.clone();
                 row = row.child(
-                    gpui_m3::Button::new(
+                    Chip::new(
                         SharedString::from(format!("now-sleep-{minutes}")),
                         format!("{minutes} min"),
                     )
-                    .text()
-                    .disabled(!has_track)
+                    .size(ChipSize::Small)
+                    .muted(!has_track)
+                    .inert(!has_track)
                     .on_click(move |_, _, cx| {
                         let view = view.clone();
                         model.update(cx, |model, cx| model.set_sleep_minutes(minutes, cx));
@@ -1707,9 +1719,10 @@ impl Render for NowPlaying {
                 let model = self.model.clone();
                 let view = view.clone();
                 row = row.child(
-                    gpui_m3::Button::new("now-sleep-track", "Al terminar")
-                        .text()
-                        .disabled(!has_track)
+                    Chip::new("now-sleep-track", "Al terminar")
+                        .size(ChipSize::Small)
+                        .muted(!has_track)
+                        .inert(!has_track)
                         .on_click(move |_, _, cx| {
                             let view = view.clone();
                             model.update(cx, |model, cx| model.set_sleep_end_of_track(cx));
@@ -1724,8 +1737,8 @@ impl Render for NowPlaying {
                 let model = self.model.clone();
                 let view = view.clone();
                 row = row.child(
-                    gpui_m3::Button::new("now-sleep-off", "Desactivar")
-                        .text()
+                    Chip::new("now-sleep-off", "Desactivar")
+                        .size(ChipSize::Small)
                         .on_click(move |_, _, cx| {
                             let view = view.clone();
                             model.update(cx, |model, cx| model.cancel_sleep(cx));
@@ -1736,7 +1749,7 @@ impl Render for NowPlaying {
                         }),
                 );
             }
-            extra = div().flex().flex_col().child(extra).child(row);
+            extra = div().flex().flex_col().w_full().child(extra).child(row);
         }
         let left = div()
             .flex()
