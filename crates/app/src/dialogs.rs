@@ -755,19 +755,10 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         rows = rows.child(
             ListItem::new(("shortcut", index), *what)
                 .trailing(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .children(keys.split('+').map(|key| {
-                            div()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(8.))
-                                .bg(s.surface_container_high)
-                                .text_size(px(11.5))
-                                .text_color(s.on_surface)
-                                .child(key.trim().to_string())
-                        })),
+                    div().flex().gap(px(6.)).children(
+                        keys.split('+')
+                            .map(|key| Kbd::new(key.trim().to_string()).small(true)),
+                    ),
                 ),
         );
     }
