@@ -8,12 +8,13 @@
 //! Nothing here ever logs a cookie.
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Entity, FontWeight, ImageSource, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, StyledImage, div,
-    img, px, prelude::FluentBuilder as _,
+    AnyElement, AnyView, App, AppContext as _, ElementId, Entity, ImageSource,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, StatefulInteractiveElement, Styled,
+    StyledImage, Window, div, img, px, prelude::FluentBuilder as _,
 };
 use gpui_m3::{
-    Banner, Button, Dialog, Icon, IconButton, ListItem, LoadingIndicator, Scheme, TextAreaEvent, Theme,
+    Avatar, Badge, Banner, Button, Dialog, Icon, ListItem, LoadingIndicator, RailItem, Scheme,
+    TextAreaEvent, Theme, Tooltip, interaction::keyboard_focus,
     theme::{
         corner,
         type_scale::{BODY_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
@@ -97,7 +98,7 @@ impl Model {
         } else if self.account.expired {
             // A rejected session is no use for playback either: carry on as an anonymous client.
             self.replace_provider(providers::anonymous_ytm("es", "CL"));
-            self.say(
+            self.say_login(
                 "Tu sesión de YouTube Music venció. Inicia sesión de nuevo.",
                 cx,
             );
@@ -310,7 +311,7 @@ impl Model {
         }
         self.library_sources_changed(cx);
         self.refresh_home(cx);
-        self.say(
+        self.say_login(
             "Tu sesión de YouTube Music venció. Inicia sesión de nuevo.",
             cx,
         );
@@ -403,10 +404,11 @@ fn load_error(load: &Load<impl Sized>) -> Option<&LoadError> {
 
 // ---------------------------------------------------------------- the rail button
 
-/// The avatar at the bottom of the rail: the account photo, the first letter of its name, or the
-/// "Iniciar sesión" button when there is no session.
-pub fn rail_button(model: &Entity<Model>, cx: &mut App) -> AnyElement {
-    let (signed_in, signing_in, photo, name, dark, expired) = {
+/// The avatar at the bottom of the rail: the account photo, its initials, or the
+/// "Entrar" rail item when there is no session. The avatar is a Tab stop with a focus ring:
+/// Enter or Space opens the account, like a click.
+pub fn rail_button(model: &Entity<Model>, window: &mut Window, cx: &mut App) -> AnyElement {
+    let (signed_in, signing_in, photo, name, expired) = {
         let model = model.read(cx);
         (
             model.account.signed_in,
@@ -419,38 +421,35 @@ pub fn rail_button(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 Load::Ready(info) => Some(info.name.clone()),
                 _ => None,
             },
-            model.dark,
             model.account.expired,
         )
     };
-    let s = *Theme::of(cx);
 
     if !signed_in {
         let login = model.clone();
-        return div()
-            .flex()
-            .flex_col()
-            .items_center()
+        let mut enter = div()
+            .id("rail-login-wrap")
+            .relative()
             .pb(px(10.))
+            .tooltip(Tooltip::text(if expired {
+                "Iniciar sesión de nuevo"
+            } else {
+                "Iniciar sesión"
+            }))
             .child(
-                IconButton::new("rail-login", icon("account"))
-                    .tonal()
-                    .size(px(44.))
-                    .tooltip(if expired {
-                        "Iniciar sesión de nuevo"
-                    } else {
-                        "Iniciar sesión"
-                    })
+                RailItem::new("rail-login", icon("account"), if expired { "Vencida" } else { "Entrar" })
                     .on_click(move |_, _, cx| login.update(cx, |model, cx| model.start_login(cx))),
-            )
-            .child(
+            );
+        if expired {
+            enter = enter.child(
                 div()
-                    .pt(px(4.))
-                    .text_size(px(10.))
-                    .text_color(if expired { s.error } else { s.on_surface_variant })
-                    .child(if expired { "Vencida" } else { "Entrar" }),
-            )
-            .into_any_element();
+                    .absolute()
+                    .top(px(26.))
+                    .right(px(10.))
+                    .child(Badge::dot().size(px(10.)).pop("rail-expired-dot")),
+            );
+        }
+        return enter.into_any_element();
     }
 
     if signing_in {
@@ -468,64 +467,50 @@ pub fn rail_button(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     }
 
     let image = cover_thumb(model, photo.as_deref(), cx);
-    let initial = name
+    let label = name
         .as_deref()
         .and_then(|name| name.trim().chars().next())
         .map(|first| first.to_uppercase().to_string())
         .unwrap_or_else(|| "?".to_string());
-    let avatar = match image {
-        Some(image) => img(ImageSource::Render(image))
-            .size(px(36.))
-            .rounded(px(18.))
-            .object_fit(ObjectFit::Cover)
-            .into_any_element(),
-        None => div()
-            .size(px(36.))
-            .rounded(px(18.))
-            .bg(if dark {
-                s.secondary_container
-            } else {
-                s.primary_container
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(15.))
-            .font_weight(FontWeight(600.))
-            .text_color(if dark {
-                s.on_secondary_container
-            } else {
-                s.on_primary_container
-            })
-            .child(initial)
-            .into_any_element(),
-    };
+    let face = match image {
+        Some(image) => Avatar::image(image).name(label),
+        None => Avatar::new(label),
+    }
+    .size(px(36.))
+    .into_any_element();
 
     let open = model.clone();
-    div()
-        .id("rail-account")
+    let id: ElementId = "rail-account".into();
+    let ring = gpui::Corners {
+        top_left: px(18.),
+        top_right: px(18.),
+        bottom_right: px(18.),
+        bottom_left: px(18.),
+    };
+    let mut el = div()
+        .id(id.clone())
         .relative()
         .pb(px(10.))
         .cursor_pointer()
-        .on_click(move |_, _, cx| {
-            open.update(cx, |model, cx| {
-                model.account.menu_open = true;
-                cx.notify();
-            })
+        .tooltip(Tooltip::text("Tu cuenta"))
+        .child(div().p(px(4.)).child(face));
+    el = keyboard_focus(el, &id, ring, false, window, cx);
+    let mut el = el.on_click(move |_, _, cx| {
+        open.update(cx, |model, cx| {
+            model.account.menu_open = true;
+            cx.notify();
         })
-        .child(div().p(px(4.)).child(avatar))
-        .when(expired, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .bottom(px(8.))
-                    .right(px(2.))
-                    .size(px(10.))
-                    .rounded(px(5.))
-                    .bg(s.error),
-            )
-        })
-        .into_any_element()
+    });
+    if expired {
+        el = el.child(
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .right(px(14.))
+                .child(Badge::dot().size(px(10.)).pop("rail-account-expired")),
+        );
+    }
+    el.into_any_element()
 }
 
 /// The account photo through the cover cache, so it is downloaded and decoded like any other art.

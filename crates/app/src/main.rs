@@ -581,7 +581,7 @@ impl Shell {
         .detach();
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn rail(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = *Theme::of(cx);
         let (kind, dark, has_library) = {
             let model = self.model.read(cx);
@@ -652,7 +652,7 @@ impl Shell {
                 .size_full(),
             );
 
-        let avatar = account::rail_button(&model, cx);
+        let avatar = account::rail_button(&model, window, cx);
 
         div()
             .flex()
@@ -725,9 +725,14 @@ impl Render for Shell {
             .set(matches!(window.window_bounds(), WindowBounds::Maximized(_)));
 
         let s = *Theme::of(cx);
-        let (queue_open, now_open, toast) = {
+        let (queue_open, now_open, toast, toast_relogin) = {
             let model = self.model.read(cx);
-            (model.queue_open, model.now_open, model.toast.clone())
+            (
+                model.queue_open,
+                model.now_open,
+                model.toast.clone(),
+                model.toast_relogin,
+            )
         };
         let model = self.model.clone();
 
@@ -967,7 +972,7 @@ impl Render for Shell {
                 });
             }))
             .on_mouse_down(MouseButton::Left, dismiss_suggestions)
-            .child(self.rail(cx))
+            .child(self.rail(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -1005,6 +1010,16 @@ impl Render for Shell {
                 // In the overlay, above the sheets (which paint at priority 1): the "Reproduciendo"
                 // sheet used to cover it. The width is capped so a long text wraps instead of
                 // stretching across the window.
+                let model = model.clone();
+                let mut toast = Toast::new(("toast", generation), text);
+                if toast_relogin {
+                    toast = toast.action("Iniciar sesión de nuevo", move |_, _, cx| {
+                        model.update(cx, |model, cx| {
+                            model.account.menu_open = true;
+                            cx.notify();
+                        });
+                    });
+                }
                 d.child(
                     deferred(
                         div()
@@ -1015,12 +1030,7 @@ impl Render for Shell {
                             .flex()
                             .justify_center()
                             .px(px(16.))
-                            .child(
-                                div().w_full().max_w(px(560.)).child(Toast::new(
-                                    ("toast", generation),
-                                    text,
-                                )),
-                            ),
+                            .child(div().w_full().max_w(px(560.)).child(toast)),
                     )
                     .with_priority(2),
                 )
