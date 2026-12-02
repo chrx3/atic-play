@@ -311,3 +311,38 @@ mod tests {
         assert_eq!(handover_remove_index(Some(0), &queue, "z"), None);
     }
 }
+
+/// What a tap on a song does, given what is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapOn {
+    /// A different song: start it.
+    Start,
+    /// The one already sounding or on its way: a second tap must not start it over.
+    Ignore,
+    /// The one already loaded but paused: pick it up where it was.
+    Resume,
+}
+
+/// The tap on a song, from whether it is the loaded one and where playback is.
+pub fn tap_on(is_current: bool, resolving: bool, loading_audio: bool, playing: bool) -> TapOn {
+    match (is_current, resolving || loading_audio || playing) {
+        (false, _) => TapOn::Start,
+        (true, true) => TapOn::Ignore,
+        (true, false) => TapOn::Resume,
+    }
+}
+
+#[cfg(test)]
+mod tap_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_tap_on_the_song_that_plays_does_not_restart_it() {
+        assert_eq!(tap_on(true, false, false, true), TapOn::Ignore, "sounding");
+        assert_eq!(tap_on(true, true, false, true), TapOn::Ignore, "resolving its stream");
+        assert_eq!(tap_on(true, false, true, true), TapOn::Ignore, "loading its audio");
+        assert_eq!(tap_on(true, false, false, false), TapOn::Resume, "paused");
+        assert_eq!(tap_on(false, false, false, true), TapOn::Start, "another song");
+        assert_eq!(tap_on(false, true, true, false), TapOn::Start);
+    }
+}

@@ -17,7 +17,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
-    Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
+    ButtonGroup, ButtonGroupItem, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
     Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress,
     motion::{MotionSettings, animate_f32, clock, replay},
     theme::{
@@ -1500,6 +1500,8 @@ impl Render for NowPlaying {
             .child(
                 Slider::new("now-seek", position, 0.0..=duration.max(0.5))
                     .disabled(!has_track)
+                    // The wave only moves while the song plays; paused it lies flat.
+                    .wavy(if playing { WavyProgress::DEFAULT_AMPLITUDE } else { 0. })
                     .width(px(340.))
                     .on_change({
                         let now = cx.entity();
@@ -1600,67 +1602,60 @@ impl Render for NowPlaying {
             )
         };
         let view = cx.entity();
-        let speed_button = {
-            let model = self.model.clone();
+        // Speed, sleep timer and EQ as one connected group (M3 Expressive): the first two open
+        // their options under it, so they read as pressed while those are showing.
+        let quick = {
             let view = view.clone();
-            let mut button = gpui_m3::Button::new("now-speed", crate::playback::speed_label(speed))
-                .text()
-                .disabled(!has_track);
-            // The tip would sit on top of the options that open right under the button.
+            let eq_model = self.model.clone();
+            let open = [self.speed_open, self.sleep_open, false];
+            let mut speed_item = ButtonGroupItem::label(crate::playback::speed_label(speed)).disabled(!has_track);
+            // A tip would sit on top of the options that open right under the buttons.
             if !self.speed_open {
-                button = button.tooltip("Velocidad");
+                speed_item = speed_item.tooltip("Velocidad");
             }
-            button
-                .on_click(move |_, _, cx| {
-                    view.update(cx, |view, cx| {
-                        view.speed_open = !view.speed_open;
-                        view.sleep_open = false;
-                        cx.notify();
-                    });
-                    let _ = &model;
-                })
-        };
-        let sleep_button = {
-            let view = view.clone();
-            let label = if sleep_active {
+            let mut sleep_item = ButtonGroupItem::label(if sleep_active {
                 format!("En {sleep_text}")
             } else {
                 "Apagado".to_string()
-            };
-            let mut button = gpui_m3::Button::new("now-sleep", label)
-                .text()
-                .icon("moon")
-                .disabled(!has_track);
+            })
+            .with_icon("moon")
+            .disabled(!has_track);
             if !self.sleep_open {
-                button = button.tooltip(if sleep_active {
+                sleep_item = sleep_item.tooltip(if sleep_active {
                     format!("Temporizador: {sleep_text}")
                 } else {
                     "Temporizador de apagado".to_string()
                 });
             }
-            button
-                .on_click(move |_, _, cx| {
-                    view.update(cx, |view, cx| {
-                        view.sleep_open = !view.sleep_open;
-                        view.speed_open = false;
-                        cx.notify();
-                    });
+            let eq_item = ButtonGroupItem::label("EQ").with_icon("gauge").tooltip("Ecualizador");
+            ButtonGroup::new("now-quick", [speed_item, sleep_item, eq_item])
+                .connected()
+                .tonal()
+                .size(M3ButtonSize::Xs)
+                .selected_many(open)
+                .on_change_many(move |next, _, cx| {
+                    let Some(index) = (0..3).find(|&i| next.get(i).copied().unwrap_or(false) != open[i]) else {
+                        return;
+                    };
+                    match index {
+                        0 => view.update(cx, |view, cx| {
+                            view.speed_open = !view.speed_open;
+                            view.sleep_open = false;
+                            cx.notify();
+                        }),
+                        1 => view.update(cx, |view, cx| {
+                            view.sleep_open = !view.sleep_open;
+                            view.speed_open = false;
+                            cx.notify();
+                        }),
+                        _ => eq_model.update(cx, |model, cx| {
+                            model.dialogs.eq_open = true;
+                            cx.notify();
+                        }),
+                    }
                 })
         };
-        let eq_button = {
-            let model = self.model.clone();
-            gpui_m3::Button::new("now-eq", "EQ")
-                .text()
-                .icon("gauge")
-                .tooltip("Ecualizador")
-                .on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| {
-                        model.dialogs.eq_open = true;
-                        cx.notify();
-                    });
-                })
-        };
-        let mut extra = div().flex().items_center().gap(px(8.)).pt(px(8.)).child(speed_button).child(sleep_button).child(eq_button);
+        let mut extra = div().flex().items_center().pt(px(8.)).child(quick);
         // The options open under the buttons as chips that wrap inside the column: a plain row
         // of text buttons ran out of it and sat on top of the lyrics.
         let options_row = || {
@@ -1798,6 +1793,11 @@ impl Render for NowPlaying {
                 .flex()
                 .items_center()
                 .gap(px(2.))
+                // A tonal pill, the way M3 groups a value with its steppers.
+                .h(px(36.))
+                .px(px(2.))
+                .rounded_full()
+                .bg(s.surface_container_high)
                 .child(
                     IconButton::new("lyrics-later", icon("minus"))
                         .size(px(32.))

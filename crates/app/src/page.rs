@@ -639,6 +639,19 @@ impl Page {
             (Some(handle), Some(window)) => handle.is_focused(window),
             _ => false,
         };
+        // The song of this card is the one loaded: it keeps a mark on its cover (the waves while
+        // it sounds, a pause when it is stopped), like its row in a list.
+        let now_playing = match card {
+            Card::Song(track) => {
+                let model = self.model.read(cx);
+                model
+                    .current
+                    .as_ref()
+                    .is_some_and(|current| current.id == track.id)
+                    .then_some(model.playing)
+            }
+            _ => None,
+        };
         let image = self.cover(card.thumbnail(), CoverUse::Card.art_size(), cx);
         let shown = size * scale;
         let art = match window.as_deref_mut() {
@@ -680,6 +693,36 @@ impl Page {
                     .size(px(shown))
                     .child(art)
                     .children(layer)
+                    .when_some(now_playing, |d, playing| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-3.))
+                                .left(px(-3.))
+                                .right(px(-3.))
+                                .bottom(px(-3.))
+                                .rounded(px(radius * scale + 3.))
+                                .border_2()
+                                .border_color(s.primary),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(8.))
+                                .bottom(px(8.))
+                                .size(px(32.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .bg(s.primary)
+                                .child(
+                                    Icon::new(icon(if playing { "waves" } else { "pause" }))
+                                        .size(px(18.))
+                                        .color(s.on_primary),
+                                ),
+                        )
+                    })
                     .when(focused, |d| {
                         d.child(
                             div()
@@ -996,9 +1039,9 @@ impl Page {
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| {
                     if as_queue {
-                        model.play_list((*shared).clone(), index, cx);
+                        model.activate_in_list((*shared).clone(), index, cx);
                     } else {
-                        model.play_now((*shared)[index].clone(), cx);
+                        model.activate_song((*shared)[index].clone(), cx);
                     }
                 })
             });
@@ -1018,9 +1061,9 @@ impl Page {
                 cx.stop_propagation();
                 key_model.update(cx, |model, cx| {
                     if as_queue {
-                        model.play_list((*key_shared).clone(), index, cx);
+                        model.activate_in_list((*key_shared).clone(), index, cx);
                     } else {
-                        model.play_now((*key_shared)[index].clone(), cx);
+                        model.activate_song((*key_shared)[index].clone(), cx);
                     }
                 });
             })
@@ -2243,7 +2286,7 @@ fn open_card(model: &Entity<Model>, card: &Card, cx: &mut App) {
     match card {
         Card::Song(track) => {
             let track = track.clone();
-            model.update(cx, |model, cx| model.play_now(track, cx));
+            model.update(cx, |model, cx| model.activate_song(track, cx));
         }
         Card::Album(album) => {
             let id = album.id.clone();

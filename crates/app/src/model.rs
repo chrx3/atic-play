@@ -1445,6 +1445,37 @@ impl Model {
         self.refresh_queue(cx);
     }
 
+    /// What a tap on a song does when it is the one already loaded (see [`crate::playback::tap_on`]).
+    /// `None` when it is a different song and the tap should start it.
+    fn tap_on_current(&mut self, track_id: &str, cx: &mut Context<Self>) -> Option<()> {
+        let is_current = self.current.as_ref().is_some_and(|current| current.id == track_id);
+        match crate::playback::tap_on(is_current, self.resolving, self.loading_audio, self.playing) {
+            crate::playback::TapOn::Start => None,
+            crate::playback::TapOn::Ignore => Some(()),
+            crate::playback::TapOn::Resume => {
+                self.toggle_play(cx);
+                Some(())
+            }
+        }
+    }
+
+    /// A tap on a song card or row that plays it alone.
+    pub fn activate_song(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.tap_on_current(&track.id, cx).is_none() {
+            self.play_now(track, cx);
+        }
+    }
+
+    /// A tap on a row of a list that plays from there on.
+    pub fn activate_in_list(&mut self, tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
+        let Some(track) = tracks.get(index) else {
+            return;
+        };
+        if self.tap_on_current(&track.id.clone(), cx).is_none() {
+            self.play_list(tracks, index, cx);
+        }
+    }
+
     /// Plays `tracks[index]` and keeps the rest of the list as the queue.
     pub fn play_list(&mut self, tracks: Vec<Track>, index: usize, cx: &mut Context<Self>) {
         if tracks.is_empty() {
