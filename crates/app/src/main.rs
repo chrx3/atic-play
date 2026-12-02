@@ -939,6 +939,7 @@ impl Render for Shell {
                         || model.dialogs.shortcuts
                         || model.dialogs.song.is_some()
                         || model.dialogs.add.is_some()
+                        || model.dialogs.not_found.is_some()
                 };
                 if open {
                     shell
