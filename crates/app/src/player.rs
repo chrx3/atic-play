@@ -1744,7 +1744,7 @@ impl Render for NowPlaying {
                 })
         };
         let quick_bounds = self.quick_bounds.clone();
-        let mut extra = div()
+        let extra = div()
             .relative()
             .flex()
             .items_center()
