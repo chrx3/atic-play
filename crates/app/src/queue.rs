@@ -181,7 +181,7 @@ impl Render for QueuePanel {
             let item_button = |id: &'static str, glyph: &'static str, tip: &'static str, action: fn(&mut Model, usize, &mut Context<Model>)| {
                 let model = self.model.clone();
                 IconButton::new((id, index), glyph)
-                    .size(px(28.))
+                    .size(px(36.))
                     .tooltip(tip)
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
