@@ -600,7 +600,7 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
                 .child(to_queue),
         )
         .action(
-            Button::new("song-close", "Cerrar").on_click(dismiss(model)),
+            Button::new("song-close", "Cerrar").filled().on_click(dismiss(model)),
         )
         .into_any_element()
 }
@@ -787,7 +787,7 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .overflow_y_scroll()
                 .child(rows),
         )
-        .action(Button::new("shortcuts-close", "Listo").on_click(dismiss(model)))
+        .action(Button::new("shortcuts-close", "Listo").filled().on_click(dismiss(model)))
         .into_any_element()
 }
 
@@ -838,7 +838,7 @@ fn about_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .text_color(s.on_surface_variant)
                 .child("Proyecto personal, no afiliado a Google ni a YouTube."),
         )
-        .action(Button::new("about-close", "Cerrar").on_click(dismiss(model)))
+        .action(Button::new("about-close", "Cerrar").filled().on_click(dismiss(model)))
         .into_any_element()
 }
 
@@ -984,7 +984,7 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                         })),
                 ),
         )
-        .action(Button::new("preferences-close", "Listo").on_click(dismiss(model)))
+        .action(Button::new("preferences-close", "Listo").filled().on_click(dismiss(model)))
         .into_any_element()
 }
 
