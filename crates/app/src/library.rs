@@ -1052,9 +1052,11 @@ pub fn heart(
         } else {
             "Me gusta"
         })
-        .when(liked, |button| button.tonal())
+        .when(liked, |button| button.filled())
         .when(!has_song || !signed_in, |button| button.disabled(true))
         .on_click(move |_, _, cx| {
+            // Inside a song row the click is the heart's alone: it never starts the song.
+            cx.stop_propagation();
             if let Some(track) = track.clone() {
                 entity.update(cx, |model, cx| model.toggle_like(track, cx));
             }
