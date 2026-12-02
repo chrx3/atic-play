@@ -18,13 +18,14 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, Font,
-    FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
-    SharedString, StatefulInteractiveElement, Styled, Window, div,
+    FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
-    Banner, Button, Chip, Dialog, Icon, IconButton, LinearProgress, LoadingIndicator, Scheme, Segment,
-    SegmentedButtons, SettingRow, Switch, TextArea, TextField, TextFieldEvent, Theme, corner,
+    Banner, Button, Chip, Dialog, ExpandableCard, Icon, IconButton, LinearProgress, LoadingIndicator,
+    Scheme, Segment, SegmentedButtons, SettingRow, Switch, TextArea, TextField, TextFieldEvent,
+    Theme, corner,
     theme::type_scale::{BODY_MEDIUM, BODY_SMALL, LABEL_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
 };
 use play_external::{AuthStep, ConsentRequest, SandboxMode, sandbox_available};
@@ -3558,6 +3559,19 @@ fn source_card(
         })
     });
 
+    // The switch lives in the clickable header, so its wrapper swallows the click and the
+    // mouse-down: without it both the switch and the card would toggle (the TabStrip close
+    // button in gpui-m3 does the same with `stop_propagation`).
+    let switch = switch.map(|switch| {
+        div()
+            .id(eid(format!("source-switch-{id}")))
+            .flex_none()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(switch)
+            .into_any_element()
+    });
+
     let header = div()
         .flex()
         .items_center()
@@ -3762,14 +3776,28 @@ fn source_card(
         list
     });
 
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(12.))
-        .p(px(16.))
-        .rounded(corner::LI)
-        .bg(s.surface_container)
-        .child(header)
+    // Collapsed by default; a source that needs attention (an error, no session, or a scan
+    // running) starts open. The choice lives only in the sheet state.
+    let needs_attention = row.enabled
+        && matches!(
+            status,
+            SourceStatus::NeedsLogin | SourceStatus::Unavailable | SourceStatus::Scanning { .. }
+        );
+    let open = model.read(cx).sources.expanded.get(&id).copied().unwrap_or(needs_attention);
+    let toggle = {
+        let (model, id) = (model.clone(), id.clone());
+        move |open: bool, _: &mut Window, cx: &mut App| {
+            model.update(cx, |model, cx| {
+                model.sources.expanded.insert(id.clone(), open);
+                cx.notify();
+            });
+        }
+    };
+
+    ExpandableCard::new(eid(format!("source-card-{id}")))
+        .open(open)
+        .on_toggle(toggle)
+        .header(header)
         // "Importadas" never sounds itself: the resolver matches its songs with the sources that
         // do, so there is no quality to cap.
         .when(row.kind != KIND_IMPORTED, |card| card.child(quality_row))
