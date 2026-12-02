@@ -10,9 +10,11 @@ use gpui::{
     WindowAppearance, div, prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
-    Button, ChoiceRow, Dialog, Icon, ListItem, MotionSettings, Segment, SegmentedButtons, SliderSize,
-    Slider, Switch, TextArea, TextField, Theme,
+    Button, Chip, ChoiceRow, Dialog, Icon, Kbd, ListItem, MotionSettings, Segment, SegmentedButtons,
+    SettingRow, SliderSize, Slider, Switch, TextArea, TextField, TextFieldEvent, Theme,
     theme::{
+        corner,
+        text::LABEL as TEXT_LABEL,
         type_scale::{BODY_SMALL, LABEL_MEDIUM, TypeScaleExt},
     },
 };
@@ -795,20 +797,13 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
 fn about_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let version = env!("CARGO_PKG_VERSION");
-    let row = |label: &'static str, value: String| {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .py(px(4.))
-            .child(
-                div()
-                    .text_size(px(12.5))
-                    .text_color(s.on_surface_variant)
-                    .child(label),
-            )
-            .child(div().text_size(px(12.5)).text_color(s.on_surface).child(value))
+    let row = |id: &'static str, label: &'static str, value: String| {
+        SettingRow::new(id, label).control(
+            div()
+                .text_size(TEXT_LABEL)
+                .text_color(s.on_surface)
+                .child(value),
+        )
     };
     Dialog::new("about")
         .on_dismiss(dismiss(model))
@@ -826,10 +821,10 @@ fn about_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .mt(px(8.))
                 .flex()
                 .flex_col()
-                .child(row("Versión", version.to_string()))
-                .child(row("Hecho con", "Rust, GPUI y gpui-m3".into()))
-                .child(row("Letras", "LRCLIB".into()))
-                .child(row("Licencia", "MIT OR Apache-2.0".into())),
+                .child(row("about-version", "Versión", version.to_string()))
+                .child(row("about-built", "Hecho con", "Rust, GPUI y gpui-m3".into()))
+                .child(row("about-lyrics", "Letras", "LRCLIB".into()))
+                .child(row("about-licence", "Licencia", "MIT OR Apache-2.0".into())),
         )
         .child(
             div()
@@ -988,32 +983,16 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .into_any_element()
 }
 
-/// A title with what it does under it, and its control at the end. The texts shrink with the
-/// dialog (and the help wraps in the room that is left) while the control keeps its size, so a
-/// long help never pushes the switch out of the dialog.
+/// A title with what it does under it, and its control at the end, as a [`SettingRow`].
 fn pref_row(
-    s: &gpui_m3::Scheme,
-    title: impl Into<String>,
-    help: impl Into<String>,
+    id: impl Into<gpui::ElementId>,
+    title: impl Into<gpui::SharedString>,
+    help: impl Into<gpui::SharedString>,
     control: impl IntoElement,
 ) -> AnyElement {
-    let title: String = title.into();
-    let help: String = help.into();
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().text_size(px(13.)).text_color(s.on_surface).child(title))
-                .child(div().text_size(px(11.5)).text_color(s.on_surface_variant).child(help)),
-        )
-        .child(div().flex_shrink_0().child(control))
+    SettingRow::new(id, title)
+        .description(help)
+        .control(control)
         .into_any_element()
 }
 
@@ -1089,22 +1068,10 @@ fn listen_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             .on_click(move |_, _, cx| model.update(cx, |model, cx| model.import_loved("lastfm", cx)))
     };
 
-    let account_row = |title: &'static str, help: String, control: AnyElement| -> AnyElement {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().text_size(px(13.)).text_color(s.on_surface).child(title))
-                    .child(div().text_size(px(11.5)).text_color(s.on_surface_variant).child(help)),
-            )
-            .child(div().flex_shrink_0().child(control))
+    let account_row = |id: &'static str, title: &'static str, help: String, control: AnyElement| -> AnyElement {
+        SettingRow::new(id, title)
+            .description(help)
+            .control(control)
             .into_any_element()
     };
 
@@ -1119,6 +1086,7 @@ fn listen_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .flex_col()
                 .gap(px(8.))
                 .child(account_row(
+                    "listen-lb-row",
                     "ListenBrainz",
                     format!("Estado: {}", lb_state.text(queue.0)),
                     lb_toggle.into_any_element(),
@@ -1139,6 +1107,7 @@ fn listen_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .flex_col()
                 .gap(px(8.))
                 .child(account_row(
+                    "listen-lfm-row",
                     "Last.fm",
                     format!("Estado: {}", lfm_state.text(queue.1)),
                     lfm_toggle.into_any_element(),
@@ -1156,6 +1125,7 @@ fn listen_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(div().flex().items_center().gap(px(8.)).child(lfm_connect).child(lfm_loved)),
         )
         .child(account_row(
+            "listen-server-row",
             "Informar reproducciones a mi servidor",
             "Tu Subsonic o Jellyfin muestra lo que suena.".to_string(),
             server_toggle.into_any_element(),
@@ -1254,13 +1224,13 @@ fn menu_bar_block(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
             .gap(px(12.))
             .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Barra de menú"))
             .child(pref_row(
-                &s,
+                "pref-menubar-icon",
                 "Mostrar Atic Play en la barra de menú",
                 "Pausa, cambia de canción y vuelve a la ventana.",
                 toggle("menubar-icon", prefs.show_icon, |prefs, on| prefs.show_icon = on),
             ))
             .child(pref_row(
-                &s,
+                "pref-menubar-keep",
                 "Al cerrar la ventana, seguir sonando",
                 "Sin esto, cerrar la ventana sale de la app.",
                 toggle("menubar-keep", prefs.keep_playing_on_close, |prefs, on| {
@@ -1356,7 +1326,7 @@ fn audio_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(div().text_size(px(13.)).text_color(s.on_surface).child("Calidad máxima"))
                 .child(quality),
         )
-        .child(pref_row(&s, "Ahorrar datos", "Pide menos calidad para gastar menos datos.", saver))
+        .child(pref_row("pref-saver", "Ahorrar datos", "Pide menos calidad para gastar menos datos.", saver))
         .when(audio.data_saver, |block| {
             block.child(
                 div()
@@ -1376,7 +1346,7 @@ fn audio_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(normalize),
         )
         .child(pref_row(
-            &s,
+            "pref-fallback",
             "Probar la siguiente fuente si falla",
             "Si una fuente no puede sonar la canción, se intenta con la que sigue.",
             fallback,
@@ -1386,7 +1356,7 @@ fn audio_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             block
                 .child(output_picker(model, &s, rows, listing))
                 .child(pref_row(
-                    &s,
+                    "pref-native-rate",
                     "Usar la frecuencia original de la canción",
                     "Evita convertirla si tu dispositivo lo permite. Se nota desde la siguiente canción.",
                     Switch::new("audio-native-rate", native_rate).on_toggle({
@@ -1520,7 +1490,7 @@ fn playback_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .gap(px(12.))
         .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Reproducción"))
         .child(pref_row(
-            &s,
+            "pref-gapless",
             "Reproducción sin pausas",
             "Une una canción con la siguiente sin cortes.",
             gapless_switch,
@@ -1568,13 +1538,13 @@ fn playback_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 ),
         )
         .child(pref_row(
-            &s,
+            "pref-pitch",
             "Mantener el tono al cambiar la velocidad",
             "A otro tempo con el mismo tono.",
             pitch_switch,
         ))
         .child(pref_row(
-            &s,
+            "pref-skip",
             "Omitir silencios largos",
             "Acorta las pausas del medio. No recorta el inicio ni el final de las canciones.",
             skip_switch,
@@ -1758,7 +1728,7 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                         ),
                 )
                 .child(pref_row(
-                    &s,
+                    "pref-headroom",
                     "Margen automático",
                     "Compensa los realces para no saturar.",
                     headroom_switch,
