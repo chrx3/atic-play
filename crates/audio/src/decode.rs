@@ -647,7 +647,7 @@ impl AudioDecoder {
         let input = match self.open(track, &http_slot) {
             Ok(input) => input,
             Err(message) => {
-                self.shared.report_error(message);
+                self.shared.report_error_from(self.generation, message);
                 return;
             }
         };
@@ -678,7 +678,7 @@ impl AudioDecoder {
             Err(err) => {
                 let message = describe("no se pudo leer el archivo de audio", &err, feed.failure());
                 feed.cancel();
-                self.shared.report_error(message);
+                self.shared.report_error_from(self.generation, message);
                 return;
             }
         };
@@ -695,7 +695,7 @@ impl AudioDecoder {
                 None => {
                     feed.cancel();
                     self.shared
-                        .report_error("el archivo no tiene pistas de audio".into());
+                        .report_error_from(self.generation, "el archivo no tiene pistas de audio".into());
                     return;
                 }
             }
@@ -733,7 +733,7 @@ impl AudioDecoder {
                 Ok(decoder) => decoder,
                 Err(err) => {
                     feed.cancel();
-                    self.shared.report_error(decoder_error(&params, &err));
+                    self.shared.report_error_from(self.generation, decoder_error(&params, &err));
                     return;
                 }
             };
@@ -831,7 +831,7 @@ impl AudioDecoder {
                     }
                     Err(err) => {
                         failed = true;
-                        self.shared.report_error(describe(
+                        self.shared.report_error_from(self.generation, describe(
                             &format!("no se pudo saltar a {target:?}"),
                             &err,
                             feed.failure(),
@@ -854,7 +854,7 @@ impl AudioDecoder {
                         break;
                     }
                     failed = true;
-                    self.shared.report_error(describe(
+                    self.shared.report_error_from(self.generation, describe(
                         "error leyendo el archivo",
                         &err,
                         feed.failure(),
@@ -903,7 +903,7 @@ impl AudioDecoder {
                             Ok(created) => resampling = Some(created),
                             Err(message) => {
                                 failed = true;
-                                self.shared.report_error(message);
+                                self.shared.report_error_from(self.generation, message);
                                 break;
                             }
                         }
@@ -920,7 +920,7 @@ impl AudioDecoder {
                             Ok(None) => break,
                             Err(message) => {
                                 failed = true;
-                                self.shared.report_error(message);
+                                self.shared.report_error_from(self.generation, message);
                                 break;
                             }
                         }
@@ -963,7 +963,7 @@ impl AudioDecoder {
                     Ok(created) => resampling = Some(created),
                     Err(message) => {
                         failed = true;
-                        self.shared.report_error(message);
+                        self.shared.report_error_from(self.generation, message);
                         break;
                     }
                 }
@@ -984,7 +984,7 @@ impl AudioDecoder {
                     Ok(None) => break,
                     Err(message) => {
                         failed = true;
-                        self.shared.report_error(message);
+                        self.shared.report_error_from(self.generation, message);
                         break;
                     }
                 }
@@ -1072,7 +1072,7 @@ impl AudioDecoder {
         if !failed && !started && !cancel.load(Ordering::Relaxed) {
             // The file ended without giving a single sample of audio: the app would wait forever.
             self.shared
-                .report_error("el archivo no tiene audio que reproducir".into());
+                .report_error_from(self.generation, "el archivo no tiene audio que reproducir".into());
         }
     }
 

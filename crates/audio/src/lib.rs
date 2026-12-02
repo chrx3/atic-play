@@ -645,6 +645,19 @@ impl Shared {
         self.events.lock().unwrap_or_else(|err| err.into_inner()).push(event);
     }
 
+    /// Like [`Shared::report_error`], for the decoder numbered `generation`. A decoder that was
+    /// replaced (the user went to another song, or the engine stopped) can still fail while it
+    /// winds down: cancelling its download reads as an error. That is not a failure of the song
+    /// that plays now: stopping it, emptying its queue and having the app skip it was the bug of
+    /// «changing songs cuts the new one». The stale failure is only logged.
+    fn report_error_from(&self, generation: u64, message: String) {
+        if self.decoder_generation.load(Ordering::SeqCst) != generation {
+            log::debug!("motor de audio: se ignora el fallo de un decodificador reemplazado: {message}");
+            return;
+        }
+        self.report_error(message);
+    }
+
     /// Reports a failure and stops playing.
     ///
     /// The app gets `Event::Error` first and the `Event::State` it causes right after. Both are
@@ -1409,6 +1422,22 @@ mod tests {
             output_rate: rate,
             resampled: false,
         }
+    }
+
+    /// A decoder that was replaced fails when its download is cancelled: that must not stop the
+    /// song that plays now.
+    #[test]
+    fn a_stale_decoder_cannot_fail_the_track_that_plays_now() {
+        let shared = Shared::new(48_000.0);
+        let old = shared.next_decoder_generation();
+        let new = shared.next_decoder_generation();
+
+        shared.report_error_from(old, "descarga cancelada".into());
+        assert!(shared.events.lock().unwrap().is_empty(), "a stale failure sends no event");
+
+        shared.report_error_from(new, "el servidor cortó".into());
+        let events = shared.events.lock().unwrap();
+        assert!(matches!(events.first(), Some(Event::Error(message)) if message == "el servidor cortó"));
     }
 
     /// Only the newest decoder may say what the track is or ask for a rate: a decoder that was
