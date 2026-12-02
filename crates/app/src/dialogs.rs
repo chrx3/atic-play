@@ -11,8 +11,8 @@ use gpui::{
 };
 use gpui_m3::{
     Button, Chip, ChoiceRow, Dialog, Icon, Kbd, ListItem, Menu, MenuItem, MotionSettings, Segment,
-    SegmentedButtons, SettingRow, SliderSize, Slider, Switch, TextArea, TextField, TextFieldEvent,
-    Theme, context_menu, motion::presence,
+    SegmentedButtons, SettingRow, SideSheet, SliderSize, Slider, Switch, TextArea, TextField,
+    TextFieldEvent, Theme, context_menu, motion::presence,
     theme::{
         text::LABEL as TEXT_LABEL,
         type_scale::{BODY_SMALL, LABEL_MEDIUM, TypeScaleExt},
@@ -941,20 +941,18 @@ fn preferences_dialog(model: &Entity<Model>, exit: f32, cx: &mut App) -> AnyElem
         })
     };
 
-    Dialog::new("preferences")
+    SideSheet::modal("preferences")
         .exit(exit)
-        .on_dismiss(dismiss(model))
-        .icon(icon("settings"))
         .title("Preferencias")
-        .width(px(460.))
+        .width(px(400.))
+        .on_close(dismiss(model))
+        .on_dismiss(dismiss(model))
         .child(
             div()
-                .id("preferences-scroll")
-                .max_h(px(500.))
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(16.))
+                .pb(px(8.))
                 .child(
                     div()
                         .flex()
@@ -1022,9 +1020,11 @@ fn preferences_dialog(model: &Entity<Model>, exit: f32, cx: &mut App) -> AnyElem
                                         .child("Lo que pasó en las últimas ejecuciones."),
                                 ),
                         )
-                        .child(Button::new("preferences-logs", "Abrir carpeta").on_click(|_, _, _| {
-                            open_logs_folder()
-                        })),
+                        .child(Button::new("preferences-logs", "Abrir carpeta").on_click(
+                            |_, _, _| {
+                                open_logs_folder()
+                            },
+                        )),
                 ),
         )
         .action(Button::new("preferences-close", "Listo").filled().on_click(dismiss(model)))
