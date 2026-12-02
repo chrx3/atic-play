@@ -23,9 +23,9 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
-    Banner, Button, Chip, Dialog, ExpandableCard, Icon, IconButton, LinearProgress, LoadingIndicator,
-    Scheme, Segment, SegmentedButtons, SettingRow, Switch, TextArea, TextField, TextFieldEvent,
-    Theme, corner,
+    Banner, Button, Chip, Dialog, ExpandableCard, Icon, IconButton, LinearProgress, ListItem,
+    LoadingIndicator, Scheme, Segment, SegmentedButtons, SettingRow, Switch, TextArea, TextField,
+    TextFieldEvent, Theme, corner,
     theme::type_scale::{BODY_MEDIUM, BODY_SMALL, LABEL_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
 };
 use play_external::{AuthStep, ConsentRequest, SandboxMode, sandbox_available};
@@ -4491,11 +4491,11 @@ fn external_card(
         ExternalState::Approved | ExternalState::Unverified => muted(s),
     };
     let subtitle = match &state {
-        ExternalState::Invalid(_) => None,
-        _ if summary.version.trim().is_empty() => Some(summary.id.clone()),
-        _ => Some(format!("{} · {}", summary.id, summary.version)),
+        ExternalState::Invalid(_) => state.text(),
+        _ if summary.version.trim().is_empty() => format!("{} · {}", state.text(), summary.id),
+        _ => format!("{} · {} · {}", state.text(), summary.id, summary.version),
     };
-    let mut actions = div().flex().items_center().gap(px(4.)).child(div().flex_1());
+    let mut actions = div().flex().items_center().gap(px(4.));
     let id = summary.id.clone();
     match &state {
         ExternalState::Invalid(_) => {}
@@ -4566,46 +4566,37 @@ fn external_card(
         actions = actions.child(LoadingIndicator::new().size(px(18.)));
     }
 
+    // The state colors stay on the leading icon: Active in primary, the states that need
+    // attention (invalid, waiting for approval, crashed, turned off) in error.
+    let leading = div()
+        .size(px(32.))
+        .flex_none()
+        .rounded(corner::LI)
+        .bg(status_color.opacity(0.12))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(icon("server")).size(px(16.)).color(status_color));
     div()
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .p(px(16.))
-        .rounded(corner::LI)
-        .bg(s.surface_container)
+        .gap(px(2.))
+        .child(
+            ListItem::new(eid(format!("external-{id}")), summary.name.clone())
+                .subtitle(subtitle)
+                .leading(leading)
+                .trailing(actions),
+        )
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .flex()
-                        .flex_1()
-                        .flex_col()
-                        .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child(summary.name.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .type_style(BODY_SMALL)
-                                .truncate()
-                                .child(div().text_color(status_color).child(state.text()))
-                                .when_some(subtitle, |line, subtitle| {
-                                    line.child(div().text_color(muted(s)).child(format!(" · {subtitle}")))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .type_style(BODY_SMALL)
-                                .text_color(muted(s))
-                                .child(sources::sandbox_line(
-                                    sandbox_available(),
-                                    providers::external_host().sandbox_mode(),
-                                )),
-                        ),
-                ),
+                .pl(px(50.))
+                .type_style(BODY_SMALL)
+                .text_color(muted(s))
+                .child(sources::sandbox_line(
+                    sandbox_available(),
+                    providers::external_host().sandbox_mode(),
+                )),
         )
-        .child(actions)
         .into_any_element()
 }
 
