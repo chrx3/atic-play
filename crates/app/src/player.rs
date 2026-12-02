@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, ElementId, Entity, FocusHandle, Font, FontFeatures,
+    AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Corners, ElementId, Entity, FocusHandle, Font, FontFeatures,
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Render, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, StyledText, Styled, TextRun, Window, canvas, div,
+    StatefulInteractiveElement, StyleRefinement, StyledText, Styled, TextRun, Window, canvas, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
@@ -624,10 +624,42 @@ fn sheet_surface(s: &Scheme) -> Hsla {
     s.surface_container_low
 }
 
+/// The spinning shape behind the cover of the "Reproduciendo" sheet: its own view, so the
+/// redraw clock of the spin notifies this layer instead of the whole sheet (SKILL §5: what is
+/// continuous lives in a sibling layer). Same look as before: it only turns while the song
+/// plays, and it holds still with reduced motion.
+struct CoverBackdrop {
+    model: Entity<Model>,
+}
+
+impl CoverBackdrop {
+    fn new(model: Entity<Model>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        Self { model }
+    }
+}
+
+impl Render for CoverBackdrop {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = *Theme::of(cx);
+        let playing = self.model.read(cx).playing;
+        let mut backdrop = Shape::new(ShapeName::Cookie12)
+            .size(px(206.))
+            .color(alpha(s.tertiary_container, 0.7));
+        if playing && !MotionSettings::get(cx).reduced {
+            backdrop = backdrop.spin(70.);
+        }
+        backdrop
+    }
+}
+
 pub struct NowPlaying {
     model: Entity<Model>,
     clock: Entity<Clock>,
     covers: Entity<CoverCache>,
+    /// The spinning shape behind the cover: its own view, so its redraw clock only notifies
+    /// that layer instead of the whole sheet (see SKILL §5).
+    backdrop: Entity<CoverBackdrop>,
     /// Bumped when the tab changes, to play the transition. Which tab is up (Ahora or Letra)
     /// lives in the model, because the lyrics are only fetched while Letra shows.
     tab_generation: u64,
@@ -662,10 +694,12 @@ impl NowPlaying {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&clock, |_, _, cx| cx.notify()).detach();
         cx.observe(&covers, |_, _, cx| cx.notify()).detach();
+        let backdrop = cx.new(|cx| CoverBackdrop::new(model.clone(), cx));
         Self {
             model,
             clock,
             covers,
+            backdrop,
             tab_generation: 0,
             screen: None,
             panel: Rc::new(Cell::new((0., 0.))),
@@ -1447,14 +1481,6 @@ impl Render for NowPlaying {
             Track::subtitle,
         );
 
-        let backdrop = Shape::new(ShapeName::Cookie12)
-            .size(px(206.))
-            .color(alpha(s.tertiary_container, 0.7));
-        let backdrop = if playing && !MotionSettings::get(cx).reduced {
-            backdrop.spin(70.)
-        } else {
-            backdrop
-        };
         let stage = div()
             .relative()
             .flex()
@@ -1462,7 +1488,10 @@ impl Render for NowPlaying {
             .justify_center()
             .w_full()
             .h(px(206.))
-            .child(backdrop)
+            .child(
+                AnyView::from(self.backdrop.clone())
+                    .cached(StyleRefinement::default().size(px(206.))),
+            )
             .child(div().absolute().child(artwork));
 
         // One line each, cut with an ellipsis at the edge of the column (see `ellipsis`): `min_w_0`
