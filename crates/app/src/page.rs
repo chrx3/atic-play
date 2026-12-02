@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use gpui::{FocusHandle, KeyDownEvent, 
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Corners, ElementId, Entity,
-    Focusable, Font, FontFeatures, FontStyle, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    Focusable, Font, FontFeatures, FontStyle, FontWeight, HitboxBehavior, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, canvas,
     deferred, div, hsla, img, linear_color_stop, linear_gradient, px,
@@ -1684,14 +1684,16 @@ impl Page {
             let page = page.clone();
             let drag = drag.clone();
             canvas(
-                |_, _, _| {},
-                move |bounds: Bounds<gpui::Pixels>, _, window, _| {
+                // The hitbox respects what covers the bar (a dialog's scrim).
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds: Bounds<gpui::Pixels>, hitbox, window, _| {
                     let (down_page, down_drag) = (page.clone(), drag.clone());
                     window.on_mouse_event(
-                        move |e: &MouseDownEvent, phase, _, cx| {
+                        move |e: &MouseDownEvent, phase, window, cx| {
                             if phase.bubble()
                                 && e.button == MouseButton::Left
                                 && bounds.contains(&e.position)
+                                && hitbox.is_hovered(window)
                             {
                                 down_drag.update(cx, |d, cx| {
                                     *d = true;
