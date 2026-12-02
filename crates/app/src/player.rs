@@ -1672,12 +1672,12 @@ impl Render for NowPlaying {
             )
         };
         let view = cx.entity();
-        // Speed, sleep timer and EQ as one connected group (M3 Expressive): the first two open
-        // their options under it, so they read as pressed while those are showing.
+        // Speed and the sleep timer as one connected group (M3 Expressive): they open
+        // their options under it, so they read as pressed while those are showing. EQ opens
+        // a dialog instead of a pressed state, so it is a separate tonal button.
         let quick = {
             let view = view.clone();
-            let eq_model = self.model.clone();
-            let open = [self.speed_open, self.sleep_open, false];
+            let open = [self.speed_open, self.sleep_open];
             let mut speed_item = ButtonGroupItem::label(crate::playback::speed_label(speed)).disabled(!has_track);
             // A tip would sit on top of the options that open right under the buttons.
             if !self.speed_open {
@@ -1697,14 +1697,13 @@ impl Render for NowPlaying {
                     "Temporizador de apagado".to_string()
                 });
             }
-            let eq_item = ButtonGroupItem::label("EQ").with_icon("gauge").tooltip("Ecualizador");
-            ButtonGroup::new("now-quick", [speed_item, sleep_item, eq_item])
+            ButtonGroup::new("now-quick", [speed_item, sleep_item])
                 .connected()
                 .tonal()
                 .size(M3ButtonSize::Xs)
                 .selected_many(open)
                 .on_change_many(move |next, _, cx| {
-                    let Some(index) = (0..3).find(|&i| next.get(i).copied().unwrap_or(false) != open[i]) else {
+                    let Some(index) = (0..2).find(|&i| next.get(i).copied().unwrap_or(false) != open[i]) else {
                         return;
                     };
                     match index {
@@ -1713,19 +1712,35 @@ impl Render for NowPlaying {
                             view.sleep_open = false;
                             cx.notify();
                         }),
-                        1 => view.update(cx, |view, cx| {
+                        _ => view.update(cx, |view, cx| {
                             view.sleep_open = !view.sleep_open;
                             view.speed_open = false;
-                            cx.notify();
-                        }),
-                        _ => eq_model.update(cx, |model, cx| {
-                            model.dialogs.eq_open = true;
                             cx.notify();
                         }),
                     }
                 })
         };
-        let mut extra = div().flex().items_center().pt(px(8.)).child(quick);
+        let eq = {
+            let eq_model = self.model.clone();
+            Button::new("now-eq", "EQ")
+                .tonal()
+                .m3_size(M3ButtonSize::Xs)
+                .icon("gauge")
+                .tooltip("Ecualizador")
+                .on_click(move |_, _, cx| {
+                    eq_model.update(cx, |model, cx| {
+                        model.dialogs.eq_open = true;
+                        cx.notify();
+                    })
+                })
+        };
+        let mut extra = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(8.))
+            .child(quick)
+            .child(eq);
         // The options open under the buttons as chips that wrap inside the column: a plain row
         // of text buttons ran out of it and sat on top of the lyrics.
         let options_row = || {
