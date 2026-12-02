@@ -456,7 +456,7 @@ impl Page {
         let (home, dark, audio_error) = {
             let model = self.model.read(cx);
             (
-                model.home.clone(),
+                model.home_with_recent(),
                 model.dark,
                 model.audio_error().map(str::to_string),
             )

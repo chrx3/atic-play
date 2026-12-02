@@ -635,6 +635,8 @@ impl Model {
     /// The cache half of [`Model::toggle_like`]: no network, no waiting. It changes the liked
     /// songs of the source that owns the song.
     fn apply_like(&mut self, track: &Track, liked: bool) {
+        // The recommendations of the home page come from what is liked.
+        self.home_stale = true;
         let Some(owner) = ids::provider_of(&track.id) else {
             return;
         };

@@ -31,6 +31,13 @@ use crate::queue;
 use crate::scope::{self, Merged, Part, SearchScope};
 use crate::settings;
 
+/// The home shelves with the recent plays in them, and what they were built from: the
+/// generation of the fetched home and the song that was first among the plays.
+struct HomeView {
+    key: (u64, Option<String>),
+    shelves: Arc<Vec<Shelf>>,
+}
+
 /// Playback position, apart from [`Model`] so its ticks redraw only the progress bars.
 #[derive(Default)]
 pub struct Clock {
@@ -423,6 +430,16 @@ pub struct Model {
     pub sources: crate::sources_ui::SourcesState,
 
     pub home: Load<Arc<Vec<Shelf>>>,
+    /// The songs played here, newest first: they go first in «Vuelve a escucharlo».
+    pub recent_plays: Vec<Track>,
+    /// Something was played or liked since the home page was fetched: it is refreshed (quietly)
+    /// the next time the user goes back to it.
+    pub(crate) home_stale: bool,
+    home_fetched: Option<Instant>,
+    /// The home shelves with the recent plays in them, kept for the page.
+    home_view: std::cell::RefCell<Option<HomeView>>,
+    /// The last song put in `recent_plays`, so a song counts once per play.
+    last_noted_play: Option<String>,
     pub view: View,
     back: Vec<View>,
     nav_generation: u64,
@@ -572,6 +589,11 @@ impl Model {
             dialogs: crate::dialogs::Dialogs::new(cx),
             sources: crate::sources_ui::SourcesState::new(cx),
             home: Load::Loading,
+            recent_plays: settings::recent_plays().iter().map(Track::from).collect(),
+            home_stale: false,
+            home_fetched: None,
+            home_view: std::cell::RefCell::new(None),
+            last_noted_play: None,
             view: View::Home,
             back: Vec::new(),
             nav_generation: 0,
@@ -782,9 +804,23 @@ impl Model {
     // ------------------------------------------------------------ home
 
     pub fn refresh_home(&mut self, cx: &mut Context<Self>) {
+        self.fetch_home(false, cx);
+    }
+
+    /// Fetches the home again keeping what is on screen until the new one arrives (no loading
+    /// state, and a failure leaves the old shelves): for when the user comes back to the page.
+    fn refresh_home_quietly(&mut self, cx: &mut Context<Self>) {
+        self.fetch_home(true, cx);
+    }
+
+    fn fetch_home(&mut self, quiet: bool, cx: &mut Context<Self>) {
         self.home_generation += 1;
         let generation = self.home_generation;
-        self.home = Load::Loading;
+        self.home_stale = false;
+        self.home_fetched = Some(Instant::now());
+        if !quiet {
+            self.home = Load::Loading;
+        }
         cx.notify();
         let hub = self.hub.clone();
         cx.spawn(async move |this, cx| {
@@ -802,6 +838,10 @@ impl Model {
                         log::info!("home: {} shelves", shelves.len());
                         Load::Ready(Arc::new(shelves))
                     }
+                    Err(err) if quiet && model.home.ready().is_some() => {
+                        log::warn!("home refresh failed, keeping the old one: {err}");
+                        return;
+                    }
                     Err(err) => {
                         log::warn!("home failed: {err}");
                         Load::Failed(err.into())
@@ -812,6 +852,38 @@ impl Model {
             .ok();
         })
         .detach();
+    }
+
+    /// The home as the page draws it: the shelves with the songs played here in front of
+    /// «Vuelve a escucharlo». Built once per fetch and per new play, not per frame.
+    pub fn home_with_recent(&self) -> Load<Arc<Vec<Shelf>>> {
+        let Load::Ready(shelves) = &self.home else {
+            return self.home.clone();
+        };
+        if self.recent_plays.is_empty() {
+            return self.home.clone();
+        }
+        let key = (self.home_generation, self.recent_plays.first().map(|track| track.id.clone()));
+        let mut cache = self.home_view.borrow_mut();
+        if cache.as_ref().is_none_or(|view| view.key != key) {
+            *cache = Some(HomeView {
+                key,
+                shelves: Arc::new(crate::playback::shelves_with_recent_plays(shelves, &self.recent_plays)),
+            });
+        }
+        Load::Ready(cache.as_ref().map_or_else(|| shelves.clone(), |view| view.shelves.clone()))
+    }
+
+    /// A song started to sound here: it goes to the front of the recent plays (kept on disk) and
+    /// the home page is marked to be fetched again.
+    fn note_play(&mut self, track: &Track) {
+        if self.last_noted_play.as_deref() == Some(track.id.as_str()) {
+            return;
+        }
+        self.last_noted_play = Some(track.id.clone());
+        crate::playback::remember_play(&mut self.recent_plays, track, crate::playback::RECENT_PLAYS);
+        settings::save_recent_plays(self.recent_plays.iter().map(settings::SavedTrack::from).collect());
+        self.home_stale = true;
     }
 
     /// The first song of the loaded shelves, for the play button before anything is chosen and
@@ -917,6 +989,14 @@ impl Model {
         self.back.clear();
         self.suggestions_open = false;
         self.view = View::Home;
+        // Something was played or liked since the shelves were fetched: ask for them again,
+        // quietly, unless that was just done.
+        if self.home_stale
+            && self.home.ready().is_some()
+            && self.home_fetched.is_none_or(|at| at.elapsed() > Duration::from_secs(30))
+        {
+            self.refresh_home_quietly(cx);
+        }
         cx.notify();
     }
 
@@ -2177,6 +2257,9 @@ impl Model {
     /// The engine started (or resumed) sounding: watch the play, announce it and tell the user's
     /// own server. A new song starts a new play; a resume only announces itself again.
     fn scrobble_sounding(&mut self) {
+        if let Some(track) = self.current.clone() {
+            self.note_play(&track);
+        }
         let Some(info) = self.scrobble_info() else {
             return;
         };

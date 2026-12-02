@@ -348,6 +348,10 @@ pub struct Settings {
     pub external_sandbox_off: bool,
     /// How far ahead of the clock the lyrics run, in milliseconds; `None` is the default.
     pub lyrics_offset_ms: Option<i32>,
+    /// The songs played here, newest first, for the «Vuelve a escucharlo» shelf of the home
+    /// page (the server only learns of a play that its own player reports).
+    #[serde(default)]
+    pub recent_plays: Vec<SavedTrack>,
     /// How songs follow each other and sound: gapless, crossfade, equalizer and silence
     /// skipping. Read field by field, like [`OutputPrefs`]: a damaged field only loses itself.
     #[serde(default)]
@@ -554,6 +558,12 @@ impl Settings {
             .lyrics_offset_ms
             .map(|ms| lyrics_view::sanitize_offset_ms(f64::from(ms)));
         self.playback = self.playback.clone().sanitized();
+        self.recent_plays = self
+            .recent_plays
+            .into_iter()
+            .map(SavedTrack::migrated)
+            .take(crate::playback::RECENT_PLAYS)
+            .collect();
         self
     }
 
@@ -606,6 +616,7 @@ impl Settings {
                 .and_then(serde_json::Value::as_f64)
                 .map(lyrics_view::sanitize_offset_ms),
             playback: map.get("playback").map_or_else(PlaybackPrefs::default, PlaybackPrefs::from_value),
+            recent_plays: section(&map, "recent_plays").unwrap_or_default(),
         })
     }
 }
@@ -823,6 +834,16 @@ pub fn lyrics_offset_ms() -> i32 {
 }
 
 /// `None` goes back to the default.
+/// The songs played here, newest first.
+pub fn recent_plays() -> Vec<SavedTrack> {
+    get().recent_plays
+}
+
+/// Keeps the songs played here (see [`Settings::recent_plays`]).
+pub fn save_recent_plays(plays: Vec<SavedTrack>) {
+    update(|settings| settings.recent_plays = plays);
+}
+
 pub fn save_lyrics_offset_ms(offset_ms: Option<i32>) {
     if get().lyrics_offset_ms == offset_ms {
         return;
@@ -1095,6 +1116,26 @@ mod tests {
             duration_ms: Some(215_000),
             ..SavedTrack::default()
         }
+    }
+
+    #[test]
+    fn the_recent_plays_survive_a_round_trip_and_a_damaged_section_loses_only_itself() {
+        let settings = Settings {
+            recent_plays: vec![saved("a"), saved("b")],
+            dark: Some(true),
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        let read = Settings::parse(&json).unwrap().sanitized();
+        assert_eq!(read.recent_plays.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["ytm:a", "ytm:b"]);
+        // A damaged list is dropped, and the rest of the file stays.
+        let damaged = Settings::parse(r#"{"dark": true, "recent_plays": "oops"}"#).unwrap().sanitized();
+        assert!(damaged.recent_plays.is_empty());
+        assert_eq!(damaged.dark, Some(true));
+        // The list is capped when the file has too many.
+        let many: Vec<SavedTrack> = (0..100).map(|i| saved(&format!("t{i}"))).collect();
+        let capped = Settings { recent_plays: many, ..Settings::default() }.sanitized();
+        assert_eq!(capped.recent_plays.len(), crate::playback::RECENT_PLAYS);
     }
 
     #[test]

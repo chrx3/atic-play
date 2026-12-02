@@ -4,7 +4,7 @@
 //! Everything here is pure (no threads, no audio engine): the model wires the clock, the queue
 //! and the scrobbler to it, and the tests pin the rules down.
 
-use play_provider::Track;
+use play_provider::{Card, Shelf, Track};
 
 use crate::model::RepeatMode;
 
@@ -344,5 +344,121 @@ mod tap_tests {
         assert_eq!(tap_on(true, false, false, false), TapOn::Resume, "paused");
         assert_eq!(tap_on(false, false, false, true), TapOn::Start, "another song");
         assert_eq!(tap_on(false, true, true, false), TapOn::Start);
+    }
+}
+
+/// How many songs the home page remembers having played.
+pub const RECENT_PLAYS: usize = 40;
+
+/// Puts `track` first in the list of recent plays: a song heard again moves up instead of
+/// repeating, and the list never grows past `cap`.
+pub fn remember_play(plays: &mut Vec<Track>, track: &Track, cap: usize) {
+    plays.retain(|known| known.id != track.id);
+    plays.insert(0, track.clone());
+    plays.truncate(cap);
+}
+
+/// The home shelves with what was played here put in front. The server decides
+/// «Vuelve a escucharlo» from its own history and the app never reported a play to it, so a
+/// song heard a minute ago did not show up: the recent plays go first in that shelf (or make it
+/// when it is not there), and what the server listed follows without repeating them.
+pub fn shelves_with_recent_plays(shelves: &[Shelf], recent: &[Track]) -> Vec<Shelf> {
+    const SHOWN: usize = 12;
+    const KEPT: usize = 18;
+    let mut result = shelves.to_vec();
+    if recent.is_empty() {
+        return result;
+    }
+    let again = |shelf: &Shelf| {
+        let title = shelf.title.to_lowercase();
+        title.contains("escucharlo") || title.contains("listen again") || title.contains("volver a escuchar")
+    };
+    let mut cards: Vec<Card> = recent.iter().take(SHOWN).cloned().map(Card::Song).collect();
+    match result.iter().position(again) {
+        Some(index) => {
+            let heard: std::collections::HashSet<&str> =
+                recent.iter().take(SHOWN).map(|track| track.id.as_str()).collect();
+            cards.extend(
+                result[index]
+                    .cards
+                    .iter()
+                    .filter(|card| !matches!(card, Card::Song(track) if heard.contains(track.id.as_str())))
+                    .cloned(),
+            );
+            cards.truncate(KEPT);
+            result[index].cards = cards;
+        }
+        None => result.insert(
+            0,
+            Shelf {
+                title: "Vuelve a escucharlo".to_string(),
+                cards,
+            },
+        ),
+    }
+    result
+}
+
+#[cfg(test)]
+mod recent_plays_tests {
+    use super::*;
+
+    fn track(id: &str) -> Track {
+        Track { id: id.to_string(), title: id.to_string(), ..Track::default() }
+    }
+
+    fn ids(shelf: &Shelf) -> Vec<String> {
+        shelf
+            .cards
+            .iter()
+            .map(|card| match card {
+                Card::Song(track) => track.id.clone(),
+                other => format!("other:{}", other.title()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_song_heard_again_moves_up_and_the_list_is_capped() {
+        let mut plays = vec![track("a"), track("b"), track("c")];
+        remember_play(&mut plays, &track("c"), 3);
+        assert_eq!(plays.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["c", "a", "b"]);
+        remember_play(&mut plays, &track("d"), 3);
+        assert_eq!(plays.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["d", "c", "a"]);
+    }
+
+    #[test]
+    fn what_was_played_goes_first_in_listen_again_without_repeating() {
+        let shelves = vec![
+            Shelf { title: "Hecho para ti".into(), cards: vec![Card::Song(track("x"))] },
+            Shelf {
+                title: "Vuelve a escucharlo".into(),
+                cards: vec![Card::Song(track("old1")), Card::Song(track("new1")), Card::Song(track("old2"))],
+            },
+        ];
+        let recent = vec![track("new1"), track("new2")];
+        let merged = shelves_with_recent_plays(&shelves, &recent);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(ids(&merged[1]), ["new1", "new2", "old1", "old2"]);
+        // The other shelves stay as they were.
+        assert_eq!(merged[0], shelves[0]);
+    }
+
+    #[test]
+    fn without_the_shelf_the_plays_make_it_at_the_top() {
+        let shelves = vec![Shelf { title: "Hecho para ti".into(), cards: vec![] }];
+        let merged = shelves_with_recent_plays(&shelves, &[track("a")]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].title, "Vuelve a escucharlo");
+        assert_eq!(ids(&merged[0]), ["a"]);
+    }
+
+    #[test]
+    fn nothing_played_changes_nothing_and_the_english_title_matches() {
+        let shelves = vec![Shelf { title: "Listen again".into(), cards: vec![Card::Song(track("s"))] }];
+        assert_eq!(shelves_with_recent_plays(&shelves, &[]), shelves);
+        let merged = shelves_with_recent_plays(&shelves, &[track("p")]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(ids(&merged[0]), ["p", "s"]);
     }
 }
