@@ -1284,56 +1284,38 @@ impl Page {
                         model.update(cx, |model, cx| model.play_shuffled(tracks.to_vec(), cx))
                     }
                 };
-                // The album's name is in the bar, where it stays when the bar collapses: the
-                // header names the artist and the record, never the title again.
-                let header = div()
-                    .flex()
-                    .items_end()
-                    .gap(px(24.))
-                    .pt(px(12.))
-                    .child(art_animated(
+                // The title lives in the bar, where it stays when the bar collapses: the header
+                // carries the rest.
+                let header = detail_header(
+                    s,
+                    art_animated(
                         &detail.album.id,
                         image,
-                        208.,
-                        24.,
+                        HEADER_ART,
+                        f32::from(corner::XL),
                         dark,
                         window,
                         cx,
-                    ))
-                    .child(
+                    ),
+                    "Álbum",
+                    vec![
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .pb(px(4.))
-                            .child(label(s, "ÁLBUM"))
-                            .child(
-                                div()
-                                    .type_style(BODY_MEDIUM)
-                                    .text_color(s.on_surface_variant)
-                                    .child(detail.album.artist.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(LABEL)
-                                    .text_color(s.on_surface_variant)
-                                    .child(meta),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .pt(px(12.))
-                                    .child(Button::new("album-play", "Reproducir").filled().icon(icon("play")).on_click(play))
-                                    .child(
-                                        Button::new("album-shuffle", "Aleatorio")
-                                            .tonal()
-                                            .icon(icon("shuffle"))
-                                            .on_click(shuffle),
-                                    ),
-                            ),
-                    );
+                            .type_style(BODY_MEDIUM)
+                            .text_color(s.on_surface_variant)
+                            .child(detail.album.artist.clone())
+                            .into_any_element(),
+                        div()
+                            .text_size(LABEL)
+                            .text_color(s.on_surface_variant)
+                            .child(meta)
+                            .into_any_element(),
+                    ],
+                    "album-play",
+                    "album-shuffle",
+                    true,
+                    play,
+                    shuffle,
+                );
                 div()
                     .flex()
                     .flex_col()
@@ -1393,52 +1375,34 @@ impl Page {
                         model.update(cx, |model, cx| model.play_shuffled(tracks.to_vec(), cx))
                     }
                 };
-                let mut meta = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .pb(px(4.))
-                    .child(label(s, "ARTISTA"))
-                    .child(
+                let header = detail_header(
+                    s,
+                    art_animated(
+                        &detail.artist.id,
+                        image,
+                        HEADER_ART,
+                        HEADER_ART / 2.,
+                        dark,
+                        window,
+                        cx,
+                    ),
+                    "Artista",
+                    vec![
                         div()
                             .type_style(BODY_MEDIUM)
                             .text_color(s.on_surface_variant)
                             .child(list_line(
                                 detail.top_songs.len(),
                                 total_duration(&detail.top_songs),
-                            )),
-                    );
-                if !songs.is_empty() {
-                    meta = meta.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .pt(px(12.))
-                            .child(Button::new("artist-play", "Reproducir").filled().icon(icon("play")).on_click(play))
-                            .child(
-                                Button::new("artist-shuffle", "Aleatorio")
-                                    .tonal()
-                                    .icon(icon("shuffle"))
-                                    .on_click(shuffle),
-                            ),
-                    );
-                }
-                let header = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(24.))
-                    .pt(px(12.))
-                    .child(art_animated(
-                        &detail.artist.id,
-                        image,
-                        168.,
-                        84.,
-                        dark,
-                        window,
-                        cx,
-                    ))
-                    .child(meta);
+                            ))
+                            .into_any_element(),
+                    ],
+                    "artist-play",
+                    "artist-shuffle",
+                    !songs.is_empty(),
+                    play,
+                    shuffle,
+                );
                 let mut column = div()
                     .flex()
                     .flex_col()
@@ -1514,45 +1478,23 @@ impl Page {
                     }
                 };
                 // The list's title lives in the bar; the header carries the rest.
-                let header = div()
-                    .flex()
-                    .items_end()
-                    .gap(px(24.))
-                    .pt(px(12.))
-                    .child(art_animated(&title, image, 200., 24., dark, window, cx))
-                    .child(
+                let header = detail_header(
+                    s,
+                    art_animated(&title, image, HEADER_ART, f32::from(corner::XL), dark, window, cx),
+                    "Lista",
+                    vec![
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .pb(px(4.))
-                            .child(label(s, "LISTA"))
-                            .child(
-                                div()
-                                    .text_size(LABEL)
-                                    .text_color(s.on_surface_variant)
-                                    .child(list_line(tracks.len(), total_duration(&tracks))),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .pt(px(12.))
-                                    .child(
-                                        Button::new("playlist-play", "Reproducir")
-                                            .filled()
-                                            .icon(icon("play"))
-                                            .on_click(play),
-                                    )
-                                    .child(
-                                        Button::new("playlist-shuffle", "Aleatorio")
-                                            .tonal()
-                                            .icon(icon("shuffle"))
-                                            .on_click(shuffle),
-                                    ),
-                            ),
-                    );
+                            .text_size(LABEL)
+                            .text_color(s.on_surface_variant)
+                            .child(list_line(tracks.len(), total_duration(&tracks)))
+                            .into_any_element(),
+                    ],
+                    "playlist-play",
+                    "playlist-shuffle",
+                    true,
+                    play,
+                    shuffle,
+                );
                 // An imported playlist marks the songs with no known match in the active
                 // sources. A page always lists one provider, so the first song says whose list
                 // this is. The match cache only knows what was tried before, so a song that was
@@ -2398,6 +2340,64 @@ fn label(s: &Scheme, text: &str) -> AnyElement {
         .type_style(LABEL_MEDIUM)
         .text_color(s.on_surface_variant)
         .child(text.to_string())
+        .into_any_element()
+}
+
+/// The art of the album, artist and playlist headers: one size for the three.
+const HEADER_ART: f32 = 200.;
+
+/// Album, artist and playlist headers share one structure: art, kind label, meta lines and the
+/// play/shuffle row. The bar already shows the title, so the header never repeats it. The artist
+/// keeps a circular portrait, like its cards; the other two use the XL corner.
+#[allow(clippy::too_many_arguments)]
+fn detail_header(
+    s: &Scheme,
+    art: AnyElement,
+    kind: &str,
+    meta: Vec<AnyElement>,
+    play_id: &'static str,
+    shuffle_id: &'static str,
+    show_buttons: bool,
+    play: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    shuffle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut column = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .pb(px(4.))
+        .child(label(s, kind));
+    for line in meta {
+        column = column.child(line);
+    }
+    if show_buttons {
+        column = column.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .pt(px(12.))
+                .child(
+                    Button::new(play_id, "Reproducir")
+                        .filled()
+                        .icon(icon("play"))
+                        .on_click(play),
+                )
+                .child(
+                    Button::new(shuffle_id, "Aleatorio")
+                        .tonal()
+                        .icon(icon("shuffle"))
+                        .on_click(shuffle),
+                ),
+        );
+    }
+    div()
+        .flex()
+        .items_end()
+        .gap(px(24.))
+        .pt(px(12.))
+        .child(art)
+        .child(column)
         .into_any_element()
 }
 
