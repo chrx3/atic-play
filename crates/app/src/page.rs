@@ -2401,40 +2401,19 @@ fn detail_header(
         .into_any_element()
 }
 
-/// A shelf of the right shape, pulsing while the real one loads.
+/// A shelf of the right shape, pulsing while the real one loads: the same measures as the
+/// shelf cards (`TILE`, `COVER`, gap 6) under the same heading box, so the page keeps its layout
+/// when the content arrives. The pulse stays as it is; no new motion.
 fn skeleton_shelf(s: &Scheme, window: &mut Window, cx: &mut App) -> AnyElement {
     let pulse = motion::pulse(1.6, window, cx);
     let mut tiles = div().flex().gap(px(20.)).overflow_hidden();
     for _ in 0..6 {
-        tiles = tiles.child(
-            div()
-                .flex_none()
-                .w(px(TILE))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .size(px(COVER))
-                        .rounded(corner::L)
-                        .bg(s.surface_container_high)
-                        .opacity(pulse),
-                )
-                .child(
-                    div()
-                        .w(px(TILE * 0.7))
-                        .h(px(13.))
-                        .rounded(px(6.))
-                        .bg(s.surface_container_high)
-                        .opacity(pulse * 0.8),
-                ),
-        );
+        tiles = tiles.child(skeleton_tile(s, pulse));
     }
     div()
         .flex()
         .flex_col()
-        .gap(px(14.))
-        .pt(px(22.))
+        .pt(px(26.))
         .child(
             div()
                 .w(px(190.))
@@ -2443,7 +2422,43 @@ fn skeleton_shelf(s: &Scheme, window: &mut Window, cx: &mut App) -> AnyElement {
                 .bg(s.surface_container_high)
                 .opacity(pulse),
         )
+        .child(div().h(px(12.)))
         .child(tiles)
+        .into_any_element()
+}
+
+/// One placeholder tile, with the measures of [`Page::card_tile`]: `COVER` art with the `L`
+/// corner, then the title and subtitle lines.
+fn skeleton_tile(s: &Scheme, pulse: f32) -> AnyElement {
+    div()
+        .flex_none()
+        .w(px(TILE))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .size(px(COVER))
+                .rounded(corner::L)
+                .bg(s.surface_container_high)
+                .opacity(pulse),
+        )
+        .child(
+            div()
+                .w(px(TILE * 0.7))
+                .h(px(14.))
+                .rounded(px(6.))
+                .bg(s.surface_container_high)
+                .opacity(pulse * 0.8),
+        )
+        .child(
+            div()
+                .w(px(TILE * 0.5))
+                .h(px(12.))
+                .rounded(px(6.))
+                .bg(s.surface_container_high)
+                .opacity(pulse * 0.8),
+        )
         .into_any_element()
 }
 
