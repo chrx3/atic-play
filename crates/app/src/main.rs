@@ -103,8 +103,8 @@ use player::{MiniPlayer, NowPlaying};
 use queue::QueuePanel;
 use shortcuts::{
     CloseDialog, CycleRepeat, FocusSearch, GoBack, NextTrack, PreviousTrack, SEEK_STEP, SeekBack,
-    SeekForward, ShowShortcuts, SpeedDown, SpeedUp, ToggleLike, ToggleMute, TogglePlay,
-    ToggleShuffle, VolumeDown, VolumeUp,
+    SeekForward, ShowShortcuts, SpeedDown, SpeedUp, ToggleLike, ToggleMute, ToggleNow, TogglePlay,
+    ToggleQueue, ToggleShuffle, VolumeDown, VolumeUp,
 };
 use play_provider::Track;
 
@@ -800,6 +800,8 @@ impl Render for Shell {
         let key_model7 = self.model.clone();
         let key_model8 = self.model.clone();
         let key_model9 = self.model.clone();
+        let key_model10 = self.model.clone();
+        let key_model11 = self.model.clone();
 
         let banner = account::banner(&model, &s, cx);
         // The dialog asks for a list name: the field gets the focus, so you can type right away.
@@ -871,6 +873,18 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(move |_, _: &ToggleLike, _, cx| {
                 key_model7.update(cx, |model, cx| model.toggle_like_current(cx));
+            }))
+            .on_action(cx.listener(move |_, _: &ToggleQueue, _, cx| {
+                key_model10.update(cx, |model, cx| {
+                    model.queue_open = !model.queue_open;
+                    cx.notify();
+                });
+            }))
+            .on_action(cx.listener(move |_, _: &ToggleNow, _, cx| {
+                key_model11.update(cx, |model, cx| {
+                    model.now_open = !model.now_open;
+                    cx.notify();
+                });
             }))
             .on_action(cx.listener(move |_, _: &SeekBack, _, cx| {
                 key_model9.update(cx, |model, cx| model.seek_by(-SEEK_STEP, cx));

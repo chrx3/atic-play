@@ -18,6 +18,8 @@ actions!(shortcuts, [
     VolumeUp,
     VolumeDown,
     ToggleLike,
+    ToggleQueue,
+    ToggleNow,
     SeekBack,
     SeekForward,
     ToggleMute,
@@ -57,6 +59,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("⌘↑", "Subir el volumen"),
     ("⌘↓", "Bajar el volumen"),
     ("⌘L", "Me gusta"),
+    ("⌘C", "Abrir o cerrar la cola"),
+    ("⌘N", "Abrir o cerrar Reproduciendo"),
     ("⌘/", "Ver estos atajos"),
 ];
 #[cfg(not(target_os = "macos"))]
@@ -76,6 +80,8 @@ pub const BINDINGS: &[(&str, &str)] = &[
     ("Ctrl+↑", "Subir el volumen"),
     ("Ctrl+↓", "Bajar el volumen"),
     ("Ctrl+L", "Me gusta"),
+    ("Ctrl+C", "Abrir o cerrar la cola"),
+    ("Ctrl+N", "Abrir o cerrar Reproduciendo"),
     ("Ctrl+/", "Ver estos atajos"),
 ];
 
@@ -98,6 +104,8 @@ fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("secondary-up", VolumeUp, Some(SHELL)),
         KeyBinding::new("secondary-down", VolumeDown, Some(SHELL)),
         KeyBinding::new("secondary-l", ToggleLike, Some(SHELL)),
+        KeyBinding::new("secondary-c", ToggleQueue, Some(SHELL)),
+        KeyBinding::new("secondary-n", ToggleNow, Some(SHELL)),
         KeyBinding::new("secondary-/", ShowShortcuts, Some(SHELL)),
         // Escape puts away whatever dialog is up; the text fields handle their own.
         KeyBinding::new("escape", CloseDialog, Some(SHELL)),
