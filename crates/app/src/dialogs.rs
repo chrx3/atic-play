@@ -6,14 +6,14 @@
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    IntoElement, ParentElement, Point, SharedString, StatefulInteractiveElement, Styled, Window,
     WindowAppearance, div, prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
-    Button, Chip, ChoiceRow, Dialog, Icon, Kbd, ListItem, MotionSettings, Segment, SegmentedButtons,
-    SettingRow, SliderSize, Slider, Switch, TextArea, TextField, TextFieldEvent, Theme,
+    Button, Chip, ChoiceRow, Dialog, Icon, Kbd, ListItem, Menu, MenuItem, MotionSettings, Segment,
+    SegmentedButtons, SettingRow, SliderSize, Slider, Switch, TextArea, TextField, TextFieldEvent,
+    Theme, context_menu,
     theme::{
-        corner,
         text::LABEL as TEXT_LABEL,
         type_scale::{BODY_SMALL, LABEL_MEDIUM, TypeScaleExt},
     },
@@ -35,6 +35,9 @@ use play_provider::{Track, ids};
 pub struct Dialogs {
     /// The menu of one song.
     pub song: Option<Track>,
+    /// Where the song menu opens: the click that asked for it (a keyboard click carries the
+    /// button's bounds, so the menu still lands next to it).
+    pub song_at: Option<Point<gpui::Pixels>>,
     /// "Agregar a lista" for one song.
     pub add: Option<Track>,
     /// An imported song with no match in the active sources, with "Buscarla".
@@ -86,6 +89,7 @@ impl Dialogs {
         });
         Self {
             song: None,
+            song_at: None,
             add: None,
             not_found: None,
             shortcuts: false,
@@ -105,6 +109,7 @@ impl Dialogs {
 
     pub fn close(&mut self, cx: &mut Context<Model>) {
         self.song = None;
+        self.song_at = None;
         self.add = None;
         self.not_found = None;
         self.shortcuts = false;
@@ -116,17 +121,19 @@ impl Dialogs {
 }
 
 impl Model {
-    /// Opens the menu of `track` (the "⋮" of a row).
-    pub fn open_song_menu(&mut self, track: Track, cx: &mut Context<Model>) {
+    /// Opens the menu of `track` (the "⋮" of a row) at the click that asked for it.
+    pub fn open_song_menu(&mut self, track: Track, at: Point<gpui::Pixels>, cx: &mut Context<Model>) {
         self.dialogs.add = None;
         self.dialogs.shortcuts = false;
         self.dialogs.song = Some(track);
+        self.dialogs.song_at = Some(at);
         cx.notify();
     }
 
     /// Opens "agregar a lista" for `track`, and makes sure the playlists are on their way.
     pub fn open_add_to_playlist(&mut self, track: Track, cx: &mut Context<Model>) {
         self.dialogs.song = None;
+        self.dialogs.song_at = None;
         self.dialogs.shortcuts = false;
         let support = self.write_support(&track.id);
         // The song goes to the playlists of the source it belongs to, wherever it was found.
@@ -424,9 +431,10 @@ pub fn song_menu_button(
     gpui_m3::IconButton::new(id.into(), icon("grip"))
         .size(px(40.))
         .tooltip("Más opciones")
-        .on_click(move |_, _, cx| {
+        .on_click(move |event, _, cx| {
             cx.stop_propagation();
-            entity.update(cx, |model, cx| model.open_song_menu(track.clone(), cx));
+            let at = event.position();
+            entity.update(cx, |model, cx| model.open_song_menu(track.clone(), at, cx));
         })
         .into_any_element()
 }
@@ -480,12 +488,17 @@ fn dismiss(model: &Entity<Model>) -> impl Fn(&ClickEvent, &mut Window, &mut App)
     }
 }
 
-/// "Me gusta / Agregar a lista / a la cola" for one song.
+/// "Me gusta / Agregar a lista / a la cola" for one song, as a menu anchored at the "⋮" that
+/// asked for it. A click outside puts it away; Escape reaches the shell, which closes it.
 fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
-    let (liked, support) = {
+    let (liked, support, anchor) = {
         let model = model.read(cx);
-        (model.is_liked(&track.id), model.write_support(&track.id))
+        (
+            model.is_liked(&track.id),
+            model.write_support(&track.id),
+            model.dialogs.song_at,
+        )
     };
     // What the source of the song cannot do is not offered.
     let signed_in = support == Support::Yes;
@@ -495,13 +508,13 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
     let like = {
         let entity = model.clone();
         let track2 = track.clone();
-        ListItem::new("song-like", if liked { "Quitar de Me gusta" } else { "Me gusta" })
+        MenuItem::new("song-like", if liked { "Quitar de Me gusta" } else { "Me gusta" })
             .leading(
                 Icon::new(icon(if liked { "heart-filled" } else { "heart" }))
-                    .size(px(20.))
+                    .size(px(17.))
                     .color(if liked { s.primary } else { s.on_surface_variant }),
             )
-            .subtitle(if signed_in {
+            .sublabel(if signed_in {
                 "Se guarda en tu cuenta"
             } else {
                 "Inicia sesión para guardarlo"
@@ -516,13 +529,9 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
     let add = {
         let entity = model.clone();
         let track2 = track.clone();
-        ListItem::new("song-add", "Agregar a lista")
-            .leading(
-                Icon::new(icon("queue"))
-                    .size(px(20.))
-                    .color(s.on_surface_variant),
-            )
-            .subtitle(if signed_in {
+        MenuItem::new("song-add", "Agregar a lista")
+            .icon(icon("queue"))
+            .sublabel(if signed_in {
                 "Elige una lista tuya, o crea una"
             } else {
                 "Inicia sesión para usar tus listas"
@@ -536,12 +545,8 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
     let play = {
         let entity = model.clone();
         let track2 = track.clone();
-        ListItem::new("song-play", "Reproducir ahora")
-            .leading(
-                Icon::new(icon("play"))
-                    .size(px(20.))
-                    .color(s.on_surface_variant),
-            )
+        MenuItem::new("song-play", "Reproducir ahora")
+            .icon(icon("play"))
             .on_click(move |_, _, cx| {
                 let track2 = track2.clone();
                 entity.update(cx, |model, cx| {
@@ -553,12 +558,8 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
     let play_next = {
         let entity = model.clone();
         let track2 = track.clone();
-        ListItem::new("song-next", "Reproducir a continuación")
-            .leading(
-                Icon::new(icon("next"))
-                    .size(px(20.))
-                    .color(s.on_surface_variant),
-            )
+        MenuItem::new("song-next", "Reproducir a continuación")
+            .icon(icon("next"))
             .on_click(move |_, _, cx| {
                 let track2 = track2.clone();
                 entity.update(cx, |model, cx| {
@@ -570,12 +571,8 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
     let to_queue = {
         let entity = model.clone();
         let track2 = track.clone();
-        ListItem::new("song-queue", "Agregar a la cola")
-            .leading(
-                Icon::new("plus")
-                    .size(px(20.))
-                    .color(s.on_surface_variant),
-            )
+        MenuItem::new("song-queue", "Agregar a la cola")
+            .icon("plus")
             .on_click(move |_, _, cx| {
                 let track2 = track2.clone();
                 entity.update(cx, |model, cx| {
@@ -585,33 +582,61 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
             })
     };
 
-    Dialog::new("song-menu")
-        .on_dismiss(dismiss(model))
-        .icon(icon("music"))
-        .title(track.title.clone())
-        .width(px(430.))
-        .child(
-            div()
-                .text_size(px(13.))
-                .text_color(s.on_surface_variant)
-                .child(subtitle),
-        )
+    let header = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
         .child(
             div()
                 .flex()
-                .flex_col()
-                .rounded(corner::LI)
-                .bg(s.surface_container)
-                .p(px(4.))
-                .when(writable, |list| list.child(like).child(add))
-                .child(play)
-                .child(play_next)
-                .child(to_queue),
+                .items_center()
+                .gap(px(8.))
+                .child(Icon::new(icon("music")).size(px(16.)).color(s.primary))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_size(px(13.))
+                        .font_weight(gpui::FontWeight(600.))
+                        .text_color(s.on_surface)
+                        .child(track.title.clone()),
+                ),
         )
-        .action(
-            Button::new("song-close", "Cerrar").filled().on_click(dismiss(model)),
-        )
-        .into_any_element()
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(s.on_surface_variant)
+                .child(subtitle),
+        );
+    let mut menu = Menu::new("song-menu")
+        .width(320.)
+        .header(header)
+        .item(like);
+    if writable {
+        menu = menu.item(add).separator();
+    }
+    menu = menu.item(play).item(play_next).item(to_queue);
+
+    // The click that opened the menu is where it floats; without one it falls back to the
+    // middle of a review-size window.
+    let anchor = anchor.unwrap_or_else(|| gpui::point(px(550.), px(380.)));
+    let dismiss_out = {
+        let model = model.clone();
+        move |_: &gpui::MouseDownEvent, _: &mut Window, cx: &mut App| {
+            model.update(cx, |model, cx| model.dialogs.close(cx));
+        }
+    };
+    context_menu(
+        anchor,
+        div()
+            .id("song-menu")
+            .on_mouse_down_out(dismiss_out)
+            .child(menu),
+    )
+    .into_any_element()
 }
 
 /// An imported song with no match in the active sources: it cannot sound, but the user can look
