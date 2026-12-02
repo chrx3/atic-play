@@ -1968,8 +1968,10 @@ impl Render for NowPlaying {
     }
 }
 
-/// The play/pause button: the icon swaps with a crossfade and the spinner takes its place while
-/// the audio loads. Everything lives in the same box, so nothing around it moves.
+/// The play/pause button: one filled button whose glyph swaps play/pause with a crossfade,
+/// morphing between circle and squircle as an M3 Expressive toggle, with the spinner taking
+/// its place while the audio loads. Everything lives in the same box, so nothing around it
+/// moves.
 fn play_button(
     prefix: &'static str,
     playing: bool,
@@ -1980,31 +1982,18 @@ fn play_button(
 ) -> impl IntoElement {
     let icon_id: SharedString = format!("{prefix}-icon").into();
     let load_id: SharedString = format!("{prefix}-load").into();
-    let play_id: SharedString = format!("{prefix}-play").into();
-    let pause_id: SharedString = format!("{prefix}-pause").into();
     let icon_p = animate_f32(icon_id, CALM, if playing { 1. } else { 0. }, window, cx);
     let load_p = animate_f32(load_id, CALM, if loading { 1. } else { 0. }, window, cx);
+    let s = *Theme::of(cx);
     let label = if playing { "Pausar" } else { "Reproducir" };
-    let button = |id: SharedString, name: &'static str| {
-        IconButton::new(id, icon(name))
-            .filled()
-            .m3_size(M3ButtonSize::M)
-            .tooltip(label)
-    };
-    let play_icon = div()
-        .absolute()
-        .opacity((1. - icon_p) * (1. - load_p))
-        .child(button(play_id, "play"));
-    let pause_icon = div()
-        .absolute()
-        .opacity(icon_p * (1. - load_p))
-        .child(button(pause_id, "pause"));
-    // The icon that shows is the one on top: the other one is invisible anyway.
-    let (under, over) = if playing {
-        (play_icon, pause_icon)
+    // The glyph the button shows (the new state) and the one it replaces, fading out over it:
+    // a single button, so a single tooltip and no duplicate tab stop.
+    let (glyph, ghost) = if playing {
+        ("pause", "play")
     } else {
-        (pause_icon, play_icon)
+        ("play", "pause")
     };
+    let ghost_p = (if playing { 1. } else { 0. } - icon_p).abs() * (1. - load_p);
     div()
         .id(SharedString::from(format!("{prefix}-box")))
         .relative()
@@ -2013,8 +2002,33 @@ fn play_button(
         .on_click(crate::model::click(model, |model, cx| {
             model.toggle_play(cx)
         }))
-        .child(under)
-        .child(over)
+        .child(
+            IconButton::new(
+                SharedString::from(format!("{prefix}-playpause")),
+                icon(glyph),
+            )
+            .filled()
+            .m3_size(M3ButtonSize::M)
+            .selected(playing)
+            .tooltip(label),
+        )
+        // Only mounted mid-swap: the ghost repaints while it fades, never at rest.
+        .when(ghost_p > 0.01, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .size(px(56.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(ghost_p)
+                    .child(
+                        Icon::new(icon(ghost))
+                            .size(px(24.))
+                            .color(if playing { s.on_primary } else { s.primary }),
+                    ),
+            )
+        })
         // Only mounted while it shows: the spinner repaints at 30 fps, so keeping it
         // around invisible would redraw the bar even with nothing loading.
         .when(load_p > 0.01, |d| {
