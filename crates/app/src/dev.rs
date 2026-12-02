@@ -47,6 +47,8 @@ pub enum Open {
     About,
     /// The Preferencias dialog.
     Preferences,
+    /// The Ecualizador dialog.
+    Eq,
     /// The "Fuentes de música" sheet.
     Sources,
 }
@@ -364,6 +366,7 @@ pub fn parse_open(value: &str) -> Option<Open> {
         "library" => Open::Library(crate::library::LibTab::from_name(text).unwrap_or_default()),
         "about" => Open::About,
         "preferences" => Open::Preferences,
+        "eq" | "ecualizador" => Open::Eq,
         "sources" | "fuentes" => Open::Sources,
         _ => return None,
     };

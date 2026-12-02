@@ -441,6 +441,12 @@ impl Shell {
             dev::Open::Preferences => {
                 let _ = model.update(cx, |model, cx| model.open_preferences(cx));
             }
+            dev::Open::Eq => {
+                let _ = model.update(cx, |model, cx| {
+                    model.dialogs.eq_open = true;
+                    cx.notify();
+                });
+            }
             dev::Open::Sources => {
                 let _ = model.update(cx, |model, cx| model.open_sources(cx));
             }

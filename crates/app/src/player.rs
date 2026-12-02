@@ -2174,7 +2174,7 @@ fn duration_label(secs: f32, right: bool) -> impl IntoElement {
 }
 
 /// The font of the clocks: the same width for every digit.
-fn tabular(weight: FontWeight) -> Font {
+pub(crate) fn tabular(weight: FontWeight) -> Font {
     Font {
         family: gpui_m3::theme::FONT_FAMILY.into(),
         features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),

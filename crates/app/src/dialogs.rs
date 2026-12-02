@@ -1687,96 +1687,81 @@ fn eq_dialog(model: &Entity<Model>, exit: f32, cx: &mut App) -> AnyElement {
                 }),
         );
     }
-    let mut bands = div().flex().flex_col().gap(px(8.));
-    for (index, freq) in play_audio::EQ_BAND_FREQUENCIES.iter().enumerate() {
-        let gain = eq.bands[index];
-        let slider = {
-            let model = model.clone();
-            Slider::new(("eq-band", index), gain, -12.0..=12.0)
-                .centered()
-                .step(0.5)
-                .size(SliderSize::S)
-                .width(px(220.))
-                .on_change(move |value, _, cx| {
-                    model.update(cx, |model, cx| {
-                        let mut next = model.eq;
-                        next.bands[index] = value;
-                        model.set_eq(next, cx);
-                    });
-                })
-        };
-        bands = bands.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(
-                    div()
-                        .w(px(64.))
-                        .text_size(TEXT_LABEL)
-                        .text_color(s.on_surface)
-                        .child(freq_label(*freq)),
-                )
-                .child(slider)
-                .child(
-                    div()
-                        .w(px(64.))
-                        .text_right()
-                        .text_size(TEXT_LABEL)
-                        .text_color(s.on_surface_variant)
-                        .child(crate::eq::db_label(gain)),
-                ),
-        );
-    }
-    let preamp = {
-        let model = model.clone();
-        Slider::new("eq-preamp", eq.preamp_db, -12.0..=12.0)
+    // One column per band, side by side like a real equalizer: the gain on top, the vertical
+    // slider, the frequency under it. The preamp is the first column, set apart by a line.
+    let column = |id: gpui::ElementId, label: String, gain: f32, slider: Slider| {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.))
+            .w(px(52.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font(crate::player::tabular(gpui::FontWeight::NORMAL))
+                    .text_color(s.on_surface_variant)
+                    .child(crate::eq::db_label(gain)),
+            )
+            .child(div().id(id).child(slider))
+            .child(div().text_size(px(11.)).text_color(s.on_surface).child(label))
+    };
+    let band_slider = |id: gpui::ElementId, gain: f32| {
+        Slider::new(id, gain, -12.0..=12.0)
+            .vertical()
             .centered()
             .step(0.5)
             .size(SliderSize::S)
-            .width(px(220.))
-            .on_change(move |value, _, cx| {
-                model.update(cx, |model, cx| {
-                    let mut next = model.eq;
-                    next.preamp_db = value;
-                    model.set_eq(next, cx);
-                });
-            })
+            .height(px(150.))
     };
+    let preamp_column = {
+        let model = model.clone();
+        let slider = band_slider(gpui::ElementId::Name("eq-preamp".into()), eq.preamp_db).on_change(move |value, _, cx| {
+            model.update(cx, |model, cx| {
+                let mut next = model.eq;
+                next.preamp_db = value;
+                model.set_eq(next, cx);
+            });
+        });
+        column(gpui::ElementId::Name("eq-preamp-col".into()), "Preamp".to_string(), eq.preamp_db, slider)
+    };
+    let mut bands = div().flex().items_start().justify_center().gap(px(4.)).child(preamp_column).child(
+        div().w(px(1.)).h(px(190.)).mt(px(6.)).mx(px(6.)).bg(s.outline_variant),
+    );
+    for (index, freq) in play_audio::EQ_BAND_FREQUENCIES.iter().enumerate() {
+        let gain = eq.bands[index];
+        let model = model.clone();
+        let slider = band_slider(gpui::ElementId::Name(format!("eq-band-{index}").into()), gain).on_change(move |value, _, cx| {
+            model.update(cx, |model, cx| {
+                let mut next = model.eq;
+                next.bands[index] = value;
+                model.set_eq(next, cx);
+            });
+        });
+        bands = bands.child(column(
+            gpui::ElementId::Name(format!("eq-band-col-{index}").into()),
+            freq_label(*freq),
+            gain,
+            slider,
+        ));
+    }
     Dialog::new("eq")
         .exit(exit)
         .on_dismiss(dismiss(model))
         .icon(icon("gauge"))
         .title("Ecualizador")
-        .width(px(520.))
+        .width(px(680.))
         .child(
             div()
                 .id("eq-scroll")
-                .max_h(px(520.))
+                // Everything fits side by side; this only scrolls in a very short window.
+                .max_h(px(580.))
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap(px(12.))
+                .gap(px(14.))
                 .child(presets)
                 .child(bands)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(div().text_size(px(13.)).text_color(s.on_surface).child("Preamp"))
-                        .child(preamp)
-                        .child(
-                            div()
-                                .w(px(64.))
-                                .text_right()
-                                .text_size(TEXT_LABEL)
-                                .text_color(s.on_surface_variant)
-                                .child(crate::eq::db_label(eq.preamp_db)),
-                        ),
-                )
                 .child(pref_row(
                     "pref-headroom",
                     "Margen automático",
