@@ -252,16 +252,46 @@ pub struct Fill {
     row: Option<usize>,
     value: f32,
     seen: f32,
+    /// The line was first drawn a little after it started: the front began at zero and is
+    /// still catching up with the voice.
+    easing: bool,
 }
+
+/// A line first drawn this many seconds after it started (or less) still sweeps from its first
+/// letter; later than that the user jumped into the middle of it and the front snaps.
+pub const LATE_START: f32 = 0.6;
+/// How much faster than the voice the front moves while it catches up with a late start.
+pub const CATCH_UP: f32 = 2.5;
 
 impl Fill {
     /// The fill to paint for `row` at `position`, whose raw sweep is `target` (0 to 1).
-    pub fn update(&mut self, row: Option<usize>, position: f32, target: f32) -> f32 {
+    /// `since_start` is how long ago the row started and `window` how long its sweep lasts, both
+    /// in seconds. The first frame of a line can come a little late (the clock is read in steps,
+    /// a frame can hitch): instead of showing a chunk already painted, the front starts at the
+    /// first letter and runs [`CATCH_UP`] times faster than the voice until it reaches it.
+    pub fn update(
+        &mut self,
+        row: Option<usize>,
+        position: f32,
+        target: f32,
+        since_start: f32,
+        window: f32,
+    ) -> f32 {
         if self.row == row && row.is_some() && position >= self.seen - SEEK_SNAP {
-            self.value = self.value.max(target);
+            let following = if self.easing {
+                let step = CATCH_UP * (position - self.seen).max(0.) / window.max(f32::EPSILON);
+                (self.value + step).min(target)
+            } else {
+                target
+            };
+            self.value = self.value.max(following);
+            if self.value >= target {
+                self.easing = false;
+            }
         } else {
             self.row = row;
-            self.value = target;
+            self.easing = row.is_some() && target > 0. && (0. ..=LATE_START).contains(&since_start);
+            self.value = if self.easing { 0. } else { target };
         }
         self.seen = position;
         self.value
@@ -477,6 +507,16 @@ pub fn paints_by_itself(rows: &[Row], active: Option<usize>, position: f32) -> b
         Some(row) => !row.words.is_empty() && sing_progress(row, position) < 1.,
         None => false,
     }
+}
+
+/// Seconds until the next row starts, `None` when there is none after `position`. The screen
+/// stops drawing while a line is all lit; this is when it must wake up so the next line starts
+/// sweeping on time instead of at the next reading of the clock, already part-way through.
+pub fn until_next_row(rows: &[Row], position: f32) -> Option<f32> {
+    rows.iter()
+        .map(|row| row.start)
+        .find(|&start| start > position)
+        .map(|start| (start - position).max(0.004))
 }
 
 // ------------------------------------------------------------------ type and layout
@@ -1318,6 +1358,19 @@ mod tests {
     }
 
     #[test]
+    fn the_screen_wakes_when_the_next_row_starts() {
+        let rows = build_rows(&sample());
+        let first = rows[0].start;
+        let second = rows[1].start;
+        let wait = until_next_row(&rows, first + 0.01).expect("a row comes next");
+        assert!((wait - (second - first - 0.01)).abs() < 1e-3, "{wait}");
+        // Never zero (a timer set from it must land after the start), and none after the last.
+        assert!(until_next_row(&rows, second - 0.0001).unwrap() >= 0.004);
+        let last = rows.last().unwrap().start;
+        assert_eq!(until_next_row(&rows, last), None);
+    }
+
+    #[test]
     fn the_front_of_the_wave_melts_instead_of_cutting() {
         // Behind the front: bright; ahead: dim; under it: between, smooth.
         assert_eq!(char_fill(0.5, 0.5, 0.1), 1.);
@@ -1360,21 +1413,47 @@ mod tests {
     }
 
     #[test]
+    fn a_late_first_frame_starts_at_the_first_letter_and_catches_up() {
+        let mut fill = Fill::default();
+        // The first frame of the line comes 0.3 s after it started (target 0.1 of a 3 s sweep):
+        // the front shows 0, not the chunk.
+        assert_eq!(fill.update(Some(4), 23.3, 0.1, 0.3, 3.), 0.);
+        // Frames later it runs faster than the voice but never past it.
+        let mut previous = 0.;
+        for frame in 1..=40 {
+            let position = 23.3 + frame as f32 / 60.;
+            let target = 0.1 + frame as f32 / 60. / 3.;
+            let shown = fill.update(Some(4), position, target, position - 23., 3.);
+            assert!(shown >= previous && shown <= target + 1e-6, "{shown} vs {target}");
+            // Never a jump: at most CATCH_UP times the voice's own step per frame.
+            assert!(shown - previous <= CATCH_UP / 60. / 3. + 1e-4, "jumped {}", shown - previous);
+            previous = shown;
+        }
+        assert!((previous - (0.1 + 40. / 60. / 3.)).abs() < 1e-4, "caught up: {previous}");
+        // Landing in the middle of a line (a seek) snaps, as before.
+        let mut seeking = Fill::default();
+        assert_eq!(seeking.update(Some(4), 25., 0.6, 2., 3.), 0.6);
+        // So does a line that has not progressed at all.
+        let mut exact = Fill::default();
+        assert_eq!(exact.update(Some(4), 23., 0., 0., 3.), 0.);
+    }
+
+    #[test]
     fn the_fill_never_goes_back_while_the_line_sings() {
         let mut fill = Fill::default();
         // The clock shivers a frame backwards: the front holds.
-        assert_eq!(fill.update(Some(0), 10.0, 0.5), 0.5);
-        assert_eq!(fill.update(Some(0), 10.1, 0.55), 0.55);
-        assert_eq!(fill.update(Some(0), 10.08, 0.54), 0.55, "a shiver is not a step back");
+        assert_eq!(fill.update(Some(0), 10.0, 0.5, 5., 10.), 0.5);
+        assert_eq!(fill.update(Some(0), 10.1, 0.55, 5., 10.), 0.55);
+        assert_eq!(fill.update(Some(0), 10.08, 0.54, 5., 10.), 0.55, "a shiver is not a step back");
         // Pausing freezes it where it was.
-        assert_eq!(fill.update(Some(0), 10.08, 0.55), 0.55);
+        assert_eq!(fill.update(Some(0), 10.08, 0.55, 5., 10.), 0.55);
         // The song moves on: a new line starts its own sweep.
-        assert_eq!(fill.update(Some(1), 12.0, 0.05), 0.05);
+        assert_eq!(fill.update(Some(1), 12.0, 0.05, 5., 10.), 0.05);
         // A seek backwards snaps to where the song is.
-        assert_eq!(fill.update(Some(1), 12.5, 0.4), 0.4);
-        assert_eq!(fill.update(Some(1), 11.0, 0.1), 0.1, "the hand jumped back");
+        assert_eq!(fill.update(Some(1), 12.5, 0.4, 5., 10.), 0.4);
+        assert_eq!(fill.update(Some(1), 11.0, 0.1, 5., 10.), 0.1, "the hand jumped back");
         // And the loop of the demo (back to zero) starts over too.
-        assert_eq!(fill.update(Some(1), 0.0, 0.0), 0.0);
+        assert_eq!(fill.update(Some(1), 0.0, 0.0, 5., 10.), 0.0);
     }
 
     #[test]

@@ -32,7 +32,7 @@ use crate::icons::icon;
 use crate::lyrics_view::{
     Fill, Flow, Kind, NEXT_OPACITY, PAINT_HZ, Row, Type, active_row, anchor_for, breath, build_rows,
     char_fill, dot_fill, extrapolate, followed_position, paints_by_itself, quantize_time,
-    row_progress, sing_progress, split_chars, stack, until_next_step, wave_edge,
+    row_progress, sing_progress, split_chars, stack, until_next_row, until_next_step, wave_edge,
 };
 use crate::model::{Clock, LyricsState, Model, RepeatMode};
 use crate::motion::{CALM, CALM_SECS, CALM_SPLIT, calm_ease};
@@ -1012,20 +1012,32 @@ impl NowPlaying {
             && playing
             && !reduced
             && paints_by_itself(screen.flow.rows(), active, position))
-        .then(|| until_next_step(position, PAINT_HZ));
+        .then(|| until_next_step(position, PAINT_HZ))
+        // While the active line is all lit nothing paints by itself: wake exactly when the next
+        // row starts so its sweep begins from the first letter, not from wherever the next
+        // reading of the clock finds it.
+        .or_else(|| {
+            (!moving && playing && !reduced)
+                .then(|| until_next_row(screen.flow.rows(), position))
+                .flatten()
+        });
         // What the song's position paints changes in steps of 1/60 s, which is as fast as it is seen.
         let paint_position = quantize_time(position, PAINT_HZ);
         // The sweep of the active line, monotonic while it sings: pausing freezes it where it
         // was, and a seek backwards snaps it to where the song is.
         let progress = {
             let rows = screen.flow.rows();
-            let target = active
-                .and_then(|index| rows.get(index))
-                .map_or(0., |row| match row.kind {
-                    Kind::Line => sing_progress(row, paint_position),
-                    Kind::Gap => row_progress(row, paint_position),
-                });
-            screen.fill.update(active, paint_position, target)
+            let current = active.and_then(|index| rows.get(index));
+            let target = current.map_or(0., |row| match row.kind {
+                Kind::Line => sing_progress(row, paint_position),
+                Kind::Gap => row_progress(row, paint_position),
+            });
+            // Only a line eases in; a gap (the dots) has no sweep to start from the first letter.
+            let (since_start, window) = current.map_or((f32::MAX, 1.), |row| match row.kind {
+                Kind::Line => (paint_position - row.start, row.sing_end - row.start),
+                Kind::Gap => (f32::MAX, 1.),
+            });
+            screen.fill.update(active, paint_position, target, since_start, window)
         };
         let LyricsScreen {
             flow, focus, flash, ..
