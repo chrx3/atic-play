@@ -17,13 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, InteractiveElement,
-    IntoElement, ParentElement, PathPromptOptions, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    AnyElement, AnyView, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, Font,
+    FontFeatures, FontStyle, FontWeight, InteractiveElement, IntoElement, ParentElement, PathPromptOptions,
+    SharedString, StatefulInteractiveElement, Styled, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_m3::{
-    Button, Dialog, Icon, IconButton, LinearProgress, LoadingIndicator, Scheme, Segment,
-    SegmentedButtons, Switch, TextArea, TextField, TextFieldEvent, Theme,
+    Banner, Button, Chip, Dialog, Icon, IconButton, LinearProgress, LoadingIndicator, Scheme, Segment,
+    SegmentedButtons, SettingRow, Switch, TextArea, TextField, TextFieldEvent, Theme, corner,
     theme::type_scale::{BODY_MEDIUM, BODY_SMALL, LABEL_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
 };
 use play_external::{AuthStep, ConsentRequest, SandboxMode, sandbox_available};
@@ -3186,6 +3187,53 @@ fn eid(text: String) -> SharedString {
     text.into()
 }
 
+/// The font of the progress counts: the same width for every digit, so the numbers do not dance
+/// while they change.
+fn tabular(weight: FontWeight) -> Font {
+    Font {
+        family: gpui_m3::theme::FONT_FAMILY.into(),
+        features: FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])),
+        fallbacks: None,
+        weight,
+        style: FontStyle::Normal,
+    }
+}
+
+/// How many imported songs still miss an ISRC, if there is an imported library at all. The
+/// "Completar ISRC ahora" buttons only show when this is more than zero.
+fn imported_without_isrc(model: &Entity<Model>, cx: &App) -> Option<usize> {
+    let provider = model.read(cx).sources.imported.clone()?;
+    let (_, _, without_isrc, _) = listen::summarize_library(&provider.snapshot());
+    Some(without_isrc)
+}
+
+/// The state of an own-library import as a row: a spring bar with tabular counts when `done` of
+/// `total` is known, the spinning mark otherwise. Same words either way.
+fn import_progress(id: &'static str, busy: &ImportBusy, s: &Scheme) -> AnyElement {
+    match *busy {
+        ImportBusy::Importing { done, total } | ImportBusy::Enriching { done, total } if total > 0 => div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(LinearProgress::new(id, done as f32 / total as f32))
+            .child(
+                div()
+                    .type_style(BODY_SMALL)
+                    .text_color(muted(s))
+                    .font(tabular(FontWeight::NORMAL))
+                    .child(busy.progress_text()),
+            )
+            .into_any_element(),
+        _ => div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(LoadingIndicator::new().size(px(20.)))
+            .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child(busy.progress_text()))
+            .into_any_element(),
+    }
+}
+
 fn muted(s: &Scheme) -> gpui::Hsla {
     s.on_surface_variant
 }
@@ -3266,7 +3314,7 @@ fn list_dialog(model: &Entity<Model>, view_height: f32, cx: &mut App) -> AnyElem
         cards = cards.child(
             div()
                 .p(px(16.))
-                .rounded(px(20.))
+                .rounded(corner::LI)
                 .bg(s.surface_container)
                 .flex()
                 .flex_col()
@@ -3426,7 +3474,7 @@ fn source_card(
             div()
                 .size(px(40.))
                 .flex_none()
-                .rounded(px(20.))
+                .rounded(corner::LI)
                 .bg(s.primary_container)
                 .flex()
                 .items_center()
@@ -3627,7 +3675,7 @@ fn source_card(
         .flex_col()
         .gap(px(12.))
         .p(px(16.))
-        .rounded(px(20.))
+        .rounded(corner::LI)
         .bg(s.surface_container)
         .child(header)
         // "Importadas" never sounds itself: the resolver matches its songs with the sources that
@@ -3706,21 +3754,8 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         }
     });
 
-    let setting = |title: &'static str, help: &'static str, control: AnyElement| {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child(title))
-                    .child(div().type_style(BODY_SMALL).text_color(muted(&s)).child(help)),
-            )
-            .child(control)
+    let setting = |id: &'static str, title: &'static str, help: &'static str, control: AnyElement| {
+        SettingRow::new(id, title).description(help).control(control)
     };
 
     let result = match &test {
@@ -3740,22 +3775,17 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .items_center()
                 .gap(px(10.))
                 .p(px(12.))
-                .rounded(px(16.))
+                .rounded(corner::L)
                 .bg(s.primary_container)
                 .child(Icon::new("check").size(px(18.)).color(s.on_primary_container))
                 .child(div().flex_1().type_style(BODY_MEDIUM).text_color(s.on_primary_container).child(text.clone()))
                 .into_any_element(),
         ),
         TestState::Failed(text) => Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .p(px(12.))
-                .rounded(px(16.))
-                .bg(s.error_container)
-                .child(Icon::new("alert").size(px(18.)).color(s.on_error_container))
-                .child(div().flex_1().type_style(BODY_MEDIUM).text_color(s.on_error_container).child(text.clone()))
+            Banner::new("source-test-failed")
+                .warning()
+                .icon("alert")
+                .text(text.clone())
                 .into_any_element(),
         ),
     };
@@ -3786,23 +3816,24 @@ fn form_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             )
         })
         .child(setting(
+            "source-certs",
             "Aceptar certificados no válidos",
             "Solo para servidores tuyos con certificado propio.",
             certs.into_any_element(),
         ))
         .when(!jellyfin, |col| {
-            col.child(setting("Normalizar volumen", "Con ReplayGain, si el servidor lo trae.", gain_choice.into_any_element()))
+            col.child(setting("source-gain", "Normalizar volumen", "Con ReplayGain, si el servidor lo trae.", gain_choice.into_any_element()))
         })
         .when_some(result, |col, result| col.child(result));
 
     let back = {
         let model = model.clone();
-        Button::new("source-cancel", "Cancelar").on_click(move |_, _, cx| model.update(cx, |model, cx| model.close_form(cx)))
+        Button::new("source-cancel", "Cancelar").text().on_click(move |_, _, cx| model.update(cx, |model, cx| model.close_form(cx)))
     };
     let test_button = {
         let model = model.clone();
         Button::new("source-test", "Probar conexión")
-            .tonal()
+            .outlined()
             .disabled(matches!(test, TestState::Testing) || saving)
             .on_click(move |_, _, cx| model.update(cx, |model, cx| model.test_subsonic(cx)))
     };
@@ -3857,7 +3888,7 @@ fn spotify_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElemen
         .flex_col()
         .gap(px(10.))
         .p(px(16.))
-        .rounded(px(20.))
+        .rounded(corner::LI)
         .bg(s.surface_container)
         .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child("Importar"))
         .child(
@@ -3867,25 +3898,20 @@ fn spotify_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElemen
                 .child("Copia TUS playlists y tu biblioteca a este equipo, una sola vez o cuando tú lo pidas. Atic Play no toca ni reproduce el audio de Spotify: las canciones suenan desde tus otras fuentes."),
         )
         .child(
-            div()
-                .type_style(BODY_SMALL)
-                .text_color(muted(s))
-                .child("«Importadas» es una sola biblioteca: importar reemplaza lo que haya, venga de Spotify o de Tidal."),
+            Banner::new("spotify-single-library")
+                .subtle()
+                .icon("import")
+                .text("«Importadas» es una sola biblioteca: importar reemplaza lo que haya, venga de Spotify o de Tidal."),
         );
 
     // The state of the work: error, progress or summary.
     if let Some(error) = spotify.error.clone() {
-        section = section.child(div().type_style(BODY_MEDIUM).text_color(s.error).child(error));
+        section = section.child(
+            Banner::new("spotify-error").warning().icon("alert").text(error),
+        );
     }
     if let Some(busy) = spotify.busy.clone() {
-        section = section.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(LoadingIndicator::new().size(px(20.)))
-                .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child(busy.progress_text())),
-        );
+        section = section.child(import_progress("spotify-import", &busy, s));
     }
     if let Some(summary) = spotify.summary.clone() {
         section = section.child(
@@ -3983,31 +4009,22 @@ fn spotify_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElemen
                 (if spotify.confirm_disconnect { button.filled() } else { button.text() })
                     .on_click(move |_, _, cx| model.update(cx, |model, cx| model.disconnect_spotify(cx)))
             };
+            let show_complete = imported_without_isrc(model, cx).is_some_and(|missing| missing > 0);
             section = section
                 .child(div().type_style(BODY_MEDIUM).text_color(s.primary).child("Conectado con Spotify"))
+                .child(
+                    SettingRow::new("spotify-enrich-row", "Completar ISRC con MusicBrainz")
+                        .description("Para las canciones sin ISRC, una petición por segundo.")
+                        .control(enrich),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Completar ISRC con MusicBrainz"))
-                                .child(
-                                    div()
-                                        .type_style(BODY_SMALL)
-                                        .text_color(muted(s))
-                                        .child("Para las canciones sin ISRC, una petición por segundo."),
-                                ),
-                        )
-                        .child(enrich),
+                        .gap(px(8.))
+                        .child(again)
+                        .when(show_complete, |row| row.child(complete)),
                 )
-                .child(div().flex().items_center().gap(px(8.)).child(again).child(complete))
                 .child(folder)
                 .child(
                     div()
@@ -4057,7 +4074,7 @@ fn tidal_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement 
         .flex_col()
         .gap(px(10.))
         .p(px(16.))
-        .rounded(px(20.))
+        .rounded(corner::LI)
         .bg(s.surface_container)
         .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child("Tidal"))
         .child(
@@ -4067,25 +4084,20 @@ fn tidal_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement 
                 .child("Importa tus playlists y favoritos de Tidal. El audio no sale de Tidal: se reproduce desde tu biblioteca o servidores."),
         )
         .child(
-            div()
-                .type_style(BODY_SMALL)
-                .text_color(muted(s))
-                .child("«Importadas» es una sola biblioteca: importar reemplaza lo que haya, venga de Spotify o de Tidal."),
+            Banner::new("tidal-single-library")
+                .subtle()
+                .icon("import")
+                .text("«Importadas» es una sola biblioteca: importar reemplaza lo que haya, venga de Spotify o de Tidal."),
         );
 
     // The state of the work: error, progress or summary.
     if let Some(error) = tidal.error.clone() {
-        section = section.child(div().type_style(BODY_MEDIUM).text_color(s.error).child(error));
+        section = section.child(
+            Banner::new("tidal-error").warning().icon("alert").text(error),
+        );
     }
     if let Some(busy) = tidal.busy.clone() {
-        section = section.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(LoadingIndicator::new().size(px(20.)))
-                .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child(busy.progress_text())),
-        );
+        section = section.child(import_progress("tidal-import", &busy, s));
     }
     if let Some(summary) = tidal.summary.clone() {
         section = section.child(
@@ -4199,31 +4211,22 @@ fn tidal_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement 
                 (if tidal.confirm_disconnect { button.filled() } else { button.text() })
                     .on_click(move |_, _, cx| model.update(cx, |model, cx| model.disconnect_tidal(cx)))
             };
+            let show_complete = imported_without_isrc(model, cx).is_some_and(|missing| missing > 0);
             section = section
                 .child(div().type_style(BODY_MEDIUM).text_color(s.primary).child("Conectado con Tidal"))
+                .child(
+                    SettingRow::new("tidal-enrich-row", "Completar ISRC con MusicBrainz")
+                        .description("Para las canciones sin ISRC, una petición por segundo.")
+                        .control(enrich),
+                )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Completar ISRC con MusicBrainz"))
-                                .child(
-                                    div()
-                                        .type_style(BODY_SMALL)
-                                        .text_color(muted(s))
-                                        .child("Para las canciones sin ISRC, una petición por segundo."),
-                                ),
-                        )
-                        .child(enrich),
+                        .gap(px(8.))
+                        .child(again)
+                        .when(show_complete, |row| row.child(complete)),
                 )
-                .child(div().flex().items_center().gap(px(8.)).child(again).child(complete))
                 .child(
                     div()
                         .type_style(BODY_SMALL)
@@ -4289,7 +4292,9 @@ fn external_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyEleme
     };
     section = section.child(buttons);
     if let Some(error) = install_error {
-        section = section.child(div().type_style(BODY_MEDIUM).text_color(s.error).child(error));
+        section = section.child(
+            Banner::new("external-install-error").warning().icon("alert").text(error),
+        );
     }
     section = section.child(sandbox_row(model, s, cx));
     if summaries.is_empty() && !loading {
@@ -4325,35 +4330,23 @@ fn sandbox_row(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement {
     };
     let row = div()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.))
+        .flex_col()
+        .gap(px(6.))
         .p(px(16.))
-        .rounded(px(20.))
+        .rounded(corner::LI)
         .bg(s.surface_container)
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Sandbox de macOS (avanzado)"))
-                .child(
-                    div()
-                        .type_style(BODY_SMALL)
-                        .text_color(muted(s))
-                        .child("Los adaptadores corren restringidos: sin red salvo los hosts declarados, sin tu llavero ni tus archivos; solo escriben en su carpeta de datos."),
-                ),
-        )
-        .child(switch);
+            SettingRow::new("external-sandbox-row", "Sandbox de macOS (avanzado)")
+                .description("Los adaptadores corren restringidos: sin red salvo los hosts declarados, sin tu llavero ni tus archivos; solo escriben en su carpeta de datos.")
+                .control(switch),
+        );
     let mut wrap = div().flex().flex_col().gap(px(6.)).child(row);
     if off {
         wrap = wrap.child(
-            div()
-                .type_style(BODY_SMALL)
-                .text_color(s.error)
-                .child("Solo si un adaptador no arranca; el adaptador podrá leer tus archivos."),
+            Banner::new("external-sandbox-off")
+                .warning()
+                .icon("shield")
+                .text("Solo si un adaptador no arranca; el adaptador podrá leer tus archivos."),
         );
     }
     wrap.into_any_element()
@@ -4458,7 +4451,7 @@ fn external_card(
         .flex_col()
         .gap(px(10.))
         .p(px(16.))
-        .rounded(px(20.))
+        .rounded(corner::LI)
         .bg(s.surface_container)
         .child(
             div()
@@ -4512,18 +4505,28 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     } else {
         request.capabilities.join(", ")
     };
-    let mut permissions = Vec::new();
+    let mut permission_chips: Vec<Chip> = Vec::new();
     if !request.network_hosts.is_empty() {
-        permissions.push(format!("Red: {}", request.network_hosts.join(", ")));
+        permission_chips.push(
+            Chip::new("external-consent-net", format!("Red: {}", request.network_hosts.join(", ")))
+                .icon("plug")
+                .inert(true),
+        );
     }
     if request.allow_local_file_audio {
-        permissions.push("Puede leer archivos de audio locales".to_string());
+        permission_chips.push(
+            Chip::new("external-consent-files", "Puede leer archivos de audio locales")
+                .icon("folder")
+                .inert(true),
+        );
     }
     if request.allow_browser_open {
-        permissions.push("Puede pedir abrir el navegador".to_string());
+        permission_chips.push(
+            Chip::new("external-consent-browser", "Puede pedir abrir el navegador")
+                .icon("export")
+                .inert(true),
+        );
     }
-    let permissions = if permissions.is_empty() { "sin permisos especiales".to_string() } else { permissions.join(" · ") };
-
     let line = |label: &str, value: String| {
         div()
             .flex()
@@ -4531,6 +4534,23 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             .type_style(BODY_MEDIUM)
             .child(div().text_color(muted(&s)).child(label.to_string()))
             .child(div().text_color(s.on_surface).child(value))
+    };
+    let permissions_block: AnyElement = if permission_chips.is_empty() {
+        line("Permisos: ", "sin permisos especiales".to_string()).into_any_element()
+    } else {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(div().type_style(BODY_MEDIUM).text_color(muted(&s)).child("Permisos:"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(permission_chips),
+            )
+            .into_any_element()
     };
     let ack_switch = {
         let model = model.clone();
@@ -4560,11 +4580,10 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .title(format!("Activar «{}»", request.name))
         .width(px(520.))
         .child(
-            div()
-                .p(px(12.))
-                .rounded(px(16.))
-                .bg(s.error_container)
-                .child(div().type_style(BODY_MEDIUM).text_color(s.on_error_container).child(request.warning_es().to_string())),
+            Banner::new("external-consent-risk")
+                .warning()
+                .icon("alert")
+                .text(request.warning_es().to_string()),
         )
         .child(
             div()
@@ -4576,7 +4595,7 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(line("Carpeta: ", request.directory.to_string_lossy().into_owned()))
                 .child(line("Programa (sha256): ", sources::short_hash(&request.executable_hash)))
                 .child(line("Hace: ", capabilities))
-                .child(line("Permisos: ", permissions))
+                .child(permissions_block)
                 .child(line("Sandbox: ", sandbox_consent_text())),
         )
         .child(
@@ -4615,6 +4634,18 @@ fn logs_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     } else {
         AnyView::from(field).into_any_element()
     };
+    let copy_text = logs.clone().map(|(_, text)| text);
+    let copy = {
+        Button::new("external-logs-copy", "Copiar")
+            .text()
+            .icon("copy")
+            .disabled(copy_text.is_none())
+            .on_click(move |_, _, cx| {
+                if let Some(text) = copy_text.clone() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            })
+    };
     let close = {
         let model = model.clone();
         Button::new("external-logs-close", "Cerrar")
@@ -4626,6 +4657,7 @@ fn logs_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         .title(title)
         .width(px(560.))
         .child(body)
+        .action(copy)
         .action(close)
         .into_any_element()
 }
@@ -4659,11 +4691,7 @@ fn auth_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     }
     if let Some(error) = auth.error.clone() {
         body = body.child(
-            div()
-                .p(px(12.))
-                .rounded(px(16.))
-                .bg(s.error_container)
-                .child(div().type_style(BODY_MEDIUM).text_color(s.on_error_container).child(error)),
+            Banner::new("external-auth-error").warning().icon("alert").text(error),
         );
     }
     if auth.done {
@@ -4700,7 +4728,7 @@ fn auth_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         let model = model.clone();
         body = body.child(
             Button::new("external-auth-next", "Ya entré, seguir")
-                .text()
+                .tonal()
                 .disabled(auth.busy)
                 .on_click(move |_, _, cx| model.update(cx, |model, cx| model.external_start_login(cx))),
         );
