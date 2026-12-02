@@ -1592,13 +1592,6 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let eq = model.read(cx).eq;
     let detected = crate::eq::detect_preset(&eq.bands);
-    let preset_label = detected.map_or("Personalizado".to_string(), |preset| crate::eq::preset_name(preset).to_string());
-    let enabled_switch = {
-        let model = model.clone();
-        Switch::new("eq-enabled", eq.enabled).on_toggle(move |on, _, cx| {
-            model.update(cx, |model, cx| model.set_eq_enabled(on, cx));
-        })
-    };
     let headroom_switch = {
         let model = model.clone();
         Switch::new("eq-headroom", eq.auto_headroom).on_toggle(move |on, _, cx| {
@@ -1607,21 +1600,23 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             model.update(cx, |model, cx| model.set_eq(next, cx));
         })
     };
-    let mut presets = div().flex().flex_col().gap(px(2.));
-    for (index, (preset, name)) in crate::eq::PRESETS.iter().enumerate() {
+    let mut presets = div().flex().flex_wrap().gap(px(8.));
+    for (index, (preset, _)) in crate::eq::PRESETS.iter().enumerate() {
         let preset = *preset;
         let selected = detected == Some(preset);
         let model = model.clone();
         presets = presets.child(
-            ChoiceRow::radio(("eq-preset", index), *name, selected).on_click(move |_, _, cx| {
-                let bands = play_audio::EqSettings::preset(preset).bands;
-                model.update(cx, |model, cx| {
-                    let mut next = model.eq;
-                    next.enabled = true;
-                    next.bands = bands;
-                    model.set_eq(next, cx);
-                });
-            }),
+            Chip::new(("eq-preset", index), crate::eq::preset_name(preset))
+                .filter(selected)
+                .on_click(move |_, _, cx| {
+                    let bands = play_audio::EqSettings::preset(preset).bands;
+                    model.update(cx, |model, cx| {
+                        let mut next = model.eq;
+                        next.enabled = true;
+                        next.bands = bands;
+                        model.set_eq(next, cx);
+                    });
+                }),
         );
     }
     let mut bands = div().flex().flex_col().gap(px(8.));
@@ -1694,7 +1689,6 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(pref_row(&s, "Ecualizador", format!("Preset: {preset_label}"), enabled_switch))
                 .child(presets)
                 .child(bands)
                 .child(
