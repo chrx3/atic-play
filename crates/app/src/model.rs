@@ -492,6 +492,8 @@ pub struct Model {
     pub queue_open: bool,
     pub now_open: bool,
     pub toast: Option<(SharedString, u64)>,
+    /// Whether the current toast offers signing in again, opening the account sheet.
+    pub toast_relogin: bool,
     pub dark: bool,
     /// Development (`ATIC_PLAY_LYRICS_DEMO=longtitle`): the song has very long texts and a badge.
     demo_long_texts: bool,
@@ -613,6 +615,7 @@ impl Model {
             queue_open: false,
             now_open: false,
             toast: None,
+            toast_relogin: false,
             dark,
             demo_long_texts: false,
             seed: hsla(0.62, 0.55, 0.5, 1.),
@@ -746,6 +749,17 @@ impl Model {
 
     /// A short message at the bottom of the window.
     pub fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_relogin = false;
+        self.say_inner(text, cx);
+    }
+
+    /// Like [`Model::say`], but the toast offers signing in again, opening the account sheet.
+    pub fn say_login(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.say_inner(text, cx);
+        self.toast_relogin = true;
+    }
+
+    fn say_inner(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let generation = self.toast.as_ref().map_or(1, |(_, g)| g + 1);
         self.toast = Some((text.into(), generation));
         cx.notify();
@@ -756,6 +770,7 @@ impl Model {
             this.update(cx, |model, cx| {
                 if model.toast.as_ref().is_some_and(|(_, g)| *g == generation) {
                     model.toast = None;
+                    model.toast_relogin = false;
                     cx.notify();
                 }
             })
