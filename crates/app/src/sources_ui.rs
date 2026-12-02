@@ -4678,6 +4678,14 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             .disabled(busy)
             .on_click(move |_, _, cx| model.update(cx, |model, cx| model.close_consent(cx)))
     };
+    // The shortened hash, with a copy button for the full value (the clipboard pattern is the
+    // same one the logs dialog uses).
+    let full_hash = request.executable_hash.clone();
+    let copy_hash = Button::new("external-consent-copy-hash", "Copiar").text().icon("copy").on_click(
+        move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(full_hash.clone()));
+        },
+    );
     let activate = {
         let model = model.clone();
         Button::new("external-consent-ok", if busy { "Activando…" } else { "Activar" })
@@ -4704,7 +4712,17 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(line("Nombre: ", format!("{} ({})", request.name, request.provider_id)))
                 .child(line("Versión: ", if request.version.trim().is_empty() { "desconocida".to_string() } else { request.version.clone() }))
                 .child(line("Carpeta: ", request.directory.to_string_lossy().into_owned()))
-                .child(line("Programa (sha256): ", sources::short_hash(&request.executable_hash)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(line(
+                            "Programa (sha256): ",
+                            sources::short_hash(&request.executable_hash),
+                        )))
+                        .child(copy_hash),
+                )
                 .child(line("Hace: ", capabilities))
                 .child(permissions_block)
                 .child(line("Sandbox: ", sandbox_consent_text())),
