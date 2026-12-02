@@ -13,8 +13,9 @@ use gpui::{
     img, px, prelude::FluentBuilder as _,
 };
 use gpui_m3::{
-    Button, Dialog, Icon, IconButton, LoadingIndicator, Scheme, TextAreaEvent, Theme,
+    Banner, Button, Dialog, Icon, IconButton, ListItem, LoadingIndicator, Scheme, TextAreaEvent, Theme,
     theme::{
+        corner,
         type_scale::{BODY_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
     },
 };
@@ -577,12 +578,12 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
             let art = match image {
                 Some(image) => img(ImageSource::Render(image))
                     .size(px(56.))
-                    .rounded(px(28.))
+                    .rounded(corner::XL)
                     .object_fit(ObjectFit::Cover)
                     .into_any_element(),
                 None => div()
                     .size(px(56.))
-                    .rounded(px(28.))
+                    .rounded(corner::XL)
                     .bg(s.primary_container)
                     .flex()
                     .items_center()
@@ -678,58 +679,14 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
     let logout = {
         let model = model.clone();
         Button::new("account-logout", "Cerrar sesión")
-            .tonal()
+            .text()
             .on_click(move |_, _, cx| {
                 model.update(cx, |model, cx| model.logout(cx));
             })
     };
-    let shortcuts = {
-        let model = model.clone();
-        Button::new("account-shortcuts", "Atajos").text().on_click(move |_, _, cx| {
-            model.update(cx, |model, cx| {
-                model.close_account_sheet(cx);
-                model.dialogs.shortcuts = true;
-                cx.notify();
-            });
-        })
-    };
-    let sources = {
-        let model = model.clone();
-        Button::new("account-sources", "Fuentes")
-            .text()
-            .icon("plug")
-            .on_click(move |_, _, cx| {
-                model.update(cx, |model, cx| model.open_sources(cx));
-            })
-    };
-    let close = Button::new("account-close", "Listo").on_click(close_sheet(model));
-    // Without the macOS menu bar these two have no other way in.
-    let app_links = (!cfg!(target_os = "macos")).then(|| {
-        let preferences = {
-            let model = model.clone();
-            Button::new("account-preferences", "Preferencias")
-                .text()
-                .on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| {
-                        model.close_account_sheet(cx);
-                        model.open_preferences(cx);
-                    });
-                })
-        };
-        let about = {
-            let model = model.clone();
-            Button::new("account-about", "Acerca de")
-                .text()
-                .on_click(move |_, _, cx| {
-                    model.update(cx, |model, cx| {
-                        model.close_account_sheet(cx);
-                        model.dialogs.about = true;
-                        cx.notify();
-                    });
-                })
-        };
-        div().flex().gap(px(4.)).child(preferences).child(about)
-    });
+    let close = Button::new("account-close", "Listo")
+        .tonal()
+        .on_click(close_sheet(model));
     // The way out when Google does not let the login window in: the cookies of a signed-in
     // browser, pasted here.
     let paste = (!signed_in || expired).then(|| {
@@ -784,6 +741,69 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
         block
     });
 
+    // The destinations that used to live in the actions row, as rows of the body.
+    let nav = {
+        let sources = {
+            let model = model.clone();
+            ListItem::new("account-sources", "Fuentes")
+                .leading(Icon::new("plug").size(px(20.)).color(s.on_surface_variant))
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| model.open_sources(cx));
+                })
+        };
+        let shortcuts = {
+            let model = model.clone();
+            ListItem::new("account-shortcuts", "Atajos")
+                .leading(Icon::new("command").size(px(20.)).color(s.on_surface_variant))
+                .on_click(move |_, _, cx| {
+                    model.update(cx, |model, cx| {
+                        model.close_account_sheet(cx);
+                        model.dialogs.shortcuts = true;
+                        cx.notify();
+                    });
+                })
+        };
+        // Without the macOS menu bar these two have no other way in.
+        let app_links: Option<AnyElement> = (!cfg!(target_os = "macos")).then(|| {
+            let preferences = {
+                let model = model.clone();
+                ListItem::new("account-preferences", "Preferencias")
+                    .leading(Icon::new("gear").size(px(20.)).color(s.on_surface_variant))
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |model, cx| {
+                            model.close_account_sheet(cx);
+                            model.open_preferences(cx);
+                        });
+                    })
+            };
+            let about = {
+                let model = model.clone();
+                ListItem::new("account-about", "Acerca de")
+                    .leading(Icon::new("spark").size(px(20.)).color(s.on_surface_variant))
+                    .on_click(move |_, _, cx| {
+                        model.update(cx, |model, cx| {
+                            model.close_account_sheet(cx);
+                            model.dialogs.about = true;
+                            cx.notify();
+                        });
+                    })
+            };
+            div()
+                .flex()
+                .flex_col()
+                .child(preferences)
+                .child(about)
+                .into_any_element()
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(sources)
+            .child(shortcuts)
+            .when_some(app_links, |nav, links| nav.child(links))
+            .into_any_element()
+    };
+
     let mut dialog = Dialog::new("account-sheet")
         .on_dismiss(close_sheet(model))
         .icon(icon("account"))
@@ -804,10 +824,8 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
                     "Con una cuenta tienes Me gusta, tus listas y tu historial."
                 }),
         )
+        .child(nav)
         .when_some(paste, |dialog, paste| dialog.child(paste))
-        .when_some(app_links, |dialog, links| dialog.child(links))
-        .action(sources)
-        .action(shortcuts)
         .action(close);
     if signed_in {
         dialog = dialog.action(logout);
@@ -850,32 +868,24 @@ pub fn banner(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> Option<AnyElem
     if !visible {
         return None;
     }
+    let _ = s;
     let model2 = model.clone();
     Some(
         div()
-            .flex()
-            .items_center()
-            .gap(px(12.))
             .mx(px(20.))
             .mt(px(8.))
-            .px(px(16.))
-            .py(px(10.))
-            .rounded(px(16.))
-            .bg(s.error_container)
-            .text_color(s.on_error_container)
-            .child(Icon::new("alert").size(px(18.)).color(s.on_error_container))
             .child(
-                div()
-                    .flex_1()
-                    .text_size(px(13.))
-                    .child("Tu sesión de YouTube Music venció. Sigues escuchando como invitado."),
-            )
-            .child(
-                Button::new("session-login", "Iniciar sesión de nuevo")
-                    .tonal()
-                    .on_click(move |_, _, cx| {
-                        model2.update(cx, |model, cx| model.start_login(cx));
-                    }),
+                Banner::new("session-expired")
+                    .warning()
+                    .icon("alert")
+                    .text("Tu sesión de YouTube Music venció. Sigues escuchando como invitado.")
+                    .action(
+                        Button::new("session-login", "Iniciar sesión de nuevo")
+                            .tonal()
+                            .on_click(move |_, _, cx| {
+                                model2.update(cx, |model, cx| model.start_login(cx));
+                            }),
+                    ),
             )
             .into_any_element(),
     )

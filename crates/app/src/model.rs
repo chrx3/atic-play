@@ -2903,12 +2903,6 @@ impl Model {
         self.playback_changed(false, cx);
     }
 
-    pub fn set_eq_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
-        let mut eq = self.eq;
-        eq.enabled = on;
-        self.set_eq(eq, cx);
-    }
-
     pub fn reset_eq(&mut self, cx: &mut Context<Self>) {
         self.set_eq(play_audio::EqSettings::default(), cx);
     }

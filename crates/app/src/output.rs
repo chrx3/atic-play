@@ -102,8 +102,8 @@ pub fn device_rows(devices: &[DeviceInfo], chosen: Option<&str>) -> Vec<DeviceRo
     {
         rows.push(DeviceRow {
             id: Some(chosen.to_string()),
-            label: format!("{chosen} (desconectada)"),
-            description: None,
+            label: chosen.to_string(),
+            description: Some("Desconectada".to_string()),
             selected: true,
         });
     }
@@ -269,7 +269,8 @@ mod tests {
         assert_eq!(rows.len(), 4);
         let last = rows.last().unwrap();
         assert_eq!(last.id.as_deref(), Some("Bluetooth"));
-        assert_eq!(last.label, "Bluetooth (desconectada)");
+        assert_eq!(last.label, "Bluetooth");
+        assert_eq!(last.description.as_deref(), Some("Desconectada"));
         assert!(last.selected);
         assert!(rows[..3].iter().all(|row| !row.selected));
     }
