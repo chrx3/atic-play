@@ -135,10 +135,6 @@ impl SingRate {
         let at = ((rates.len() - 1) as f32 * 0.65).round() as usize;
         Self(rates[at].clamp(RATE_RANGE.0, RATE_RANGE.1))
     }
-
-    pub fn syllables_per_sec(self) -> f32 {
-        self.0
-    }
 }
 
 /// How many syllables a text has, counted as groups of vowels in each word (a diphthong is one
@@ -1399,7 +1395,7 @@ mod tests {
         let text = "la la la la la la la la la la";
         let lines: Vec<Line> = (0..10).map(|i| line(i as f32 * 2., text)).collect();
         let rate = SingRate::of(&lines);
-        assert!((rate.syllables_per_sec() - syllables(text) / 2.).abs() < 0.3, "{rate:?}");
+        assert!((rate.0 - syllables(text) / 2.).abs() < 0.3, "{rate:?}");
         // Too few lines to trust: the default.
         assert_eq!(SingRate::of(&lines[..3]), SingRate::default());
         // A pause mark between lines is not a sample, and a silent gap is not singing.
@@ -1407,7 +1403,7 @@ mod tests {
         assert_eq!(SingRate::of(&spread), SingRate::default());
         // The measure stays inside what a voice can do.
         let fast: Vec<Line> = (0..10).map(|i| line(i as f32 * 0.5, text)).collect();
-        assert!(SingRate::of(&fast).syllables_per_sec() <= RATE_RANGE.1 + 1e-6);
+        assert!(SingRate::of(&fast).0 <= RATE_RANGE.1 + 1e-6);
     }
 
     #[test]
@@ -1448,7 +1444,7 @@ mod tests {
     fn the_window_changes_smoothly_with_the_room_and_never_passes_it() {
         let rate = SingRate::default();
         let text = "so retreating all night long now";
-        let estimate = (syllables(text) / rate.syllables_per_sec()).clamp(SING_MIN, SING_MAX);
+        let estimate = (syllables(text) / rate.0).clamp(SING_MIN, SING_MAX);
         let mut previous = 10.;
         for tenth in 1..=400 {
             let limit = 10. + tenth as f32 / 10.;
@@ -1518,7 +1514,7 @@ mod tests {
         let plain = split_words("one two three");
         assert_eq!(rows[0].words, plain);
         let sung = rows[0].sing_end - rows[0].start;
-        let want = (syllables("one two three") / SingRate::default().syllables_per_sec()).max(SING_MIN);
+        let want = (syllables("one two three") / SingRate::default().0).max(SING_MIN);
         assert!((sung - want).abs() < 1e-4, "{sung} vs {want}");
     }
 
