@@ -142,6 +142,16 @@ pub enum Screen {
     Form,
 }
 
+/// Which tab of the list page is showing. It lives only in the sheet state: opening the
+/// sheet always starts on `Sources`, unless a flow needs another one (consent shows `External`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourcesTab {
+    #[default]
+    Sources,
+    Import,
+    External,
+}
+
 /// Which server the form adds: the Subsonic one or the Jellyfin one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FormKind {
@@ -218,6 +228,12 @@ pub struct ExternalAuth {
 pub struct SourcesState {
     pub open: bool,
     pub screen: Screen,
+    /// Which tab of the list page is showing. Never persisted: the sheet always opens on
+    /// `Sources`, and flows that need another tab (the consent of an adapter) set it.
+    pub tab: SourcesTab,
+    /// Which source cards are open. Missing ids use the default: open when the source needs
+    /// attention (an error or no session), closed otherwise. Never persisted.
+    pub expanded: HashMap<String, bool>,
     /// What is kept in `settings.json` about the sources the user added.
     pub configs: Vec<SourceConfig>,
     /// The providers made from them, with the handles to change them while they run.
@@ -316,6 +332,8 @@ impl SourcesState {
         Self {
             open: false,
             screen: Screen::List,
+            tab: SourcesTab::Sources,
+            expanded: HashMap::new(),
             configs: settings::sources(),
             built: HashMap::new(),
             imported: None,
@@ -957,6 +975,7 @@ impl Model {
         self.dialogs.close(cx);
         self.sources.open = true;
         self.sources.screen = Screen::List;
+        self.sources.tab = SourcesTab::Sources;
         self.sources.removing = None;
         self.sources.spotify.confirm_disconnect = false;
         self.sources.tidal.confirm_disconnect = false;
@@ -970,6 +989,7 @@ impl Model {
     pub fn close_sources(&mut self, cx: &mut Context<Self>) {
         self.sources.open = false;
         self.sources.screen = Screen::List;
+        self.sources.tab = SourcesTab::Sources;
         self.sources.removing = None;
         self.sources.consent = None;
         self.sources.consent_ack = false;
@@ -2703,6 +2723,9 @@ impl Model {
         let id = id.to_string();
         self.sources.consent_ack = false;
         self.sources.consent_busy = false;
+        // The consent dialog takes over the sheet; landing on the External tab keeps the
+        // context when it closes.
+        self.sources.tab = SourcesTab::External;
         cx.spawn(async move |this, cx| {
             let request = cx.background_spawn(async move { providers::external_host().consent_request(&id) }).await;
             this.update(cx, |model, cx| match request {
@@ -3283,6 +3306,68 @@ fn close(model: &Entity<Model>) -> impl Fn(&ClickEvent, &mut Window, &mut App) +
 
 fn list_dialog(model: &Entity<Model>, view_height: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
+    let tab = model.read(cx).sources.tab;
+
+    let mut dialog = Dialog::new("sources-sheet")
+        .on_dismiss(close(model))
+        .icon(icon("server"))
+        .title("Fuentes de música")
+        .width(px(640.))
+        .child(sources_tabs(model, tab));
+    match tab {
+        SourcesTab::Sources => {
+            dialog = dialog
+                .child(
+                    div()
+                        .type_style(BODY_MEDIUM)
+                        .text_color(muted(&s))
+                        .child("La de arriba es la primera que se prueba para sonar y la que muestran Inicio y Buscar."),
+                )
+                .child(sources_scroll(model, view_height, &s, cx))
+                .action(add_folder_action(model))
+                .action(add_server_action(model))
+                .action(add_jellyfin_action(model));
+        }
+        SourcesTab::Import => {
+            dialog = dialog.child(import_scroll(model, view_height, &s, cx));
+        }
+        SourcesTab::External => {
+            dialog = dialog.child(external_scroll(model, view_height, &s, cx));
+        }
+    }
+    dialog.action(Button::new("sources-close", "Listo").filled().on_click(close(model))).into_any_element()
+}
+
+/// The three tabs of the sheet: sources, own-library imports and external adapters.
+fn sources_tabs(model: &Entity<Model>, tab: SourcesTab) -> AnyElement {
+    let selected = match tab {
+        SourcesTab::Sources => 0,
+        SourcesTab::Import => 1,
+        SourcesTab::External => 2,
+    };
+    SegmentedButtons::new(
+        "sources-tab",
+        [Segment::label("Fuentes"), Segment::label("Importar"), Segment::label("Externas")],
+        selected,
+    )
+    .on_change({
+        let model = model.clone();
+        move |index, _, cx| {
+            model.update(cx, |model, cx| {
+                model.sources.tab = match index {
+                    1 => SourcesTab::Import,
+                    2 => SourcesTab::External,
+                    _ => SourcesTab::Sources,
+                };
+                cx.notify();
+            })
+        }
+    })
+    .into_any_element()
+}
+
+/// The sources tab: the cards, capped to the window so the sheet never grows past it.
+fn sources_scroll(model: &Entity<Model>, view_height: f32, s: &Scheme, cx: &mut App) -> AnyElement {
     let (rows, loading) = {
         let state = model.read(cx);
         let mut rows = sources::rows(&state.prefs, &state.sources.configs);
@@ -3308,7 +3393,7 @@ fn list_dialog(model: &Entity<Model>, view_height: f32, cx: &mut App) -> AnyElem
 
     let mut cards = div().flex().flex_col().gap(px(10.));
     for (index, row) in rows.iter().enumerate() {
-        cards = cards.child(source_card(model, row, index == 0, index == last, &s, cx));
+        cards = cards.child(source_card(model, row, index == 0, index == last, s, cx));
     }
     if rows.iter().all(|row| row.built_in) && !loading {
         cards = cards.child(
@@ -3323,79 +3408,86 @@ fn list_dialog(model: &Entity<Model>, view_height: f32, cx: &mut App) -> AnyElem
                 .child(
                     div()
                         .type_style(BODY_MEDIUM)
-                        .text_color(muted(&s))
+                        .text_color(muted(s))
                         .child("Agrega tu servidor Navidrome o Jellyfin, un adaptador externo o una carpeta de música de tu equipo."),
                 ),
         );
     }
-
-    let add_server = {
-        let model = model.clone();
-        Button::new("sources-add-server", "Agregar servidor").tonal().icon(icon("server")).on_click(
-            move |_, _, cx| {
-                model.update(cx, |model, cx| model.open_subsonic_form(None, cx));
-            },
-        )
-    };
-    let add_jellyfin = {
-        let model = model.clone();
-        Button::new("sources-add-jellyfin", "Agregar Jellyfin").tonal().icon(icon("server")).on_click(
-            move |_, _, cx| {
-                model.update(cx, |model, cx| model.open_jellyfin_form(None, cx));
-            },
-        )
-    };
-    let add_folder = {
-        let model = model.clone();
-        Button::new("sources-add-folder", "Agregar carpeta")
-            .tonal()
-            .icon("folder-plus")
-            .on_click(move |_, _, cx| {
-                model.update(cx, |model, cx| model.pick_music_folders(cx));
-            })
-    };
-
-    Dialog::new("sources-sheet")
-        .on_dismiss(close(model))
-        .icon(icon("server"))
-        .title("Fuentes de música")
-        .width(px(640.))
-        .child(
+    if loading {
+        cards = cards.child(
             div()
-                .type_style(BODY_MEDIUM)
-                .text_color(muted(&s))
-                .child("La de arriba es la primera que se prueba para sonar y la que muestran Inicio y Buscar."),
-        )
-        .when(loading, |dialog| {
-            dialog.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(LoadingIndicator::new().size(px(20.)))
-                    .child(div().type_style(BODY_MEDIUM).text_color(muted(&s)).child("Cargando tus fuentes…")),
-            )
-        })
-        .child(
-            // Everything the sheet holds scrolls together, capped to the window: the import
-            // and external sections used to hang below the sheet where nothing could reach.
-            div()
-                .id("sources-scroll")
-                .max_h(px((view_height - 280.).clamp(240., 900.)))
-                .overflow_y_scroll()
                 .flex()
-                .flex_col()
-                .gap(px(16.))
-                .child(cards)
-                .child(spotify_section(model, &s, cx))
-                .child(tidal_section(model, &s, cx))
-                .child(external_section(model, &s, cx)),
-        )
-        .action(add_folder)
-        .action(add_server)
-        .action(add_jellyfin)
-        .action(Button::new("sources-close", "Listo").filled().on_click(close(model)))
+                .items_center()
+                .gap(px(10.))
+                .child(LoadingIndicator::new().size(px(20.)))
+                .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child("Cargando tus fuentes…")),
+        );
+    }
+
+    div()
+        .id("sources-scroll")
+        .max_h(px((view_height - 280.).clamp(240., 900.)))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .child(cards)
         .into_any_element()
+}
+
+/// The import tab: Spotify and Tidal, capped to the window like the other tabs.
+fn import_scroll(model: &Entity<Model>, view_height: f32, s: &Scheme, cx: &mut App) -> AnyElement {
+    div()
+        .id("sources-import-scroll")
+        .max_h(px((view_height - 280.).clamp(240., 900.)))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .child(spotify_section(model, s, cx))
+        .child(tidal_section(model, s, cx))
+        .into_any_element()
+}
+
+/// The external adapters tab, capped to the window like the other tabs.
+fn external_scroll(model: &Entity<Model>, view_height: f32, s: &Scheme, cx: &mut App) -> AnyElement {
+    div()
+        .id("sources-external-scroll")
+        .max_h(px((view_height - 280.).clamp(240., 900.)))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+        .child(external_section(model, s, cx))
+        .into_any_element()
+}
+
+fn add_folder_action(model: &Entity<Model>) -> Button {
+    let model = model.clone();
+    Button::new("sources-add-folder", "Agregar carpeta")
+        .tonal()
+        .icon("folder-plus")
+        .on_click(move |_, _, cx| {
+            model.update(cx, |model, cx| model.pick_music_folders(cx));
+        })
+}
+
+fn add_server_action(model: &Entity<Model>) -> Button {
+    let model = model.clone();
+    Button::new("sources-add-server", "Agregar servidor").tonal().icon(icon("server")).on_click(
+        move |_, _, cx| {
+            model.update(cx, |model, cx| model.open_subsonic_form(None, cx));
+        },
+    )
+}
+
+fn add_jellyfin_action(model: &Entity<Model>) -> Button {
+    let model = model.clone();
+    Button::new("sources-add-jellyfin", "Agregar Jellyfin").tonal().icon(icon("server")).on_click(
+        move |_, _, cx| {
+            model.update(cx, |model, cx| model.open_jellyfin_form(None, cx));
+        },
+    )
 }
 
 /// One source: who it is, how it is doing, its switch, its quality cap and what can be done to it.
