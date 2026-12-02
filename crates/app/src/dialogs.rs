@@ -833,7 +833,7 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         Some(false) => 1,
         Some(true) => 2,
     };
-    let reduced = settings::reduced_motion();
+    let reduced = MotionSettings::get(cx).reduced;
 
     let theme = SegmentedButtons::new(
         "preferences-theme",
