@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Corners, ElementId, Entity, FocusHandle, Font, FontFeatures,
+    AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Corner, Corners, ElementId, Entity, FocusHandle, Font, FontFeatures,
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Render, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement, StyleRefinement, StyledText, Styled, TextRun, Window, canvas, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
-    Button, ButtonGroup, ButtonGroupItem, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
+    Button, ButtonGroup, ButtonGroupItem, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Popover, Scheme, Segment, SegmentedButtons,
     Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress, corner,
     interaction::keyboard_focus,
     motion::{MotionSettings, animate_f32, clock, replay},
@@ -52,8 +52,8 @@ pub struct MiniPlayer {
     covers: Entity<CoverCache>,
     /// How wide the bar was the last time it was laid out: what decides what fits in it.
     width: Rc<Cell<f32>>,
-    /// Where the volume popover is, to know when a click lands inside it.
-    popover: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the volume button is, to tell its own click apart from a click outside the popover.
+    volume_button: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Whether the volume popover is open (in narrow windows).
     volume_open: bool,
 }
@@ -73,7 +73,7 @@ impl MiniPlayer {
             clock,
             covers,
             width: Rc::new(Cell::new(0.)),
-            popover: Rc::new(Cell::new(None)),
+            volume_button: Rc::new(Cell::new(None)),
             volume_open: false,
         }
     }
@@ -360,60 +360,80 @@ impl Render for MiniPlayer {
                 ),
             Volume::Button => {
                 let panel = cx.entity();
-                div().id("mini-volume").relative().child(
-                    IconButton::new("mini-volume-button", icon(volume_icon_name(volume)))
-                        .size(px(40.))
-                        .tooltip("Volumen")
-                        .on_click({
-                            let panel = panel.clone();
-                            move |_, _, cx| {
-                                panel.update(cx, |panel, cx| {
-                                    panel.volume_open = !panel.volume_open;
-                                    cx.notify();
-                                })
-                            }
-                        }),
-                )
+                let button = self.volume_button.clone();
+                div()
+                    .id("mini-volume")
+                    .relative()
+                    // The box the button fills, to tell its own click apart from a click
+                    // outside the popover (see `on_dismiss` below).
+                    .child(div().absolute().inset(px(0.)).child(canvas(
+                        move |here, _, _| {
+                            button.set(Some(here));
+                        },
+                        |_, _, _, _| {},
+                    )))
+                    .child(
+                        IconButton::new("mini-volume-button", icon(volume_icon_name(volume)))
+                            .size(px(40.))
+                            .tooltip("Volumen")
+                            .on_click({
+                                let panel = panel.clone();
+                                move |_, _, cx| {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.volume_open = !panel.volume_open;
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
             }
         };
 
-        // The popover lives outside the pill: the pill clips whatever does not fit in it.
+        // The popover floats over the window from this anchor point (deferred, so it escapes
+        // the clip of the pill), opening up and to the left of the volume button.
         let popover = match layout.volume {
             Volume::Button if self.volume_open => Some(
                 div()
                     .absolute()
                     .bottom(px(84.))
                     .right(px(0.))
-                    .w(px(180.))
-                    .p(px(14.))
-                    .rounded(corner::L)
-                    .bg(s.surface_container_highest)
-                    .shadow(gpui_m3::Elevation::Level2.shadow(&s))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    // The popover leaves its own bounds behind: a click inside it is not a
-                    // click outside.
-                    .child({
-                        let popover = self.popover.clone();
-                        div().absolute().inset(px(0.)).child(canvas(
-                            move |here, _, _| {
-                                popover.set(Some(here));
-                            },
-                            |_, _, _, _| {},
-                        ))
-                    })
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(s.on_surface_variant)
-                            .child(format!("Volumen {volume:.0}%")),
-                    )
-                    .child(
-                        Slider::new("mini-volume-pop", volume, 0.0..=100.)
-                            .size(SliderSize::S)
-                            .width(px(152.))
-                            .on_change(crate::model::change_volume(&model)),
+                        Popover::new("mini-volume-popover")
+                            .anchor(Corner::BottomRight)
+                            .width(px(180.))
+                            .padding(px(14.))
+                            .radius(corner::L)
+                            .gap(px(8.))
+                            .on_dismiss({
+                                let panel = cx.entity();
+                                let button = self.volume_button.clone();
+                                move |_, window, cx| {
+                                    // On the volume button itself: its own click toggles.
+                                    if button.get().is_some_and(|bounds| {
+                                        bounds.contains(&window.mouse_position())
+                                    }) {
+                                        return;
+                                    }
+                                    panel.update(cx, |panel, cx| {
+                                        if panel.volume_open {
+                                            panel.volume_open = false;
+                                            cx.notify();
+                                        }
+                                    })
+                                }
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(s.on_surface_variant)
+                                    .child(format!("Volumen {volume:.0}%")),
+                            )
+                            .child(
+                                Slider::new("mini-volume-pop", volume, 0.0..=100.)
+                                    .size(SliderSize::S)
+                                    .width(px(152.))
+                                    .on_change(crate::model::change_volume(&model)),
+                            ),
                     ),
             ),
             _ => None,
@@ -433,26 +453,6 @@ impl Render for MiniPlayer {
         div()
             .relative()
             .w_full()
-            .on_mouse_down_out({
-                let panel = cx.entity();
-                move |_, window, cx| {
-                    // A click inside the popover is not a click outside.
-                    let inside = panel
-                        .read(cx)
-                        .popover
-                        .get()
-                        .is_some_and(|bounds| bounds.contains(&window.mouse_position()));
-                    if inside {
-                        return;
-                    }
-                    panel.update(cx, |panel, cx| {
-                        if panel.volume_open {
-                            panel.volume_open = false;
-                            cx.notify();
-                        }
-                    })
-                }
-            })
             .child(
                 div()
                     .relative()
