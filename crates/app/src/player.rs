@@ -266,7 +266,9 @@ impl Render for MiniPlayer {
             );
         }
 
-        // The progress: the groove is always visible, the wave only while it plays.
+        // The progress: the groove is always visible, the wave only while it plays. Each side
+        // is only mounted while it shows: both repaint at 30 fps while mounted (see
+        // `continuous_at`), so keeping the hidden one around would redraw the bar even in pause.
         let wave = animate_f32("mini-wave", CALM, if playing { 1. } else { 0. }, window, cx);
         // The wave flattens as it goes, the way it does in M3 Expressive.
         let amplitude = animate_f32(
@@ -292,16 +294,24 @@ impl Render for MiniPlayer {
                     .relative()
                     .flex_1()
                     .h(px(12.))
-                    .child(
-                        div()
-                            .absolute()
-                            .inset(px(0.))
-                            .opacity(1. - wave)
-                            .child(progress_track(fraction, &s)),
-                    )
-                    .child(div().absolute().inset(px(0.)).opacity(wave).child(
-                        WavyProgress::new("mini-wave-bar", Some(fraction)).amplitude(amplitude),
-                    )),
+                    // Only one side is mounted at rest; both during the crossfade.
+                    .when(wave < 0.99, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset(px(0.))
+                                .opacity(1. - wave)
+                                .child(progress_track(fraction, &s)),
+                        )
+                    })
+                    .when(wave > 0.01, |d| {
+                        d.child(
+                            div().absolute().inset(px(0.)).opacity(wave).child(
+                                WavyProgress::new("mini-wave-bar", Some(fraction))
+                                    .amplitude(amplitude),
+                            ),
+                        )
+                    }),
             )
             .when(layout.total, |d| d.child(duration_label(duration, true)));
 
@@ -1941,16 +1951,20 @@ fn play_button(
         }))
         .child(under)
         .child(over)
-        .child(
-            div()
-                .absolute()
-                .size(px(56.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .opacity(load_p)
-                .child(LoadingIndicator::new().size(px(24.))),
-        )
+        // Only mounted while it shows: the spinner repaints at 30 fps, so keeping it
+        // around invisible would redraw the bar even with nothing loading.
+        .when(load_p > 0.01, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .size(px(56.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(load_p)
+                    .child(LoadingIndicator::new().size(px(24.))),
+            )
+        })
 }
 
 /// The groove of a progress bar: visible even in the light theme, with the part already played.
