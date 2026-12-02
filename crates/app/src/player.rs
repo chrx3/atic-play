@@ -17,7 +17,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
-    Button, ButtonGroup, ButtonGroupItem, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Popover, Scheme, Segment, SegmentedButtons,
+    Button, ButtonGroup, ButtonGroupItem, Card, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Popover, Scheme, Segment, SegmentedButtons,
     Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress, corner,
     interaction::keyboard_focus,
     motion::{MotionSettings, animate_f32, clock, replay},
@@ -1389,15 +1389,11 @@ impl NowPlaying {
         };
         let copy_text = crate::tech::tech_text(&rows);
         let model = self.model.clone();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(10.))
-            .rounded(px(24.))
+        Card::plain()
             .bg(s.surface_container)
-            .p(px(16.))
+            .radius(px(24.))
+            .padding(px(16.))
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
@@ -1949,11 +1945,18 @@ impl Render for NowPlaying {
                                 ListItem::new(("next", index), track.title.clone())
                                     .subtitle(track.artist.clone())
                                     .leading(art(&track.id, image, 36., 8., dark))
-                                    .trailing(crate::dialogs::song_menu_button(
-                                        &model,
-                                        track.clone(),
-                                        SharedString::from(format!("next-menu-{index}")),
-                                    ))
+                                    .trailing(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(duration_label(track.secs(), true))
+                                            .child(crate::dialogs::song_menu_button(
+                                                &model,
+                                                track.clone(),
+                                                SharedString::from(format!("next-menu-{index}")),
+                                            )),
+                                    )
                                     .on_click(move |_, _, cx| {
                                         m.update(cx, |model, cx| model.play_queue_item(index, cx))
                                     }),
@@ -1964,15 +1967,11 @@ impl Render for NowPlaying {
                         } else {
                             next.into_any_element()
                         };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(10.))
-                            .rounded(px(24.))
+                        Card::plain()
                             .bg(s.surface_container)
-                            .p(px(16.))
+                            .radius(px(24.))
+                            .padding(px(16.))
+                            .gap(px(10.))
                             .child(div().type_emphasized(TITLE_MEDIUM).child("A continuación"))
                             .child(body)
                             .into_any_element()
