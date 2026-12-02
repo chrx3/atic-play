@@ -71,6 +71,13 @@ impl Dialogs {
                 .placeholder("Nombre de la lista")
                 .label("Nueva lista")
         });
+        // "Crear y agregar" only works with a name: refresh the dialog while it is typed.
+        cx.subscribe(&text, |_model, _field, event: &TextFieldEvent, cx| {
+            if matches!(event, TextFieldEvent::Changed(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
         let cookies = cx.new(|cx| {
             TextArea::new(cx)
                 .placeholder("Cookie: SID=…; HSID=…")
@@ -698,8 +705,10 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
         let entity = model.clone();
         let field = field.clone();
         let track2 = track.clone();
+        let name_empty = field.read(cx).text().trim().is_empty();
         Button::new("add-create", "Crear y agregar")
             .filled()
+            .disabled(name_empty)
             .on_click(move |_, _, cx| {
                 let title = field.read(cx).text().to_string();
                 let track2 = track2.clone();
@@ -728,20 +737,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
                 .overflow_y_scroll()
                 .child(rows),
         )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .pt(px(6.))
-                .child(
-                    div()
-                        .type_style(LABEL_MEDIUM)
-                        .text_color(s.on_surface_variant)
-                        .child("NUEVA LISTA"),
-                )
-                .child(AnyView::from(field)),
-        )
+        .child(div().pt(px(6.)).child(AnyView::from(field)))
         .action(Button::new("add-close", "Cancelar").on_click(dismiss(model)))
         .action(create)
         .into_any_element()
