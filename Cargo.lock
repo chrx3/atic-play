@@ -2895,8 +2895,8 @@ dependencies = [
 
 [[package]]
 name = "gpui-m3"
-version = "0.2.0"
-source = "git+https://github.com/chrx3/gpui-m3?branch=wip%2Fmigracion-mac#cbb87ef1ee3ae6e1098ec4c0882e08f937e2342e"
+version = "0.2.5"
+source = "git+https://github.com/chrx3/gpui-m3?branch=wip%2Fmigracion-mac#ffdda804e70a09631591e9173be791fc93710f7e"
 dependencies = [
  "gpui",
  "image",
