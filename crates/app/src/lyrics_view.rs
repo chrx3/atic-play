@@ -70,10 +70,12 @@ pub struct Row {
     pub words: Vec<Word>,
 }
 
-/// How fast a line is sung, in characters per second. Spanish pop verses land around 12 to 16;
-/// 14 puts the sweep where the voice is for the middle of them. The estimate is only a window
-/// the sweep must fit in (see [`sing_window`]), not a promise: check fast and slow songs by hand.
-pub const SING_CPS: f32 = 14.;
+/// How fast the voice goes when the lyrics do not say, in syllables per second: Spanish and
+/// English pop verses land around 4 to 5. A song measures its own (see [`SingRate::of`]).
+pub const SYLLABLES_PER_SEC: f32 = 4.5;
+/// The slowest and fastest voice a song may be measured at, in syllables per second: past
+/// these the measure comes from pauses and spoken passages, not from singing.
+const RATE_RANGE: (f32, f32) = (2.5, 6.5);
 /// The shortest a sung window lasts, in seconds: a one-word cry still sweeps instead of flashing.
 pub const SING_MIN: f32 = 1.2;
 /// The longest a sung window lasts, in seconds: past this the line is already lit and the dots
@@ -81,17 +83,123 @@ pub const SING_MIN: f32 = 1.2;
 pub const SING_MAX: f32 = 9.;
 /// After the last word with a real time starts, this much (seconds) is left for singing it.
 pub const WORD_TAIL: f32 = 0.6;
+/// While the next line comes within this many times the estimate, the voice is taken to fill the
+/// time up to it (a breath short of it): an estimate from length alone ends too early for a slow
+/// line and the wave would run ahead of the voice.
+const FILL_UNTIL: f32 = 1.5;
+/// From this many times the estimate on, the gap is a pause and the line ends by the estimate.
+/// Between the two the window moves smoothly from one to the other.
+const FREE_FROM: f32 = 2.5;
 
-/// When the singing of a line that starts at `start` ends: the estimate from its length (or
-/// from its last timed word, whichever is longer), never past `limit` (the pause mark or the
-/// next line). With room to spare the line ends early and breathes before the next one; when
-/// the next line arrives soon the sweep ends right where it starts.
-pub fn sing_window(start: f32, text: &str, last_word: Option<f32>, limit: f32) -> f32 {
-    let mut want = (text.chars().count() as f32 / SING_CPS).clamp(SING_MIN, SING_MAX);
-    if let Some(last) = last_word {
-        want = want.max((last - start).max(0.) + WORD_TAIL);
+/// How fast the voice goes in one song, in syllables per second.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SingRate(f32);
+
+impl Default for SingRate {
+    fn default() -> Self {
+        Self(SYLLABLES_PER_SEC)
     }
+}
+
+impl SingRate {
+    /// How many samples a song needs before its own rate is trusted over the default.
+    const MIN_LINES: usize = 5;
+
+    /// Measures the song from its own lines: the syllables of each line over the time to the next
+    /// one, for the lines that follow each other with no pause mark and no long silence. A
+    /// breath inside that time makes each sample a little slow, so a high percentile is taken
+    /// (the lines with the least pause are the closest to the voice). Too few lines: the default.
+    pub fn of(lines: &[Line]) -> Self {
+        let sung: Vec<usize> = (0..lines.len())
+            .filter(|&index| !lines[index].text.trim().is_empty())
+            .collect();
+        let mut rates: Vec<f32> = sung
+            .windows(2)
+            .filter(|pair| pair[1] == pair[0] + 1)
+            .filter_map(|pair| {
+                let line = &lines[pair[0]];
+                let gap = lines[pair[1]]
+                    .start
+                    .as_secs_f32()
+                    .max(line.start.as_secs_f32())
+                    - line.start.as_secs_f32();
+                (0.4..=4.5)
+                    .contains(&gap)
+                    .then(|| syllables(&line.text) / gap)
+            })
+            .collect();
+        if rates.len() < Self::MIN_LINES {
+            return Self::default();
+        }
+        rates.sort_by(|a, b| a.total_cmp(b));
+        let at = ((rates.len() - 1) as f32 * 0.65).round() as usize;
+        Self(rates[at].clamp(RATE_RANGE.0, RATE_RANGE.1))
+    }
+
+    pub fn syllables_per_sec(self) -> f32 {
+        self.0
+    }
+}
+
+/// How many syllables a text has, counted as groups of vowels in each word (a diphthong is one
+/// beat, as it is sung): "viaje" is two, "retreating" three. Every word with letters counts at
+/// least one; the result is at least one.
+pub fn syllables(text: &str) -> f32 {
+    text.split_whitespace()
+        .map(word_syllables)
+        .sum::<f32>()
+        .max(1.)
+}
+
+/// The syllables of one word (0 when it has no letters at all: a dash, a bracket).
+fn word_syllables(word: &str) -> f32 {
+    let mut groups = 0;
+    let mut in_vowels = false;
+    let mut letters = false;
+    for ch in word.chars() {
+        let vowel = is_vowel(ch);
+        if ch.is_alphabetic() {
+            letters = true;
+        }
+        if vowel && !in_vowels {
+            groups += 1;
+        }
+        in_vowels = vowel;
+    }
+    if !letters {
+        return 0.;
+    }
+    groups.max(1) as f32
+}
+
+fn is_vowel(ch: char) -> bool {
+    matches!(
+        ch.to_lowercase().next().unwrap_or(ch),
+        'a' | 'e' | 'i' | 'o' | 'u' | 'y' | 'á' | 'é' | 'í' | 'ó' | 'ú' | 'ü' | 'à' | 'è' | 'ì' | 'ò'
+            | 'ù' | 'â' | 'ê' | 'î' | 'ô' | 'û' | 'ä' | 'ë' | 'ï' | 'ö'
+    )
+}
+
+/// When the singing of a line that starts at `start` ends. From its length alone the line takes
+/// about `syllables / rate`; but when the next line (`limit`) follows soon the voice is taken to
+/// fill the time up to it, a breath short of it, so a slowly sung line is not lit before it is
+/// sung; with a long pause after it the estimate stands. With real word times (`last_word`)
+/// the last attack stretches the window past the estimate and nothing is guessed. Never past
+/// `limit` (the pause mark or the next line); with no room at all the line is lit at once.
+pub fn sing_window(start: f32, text: &str, last_word: Option<f32>, limit: f32, rate: SingRate) -> f32 {
+    let mut estimate = (syllables(text) / rate.0).clamp(SING_MIN, SING_MAX);
     let room = (limit - start).max(0.);
+    if let Some(last) = last_word {
+        estimate = estimate.max((last - start).max(0.) + WORD_TAIL);
+        return start + estimate.min(room);
+    }
+    if !room.is_finite() {
+        return start + estimate;
+    }
+    let breath = (room * 0.1).clamp(0.08, 0.35);
+    let fill = (room - breath).max(0.);
+    let free = ((room / estimate - FILL_UNTIL) / (FREE_FROM - FILL_UNTIL)).clamp(0., 1.);
+    let want = fill * (1. - free) + estimate * free;
     start + want.min(room)
 }
 
@@ -100,17 +208,18 @@ fn sing_time(text: &str) -> f32 {
     (1.2 + 0.12 * text.chars().count() as f32).min(10.)
 }
 
-/// Splits a line into words and gives each the share of the line's time that its length earns
-/// (the space after it counts, as the breath before the next word). The shares add up to 1.
+/// Splits a line into words and gives each the share of the line's time that its syllables earn
+/// (and a little for the breath before the next word). The shares add up to 1.
 pub fn split_words(text: &str) -> Vec<Word> {
     let ranges = word_ranges(text);
     let count = ranges.len();
     let mut total = 0.;
     let mut weights = Vec::with_capacity(count);
     for (position, range) in ranges.iter().enumerate() {
-        let chars = text[range.clone()].chars().count().max(1) as f32;
+        // A word with no letters (a dash) still takes a little time so no share is empty.
+        let beats = word_syllables(&text[range.clone()]).max(0.5);
         // The last word has no space after it.
-        let weight = chars + if position + 1 < count { 1. } else { 0. };
+        let weight = beats + if position + 1 < count { BREATH_BEATS } else { 0. };
         weights.push(weight);
         total += weight;
     }
@@ -129,6 +238,9 @@ pub fn split_words(text: &str) -> Vec<Word> {
         })
         .collect()
 }
+
+/// The breath between two words, in syllables.
+const BREATH_BEATS: f32 = 0.3;
 
 /// Where the whitespace-separated words of `text` are, in bytes, in order.
 fn word_ranges(text: &str) -> Vec<Range<usize>> {
@@ -317,6 +429,7 @@ pub fn build_rows(lines: &[Line]) -> Vec<Row> {
     let Some(&first) = sung.first() else {
         return Vec::new();
     };
+    let rate = SingRate::of(lines);
     let mut rows = Vec::new();
     let first_start = lines[first].start.as_secs_f32();
     if first_start >= INTRO_MIN {
@@ -342,7 +455,7 @@ pub fn build_rows(lines: &[Line]) -> Vec<Row> {
         // the song. With real word times the last attack stretches the window past the guess.
         let limit = marker.or(next_start).unwrap_or(f32::INFINITY);
         let last_word = line.words.last().map(|word| word.start.as_secs_f32());
-        let sing_end = sing_window(start, &text, last_word, limit);
+        let sing_end = sing_window(start, &text, last_word, limit, rate);
         // With real word times the singing can outlast the guess from the length: the row (and
         // its sweep) stretch together, but never past the pause mark or the next line.
         let end = match marker {
@@ -1269,30 +1382,100 @@ mod tests {
     }
 
     #[test]
+    fn syllables_are_counted_as_groups_of_vowels() {
+        assert_eq!(syllables("viaje"), 2.);
+        assert_eq!(syllables("retreating"), 3.);
+        assert_eq!(syllables("Y si el viaje es largo"), 8.);
+        // Accents and diphthongs: one beat each.
+        assert_eq!(syllables("canción"), 2.);
+        // Nothing sung still counts as one so the line is not empty.
+        assert_eq!(syllables("..."), 1.);
+        assert_eq!(syllables("oh"), 1.);
+    }
+
+    #[test]
+    fn the_song_measures_its_own_rate_and_falls_back_with_little_data() {
+        // Ten lines of 10 syllables, two seconds apart: five syllables a second.
+        let text = "la la la la la la la la la la";
+        let lines: Vec<Line> = (0..10).map(|i| line(i as f32 * 2., text)).collect();
+        let rate = SingRate::of(&lines);
+        assert!((rate.syllables_per_sec() - syllables(text) / 2.).abs() < 0.3, "{rate:?}");
+        // Too few lines to trust: the default.
+        assert_eq!(SingRate::of(&lines[..3]), SingRate::default());
+        // A pause mark between lines is not a sample, and a silent gap is not singing.
+        let spread: Vec<Line> = (0..10).map(|i| line(i as f32 * 30., text)).collect();
+        assert_eq!(SingRate::of(&spread), SingRate::default());
+        // The measure stays inside what a voice can do.
+        let fast: Vec<Line> = (0..10).map(|i| line(i as f32 * 0.5, text)).collect();
+        assert!(SingRate::of(&fast).syllables_per_sec() <= RATE_RANGE.1 + 1e-6);
+    }
+
+    #[test]
     fn the_sung_window_comes_from_the_length_of_the_line() {
-        // 28 characters at 14 a second: two seconds, ending well before the next line.
-        let end = sing_window(10., &"a".repeat(28), None, 20.);
-        assert!((end - 12.).abs() < 1e-6);
+        let rate = SingRate::default();
+        // 9 syllables at 4.5 a second: two seconds, ending well before a far next line.
+        let nine = "la la la la la la la la la";
+        let end = sing_window(10., nine, None, 30., rate);
+        assert!((end - 12.).abs() < 1e-3, "{end}");
         // A very short line still sweeps instead of flashing.
-        assert_eq!(sing_window(10., "oh", None, 20.), 10. + SING_MIN);
+        assert_eq!(sing_window(10., "oh", None, 30., rate), 10. + SING_MIN);
         // A very long line is capped: the dots own the longer silences.
-        assert_eq!(sing_window(10., &"a".repeat(300), None, 60.), 10. + SING_MAX);
-        // When the next line arrives soon the sweep ends right where it starts.
-        assert_eq!(sing_window(10., &"a".repeat(28), None, 11.), 11.);
+        let long = "la ".repeat(100);
+        assert_eq!(sing_window(10., &long, None, 100., rate), 10. + SING_MAX);
         // With no room at all the line is lit at once (two lines at the same time).
-        assert_eq!(sing_window(10., "oh", None, 10.), 10.);
-        // The window never runs past its limit.
-        assert!(sing_window(10., "some longer line to sing", None, 11.) <= 11.);
+        assert_eq!(sing_window(10., "oh", None, 10., rate), 10.);
+        // The last line of the song has no limit.
+        assert!((sing_window(10., nine, None, f32::INFINITY, rate) - 12.).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_line_followed_closely_is_taken_to_fill_the_time_to_the_next() {
+        let rate = SingRate::default();
+        let nine = "la la la la la la la la la"; // nine syllables: estimated two seconds
+        // Sung slowly (the voice takes longer than the estimate) with the next line 3.4 s later:
+        // the wave does not finish after two seconds and run ahead of the voice.
+        let end = sing_window(10., nine, None, 13.4, rate);
+        assert!(end > 12.5 && end < 13.4, "{end}");
+        // Next line soon after: it ends a breath before it.
+        let soon = sing_window(10., nine, None, 12.5, rate);
+        assert!(soon > 12.0 && soon < 12.5, "{soon}");
+        // A long pause after it: the estimate, not the whole silence.
+        let far = sing_window(10., nine, None, 40., rate);
+        assert!((far - 12.).abs() < 1e-3, "{far}");
+    }
+
+    #[test]
+    fn the_window_changes_smoothly_with_the_room_and_never_passes_it() {
+        let rate = SingRate::default();
+        let text = "so retreating all night long now";
+        let estimate = (syllables(text) / rate.syllables_per_sec()).clamp(SING_MIN, SING_MAX);
+        let mut previous = 10.;
+        for tenth in 1..=400 {
+            let limit = 10. + tenth as f32 / 10.;
+            let end = sing_window(10., text, None, limit, rate);
+            assert!(end <= limit + 1e-6, "past the limit at {limit}: {end}");
+            // It fills the time while the next line follows closely and goes back to the
+            // estimate over a pause, with no jump in between.
+            assert!((end - previous).abs() <= 0.2, "jumped {} at {limit}", end - previous);
+            previous = end;
+        }
+        // From a pause on, exactly the estimate.
+        let far = sing_window(10., text, None, 10. + estimate * FREE_FROM + 5., rate);
+        assert!((far - (10. + estimate)).abs() < 1e-4);
     }
 
     #[test]
     fn real_word_times_stretch_the_window_past_the_guess() {
-        // 14 characters guess less than a second, but the voice takes three.
-        let end = sing_window(10., &"a".repeat(14), Some(13.), 20.);
+        let rate = SingRate::default();
+        // Two syllables guess about a second, but the voice takes three.
+        let end = sing_window(10., "go home", Some(13.), 20., rate);
         assert!(end > 11., "{end}");
         assert!((end - (13. + WORD_TAIL)).abs() < 1e-6);
         // ...unless the next line is already there.
-        assert_eq!(sing_window(10., &"a".repeat(14), Some(13.), 12.), 12.);
+        assert_eq!(sing_window(10., "go home", Some(13.), 12., rate), 12.);
+        // Real times are not guessed: a close next line does not stretch them to fill it.
+        let timed = sing_window(10., "go home", Some(10.5), 14., rate);
+        assert!(timed < 12.5, "{timed}");
     }
 
     #[test]
@@ -1335,8 +1518,18 @@ mod tests {
         let plain = split_words("one two three");
         assert_eq!(rows[0].words, plain);
         let sung = rows[0].sing_end - rows[0].start;
-        let want = ("one two three".chars().count() as f32 / SING_CPS).max(SING_MIN);
-        assert!((sung - want).abs() < 1e-4);
+        let want = (syllables("one two three") / SingRate::default().syllables_per_sec()).max(SING_MIN);
+        assert!((sung - want).abs() < 1e-4, "{sung} vs {want}");
+    }
+
+    #[test]
+    fn words_share_the_time_by_syllables_not_by_letters() {
+        // "strength" has many letters and one beat; "banana" three: the long word in letters
+        // does not take the longer time.
+        let words = split_words("strengths banana");
+        let first = words[0].to - words[0].from;
+        let second = words[1].to - words[1].from;
+        assert!(second > first, "{first} vs {second}");
     }
 
     #[test]
