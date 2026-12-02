@@ -216,7 +216,11 @@ pub fn split_chars(text: &str, words: &[Word]) -> Vec<SungChar> {
 /// is dim, and what the front covers melts between the two (smoothstep, so there is no hard
 /// cut and the front moves even between two letters).
 pub fn char_fill(at: f32, progress: f32, edge: f32) -> f32 {
-    let t = ((progress - at) / edge.max(f32::EPSILON) + 1.).clamp(0., 1.);
+    // The front never starts before the line does: a character sung within the first `edge`
+    // melts over `0..at` instead of over a window that began before the line, so at the start
+    // of the line nothing is lit and the first letters fill in from zero, not from half.
+    let edge = edge.min(at).max(f32::EPSILON);
+    let t = ((progress - at) / edge + 1.).clamp(0., 1.);
     t * t * (3. - 2. * t)
 }
 
@@ -1325,6 +1329,17 @@ mod tests {
         assert!(b > a && b - a < 0.5, "{a} {b}");
         // A one-word line ramps as a whole instead of flipping at once.
         assert_eq!(wave_edge("oh"), WAVE_EDGE_CHARS / 2.);
+        // At the very start of a line nothing is lit yet, even the first letters, whose
+        // sung moment falls inside the width of the front.
+        let edge = wave_edge("Hola mundo cruel");
+        for letter in split_chars("Hola mundo cruel", &split_words("Hola mundo cruel")) {
+            assert_eq!(char_fill(letter.at, 0., edge), 0., "letter at {} is lit at 0", letter.at);
+        }
+        // ...and the first one still fills in monotonically up to full at its moment.
+        let at = split_chars("Hola mundo cruel", &split_words("Hola mundo cruel"))[0].at;
+        let (early, later) = (char_fill(at, at * 0.4, edge), char_fill(at, at * 0.8, edge));
+        assert!(early > 0. && early < later && later < 1., "{early} {later}");
+        assert_eq!(char_fill(at, at, edge), 1.);
         assert!(wave_edge(&"a".repeat(40)) < 0.06);
     }
 
