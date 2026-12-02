@@ -9,7 +9,8 @@
         "duration": "PT4M26S",
         "isrc": "GBAYE0000001",
         "explicit": false,
-        "popularity": 0.8
+        "popularity": 0.8,
+        "mediaTags": ["LOSSLESS", "HIRES_LOSSLESS", "DOLBY_ATMOS"]
       },
       "relationships": {
         "artists": { "data": [{ "type": "artists", "id": "a1" }] },

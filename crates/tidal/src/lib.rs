@@ -39,5 +39,7 @@ pub use auth::{
     exchange_code, exchange_code_with, generate_state, generate_verifier, parse_callback_url, redirect_uri,
     refresh_tokens, refresh_tokens_with, wait_for_code, wait_for_code_on,
 };
-pub use client::{PlaylistItems, PlaylistMeta, Progress, TidalClient, API_BASE, parse_iso8601_duration, stage};
+pub use client::{PlaylistItems, PlaylistMeta, Progress, Quality, TidalClient, API_BASE, has_atmos, parse_iso8601_duration,
+    quality_from_tags, stage,
+};
 pub use import::{TrackMeta, import_library, lookup_isrc};

@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 
 use play_import::{ImportError, ImportSource, ImportedLibrary, ImportedPlaylist};
 
-use crate::client::{Progress, TidalClient, stage};
+use crate::client::{Progress, Quality, TidalClient, has_atmos, quality_from_tags, stage};
 
 /// The metadata the ISRC filter returns: enough to complete a track of another source.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,6 +18,19 @@ pub struct TrackMeta {
     pub album: Option<String>,
     pub duration_ms: Option<u64>,
     pub isrc: Option<String>,
+    /// `mediaTags` as Tidal sent them (`HIRES_LOSSLESS`, …); empty when the field is absent.
+    pub media_tags: Vec<String>,
+}
+
+impl TrackMeta {
+    /// Best advertised quality, `None` when Tidal sent no tags.
+    pub fn quality(&self) -> Option<Quality> {
+        quality_from_tags(&self.media_tags)
+    }
+
+    pub fn atmos(&self) -> bool {
+        has_atmos(&self.media_tags)
+    }
 }
 
 /// Everything: liked songs, playlists with items, saved albums and followed artists.
@@ -77,13 +90,14 @@ pub fn lookup_isrc(
     if code.is_empty() {
         return Err(ImportError::Config("el ISRC está vacío".into()));
     }
-    let tracks = client.tracks_by_isrc(&code, country)?;
-    Ok(tracks.into_iter().next().map(|track| TrackMeta {
+    let tracks = client.tracks_with_tags_by_isrc(&code, country)?;
+    Ok(tracks.into_iter().next().map(|(track, media_tags)| TrackMeta {
         title: track.title,
         artists: track.artists,
         album: track.album,
         duration_ms: track.duration_ms,
         isrc: track.isrc,
+        media_tags,
     }))
 }
 
@@ -216,6 +230,9 @@ mod tests {
         assert_eq!(found.album.as_deref(), Some("Parachutes"));
         assert_eq!(found.duration_ms, Some(266_000));
         assert_eq!(found.isrc.as_deref(), Some("GBAYE0000001"));
+        assert_eq!(found.media_tags, ["LOSSLESS", "HIRES_LOSSLESS", "DOLBY_ATMOS"]);
+        assert_eq!(found.quality(), Some(Quality::HiRes));
+        assert!(found.atmos());
         assert!(seen.lock().unwrap()[0].contains("countryCode=CL"));
 
         let missing = lookup_isrc(&client, "UNKNOWN0000000", None).unwrap();

@@ -261,6 +261,16 @@ impl TidalClient {
         isrc: &str,
         country: Option<&str>,
     ) -> Result<Vec<ImportedTrack>, ImportError> {
+        Ok(self.tracks_with_tags_by_isrc(isrc, country)?.into_iter().map(|(track, _)| track).collect())
+    }
+
+    /// Like [`tracks_by_isrc`](Self::tracks_by_isrc), plus each track's `attributes.mediaTags`
+    /// (empty when Tidal omits the field).
+    pub(crate) fn tracks_with_tags_by_isrc(
+        &self,
+        isrc: &str,
+        country: Option<&str>,
+    ) -> Result<Vec<(ImportedTrack, Vec<String>)>, ImportError> {
         let code = normalize_isrc(isrc);
         if code.is_empty() {
             return Err(ImportError::Config("el ISRC está vacío".into()));
@@ -280,7 +290,8 @@ impl TidalClient {
                 continue;
             }
             if let Some(track) = track_of(&page, "tracks", id) {
-                tracks.push(track);
+                let tags = page.find("tracks", id).map(media_tags).unwrap_or_default();
+                tracks.push((track, tags));
             }
         }
         Ok(tracks)
@@ -463,6 +474,50 @@ fn attribute_str(resource: &serde_json::Value, key: &str) -> Option<String> {
     resource.get("attributes").and_then(|attributes| attributes.get(key)).and_then(|value| value.as_str()).map(
         str::to_string,
     )
+}
+
+/// `attributes.mediaTags` of a track or album (`HIRES_LOSSLESS`, …): the audio formats Tidal
+/// says exist for it. Values are kept as sent so unknown ones survive; empty when absent.
+fn media_tags(resource: &serde_json::Value) -> Vec<String> {
+    resource
+        .get("attributes")
+        .and_then(|attributes| attributes.get("mediaTags"))
+        .and_then(|value| value.as_array())
+        .map(|tags| tags.iter().filter_map(|tag| tag.as_str()).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The best quality Tidal advertises for a track, read from its `mediaTags`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Quality {
+    /// Tags present, none of them lossless.
+    Standard,
+    /// CD quality or better (`LOSSLESS`).
+    Lossless,
+    /// 24-bit (`HIRES_LOSSLESS`).
+    HiRes,
+}
+
+/// The best quality among `tags`, or `None` when there are no tags (Tidal redacts or omits
+/// the field, so "unknown" must not read as "standard"). Matching ignores case; unknown tags
+/// are ignored.
+pub fn quality_from_tags(tags: &[String]) -> Option<Quality> {
+    if tags.is_empty() {
+        return None;
+    }
+    let has = |wanted: &str| tags.iter().any(|tag| tag.eq_ignore_ascii_case(wanted));
+    Some(if has("HIRES_LOSSLESS") {
+        Quality::HiRes
+    } else if has("LOSSLESS") {
+        Quality::Lossless
+    } else {
+        Quality::Standard
+    })
+}
+
+/// Whether `tags` announce Dolby Atmos.
+pub fn has_atmos(tags: &[String]) -> bool {
+    tags.iter().any(|tag| tag.eq_ignore_ascii_case("DOLBY_ATMOS"))
 }
 
 /// One track of a walked collection: title, artists, album, length and ISRC come from the
@@ -907,6 +962,17 @@ pub(crate) mod tests {
         assert!(calls[0].contains("filter[isrc]=GBAYE0000001"), "{}", calls[0]);
         assert!(calls[0].contains("countryCode=CL"), "{}", calls[0]);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn quality_comes_from_media_tags() {
+        let tags = |list: &[&str]| list.iter().map(|tag| tag.to_string()).collect::<Vec<_>>();
+        assert_eq!(quality_from_tags(&tags(&["LOSSLESS", "HIRES_LOSSLESS"])), Some(Quality::HiRes));
+        assert_eq!(quality_from_tags(&tags(&["lossless"])), Some(Quality::Lossless));
+        assert_eq!(quality_from_tags(&tags(&["SONY_360RA"])), Some(Quality::Standard));
+        assert_eq!(quality_from_tags(&[]), None);
+        assert!(has_atmos(&tags(&["LOSSLESS", "DOLBY_ATMOS"])));
+        assert!(!has_atmos(&tags(&["LOSSLESS"])));
     }
 
     #[test]
