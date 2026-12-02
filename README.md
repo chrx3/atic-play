@@ -40,7 +40,7 @@ crates y ningún código de otros reproductores.
 | `crates/jellyfin` (`play-jellyfin`) | Proveedor Jellyfin: tu música del servidor, con portadas y letras. |
 | `crates/external` (`play-external`) | Adaptadores externos: programas de terceros que traen música de otros servicios (ver `docs/ADAPTER_QUICKSTART.md`, `docs/EXTERNAL_PROVIDERS.md` y `docs/COMMUNITY_ADAPTERS.md`). |
 | `crates/local` (`play-local`) | Proveedor de la biblioteca local: escanea carpetas, suena desde el disco y puede vigilarlas (`LocalLibrary::watch`, con `notify`) para reescanear solas al cambiar. |
-| `crates/import` (`play-import`) | Importación de tu propia biblioteca de Spotify (API con tu client ID o carpeta de «Download your data»), completado de ISRC con MusicBrainz y proveedor de solo lectura `ImportedProvider` («Importadas»). |
+| `crates/import` (`play-import`) | Importación de tu propia biblioteca de Spotify o Tidal (API con tu client ID o carpeta de «Download your data»), completado de ISRC con MusicBrainz y proveedor de solo lectura `ImportedProvider` («Importadas»). |
 | `crates/scrobble` (`play-scrobble`) | Scrobbling a ListenBrainz y Last.fm (con cola persistente y reintentos), e importación de queridas. |
 | `crates/app` (`atic-play`) | La app GPUI: riel, páginas, cola, letra, panel de medios, ajustes. Hoy usa YouTube Music como único proveedor del `Hub`. |
 
@@ -62,6 +62,11 @@ Además de YouTube Music y tu biblioteca local, Atic Play se conecta a:
   (`imported.json` junto a los ajustes); el audio suena desde tus otras fuentes, emparejado por
   ISRC o metadatos. También lee la carpeta descomprimida de «Download your data», y completa
   los ISRC que falten con MusicBrainz (una petición por segundo).
+- **Tidal (importar, no reproducir)**: desde «Fuentes de música › Tidal», con TU propio
+  client ID (una app en modo desarrollo en developer.tidal.com, con la URI de redirección
+  `http://127.0.0.1:51235/callback`). Importa tus playlists y favoritos; el audio no sale de
+  Tidal: se reproduce desde tu biblioteca o servidores. Comparte la biblioteca «Importadas»
+  con Spotify: importar reemplaza lo que haya.
 
 ## Cuentas de escucha
 

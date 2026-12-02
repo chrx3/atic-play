@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use gpui_m3::{
     SegmentedButtons, Switch, TextArea, TextField, TextFieldEvent, Theme,
     theme::type_scale::{BODY_MEDIUM, BODY_SMALL, LABEL_MEDIUM, TITLE_MEDIUM, TypeScaleExt},
 };
-use play_external::{AuthStep, ConsentRequest};
+use play_external::{AuthStep, ConsentRequest, SandboxMode, sandbox_available};
 use play_local::{LibraryWatcher, LocalLibrary, ScanPhase, ScanReport, WatchEvent};
 use play_provider::{Prefs, ProviderError, Quality};
 use play_subsonic::{ServerInfo, SubsonicProvider};
@@ -36,7 +37,7 @@ use crate::model::Model;
 use crate::providers::{self, Built, IMPORTED_ID, IMPORTED_NAME, YTM_ID};
 use crate::settings;
 use crate::sources::{
-    self, AuthKind, ExternalSettings, ExternalSummary, FormErrors, GainChoice, JellyfinForm,
+    self, AuthKind, ExternalSettings, ExternalSummary, FormErrors, GainChoice, ImportBusy, JellyfinForm,
     KIND_EXTERNAL, KIND_IMPORTED, KIND_JELLYFIN, KIND_LOCAL, KIND_SUBSONIC, LocalSettings, SourceConfig, SourceRow,
     SourceSettings, SourceStatus, SubsonicForm,
 };
@@ -50,62 +51,40 @@ const WATCH_POLL: Duration = Duration::from_millis(500);
 /// The name the first folder gives to the local library.
 const LOCAL_NAME: &str = "Biblioteca local";
 
-/// How often the sheet picks up the progress of the Spotify import.
+/// How often the sheet picks up the progress of an own-library import.
 const IMPORT_POLL: Duration = Duration::from_millis(300);
 
 /// The loopback port the Spotify login listens on. Fixed, so the URI the user registers in their
 /// dashboard app is always the same: `http://127.0.0.1:51234/callback`.
 pub const SPOTIFY_PORT: u16 = 51234;
 
-/// What the Spotify import is doing, for the "Importar" section.
-#[derive(Clone, Debug)]
-pub enum SpotifyBusy {
-    /// Waiting for the browser redirect; the url is in `SpotifyUi::auth_url`.
-    Connecting,
-    /// Downloading the library (`done` of `total` playlists, when known).
-    Importing { done: usize, total: usize },
-    /// Completing ISRCs with MusicBrainz (`done` of `total` songs).
-    Enriching { done: usize, total: usize },
-}
+/// The loopback port the Tidal login listens on. Fixed, so the URI the user registers in their
+/// developer app is always the same: `http://127.0.0.1:51235/callback`. When the portal does
+/// not accept it, the sheet offers pasting the redirect address instead.
+pub const TIDAL_PORT: u16 = 51235;
 
-/// Progress messages of the import thread, picked up by the sheet.
-enum SpotifyMessage {
+/// Progress messages of an own-library import thread, picked up by the sheet.
+enum ImportMessage {
     /// The login url the user has to open.
     AuthUrl(String),
     /// How far the download or the enrichment got.
-    Progress(SpotifyBusy),
+    Progress(ImportBusy),
     /// The import finished: the summary sentence for the sheet.
     Done(String),
     /// The import failed or was cancelled: words for the sheet.
     Failed(String),
 }
 
-impl SpotifyBusy {
-    fn progress_text(&self) -> String {
-        match self {
-            SpotifyBusy::Connecting => "Esperando tu autorización en el navegador…".to_string(),
-            SpotifyBusy::Importing { done, total } if *total > 0 => {
-                format!("Copiando playlists {done} de {total}…")
-            }
-            SpotifyBusy::Importing { .. } => "Copiando tu biblioteca…".to_string(),
-            SpotifyBusy::Enriching { done, total } if *total > 0 => {
-                format!("Completando ISRC {done} de {total}…")
-            }
-            SpotifyBusy::Enriching { .. } => "Completando ISRC…".to_string(),
-        }
-    }
-}
-
-/// The state of the Spotify import. Secrets never land here: the client id and the tokens travel
-/// from the field to the keyring inside the background thread.
+/// The state of one own-library import (Spotify or Tidal). Secrets never land here: the client
+/// id and the tokens travel from the field to the keyring inside the background thread.
 #[derive(Clone, Debug, Default)]
-pub struct SpotifyUi {
+pub struct ImportUi {
     /// The keyring holds a login.
     pub connected: bool,
     /// Whether the next import also completes ISRCs with MusicBrainz.
     pub enrich: bool,
     /// A connect or import thread is running.
-    pub busy: Option<SpotifyBusy>,
+    pub busy: Option<ImportBusy>,
     /// The browser url of the current login, to show and to open on demand.
     pub auth_url: Option<String>,
     /// What the last import brought.
@@ -118,6 +97,41 @@ pub struct SpotifyUi {
     pub cancel: Option<Arc<AtomicBool>>,
     /// Which job the busy state belongs to: a thread that answers late never clears a newer job.
     pub job: u64,
+    /// Tidal only: the `state` of the running login, to check a pasted redirect address.
+    pub pending_state: Option<String>,
+    /// Tidal only: a pasted redirect address for the login thread to use without the listener.
+    pub pasted: Option<Arc<Mutex<Option<String>>>>,
+}
+
+/// Which own-library import a shared helper works for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImportService {
+    Spotify,
+    Tidal,
+}
+
+impl ImportService {
+    /// The keyring key of the service.
+    fn secret_key(self) -> &'static str {
+        match self {
+            ImportService::Spotify => "spotify",
+            ImportService::Tidal => "tidal",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ImportService::Spotify => "Spotify",
+            ImportService::Tidal => "Tidal",
+        }
+    }
+
+    fn ui(self, sources: &mut SourcesState) -> &mut ImportUi {
+        match self {
+            ImportService::Spotify => &mut sources.spotify,
+            ImportService::Tidal => &mut sources.tidal,
+        }
+    }
 }
 
 /// Which page of the sheet is up.
@@ -213,9 +227,15 @@ pub struct SourcesState {
     /// What the last import brought, as a sentence. `None` until something is imported.
     pub imported_summary: Option<String>,
     /// The Spotify import: login, download and enrichment.
-    pub spotify: SpotifyUi,
+    pub spotify: ImportUi,
+    /// The Tidal import: login, download and enrichment, into the same "Importadas" provider.
+    pub tidal: ImportUi,
     /// The user's own Spotify client id, typed here and saved to the keyring by the import thread.
     pub client_id: Entity<TextField>,
+    /// The user's own Tidal client id, typed here and saved to the keyring by the import thread.
+    pub tidal_client_id: Entity<TextField>,
+    /// A Tidal redirect address pasted by hand, when the loopback listener misses the browser.
+    pub tidal_paste: Entity<TextField>,
     /// What each provider said the last time it was asked (on a background thread).
     pub status: HashMap<String, SourceStatus>,
     pub scans: HashMap<String, ScanState>,
@@ -243,6 +263,14 @@ pub struct SourcesState {
     pub consent_busy: bool,
     /// The adapter whose guided login is open.
     pub external_auth: Option<ExternalAuth>,
+    /// Installing an adapter folder: the thread is copying and validating it.
+    pub installing: bool,
+    /// Why installing the adapter folder failed, in words for the user.
+    pub install_error: Option<String>,
+    /// The adapter armed for uninstalling (first click asks, the second removes it).
+    pub uninstalling: Option<String>,
+    /// Whether the user turned the macOS Seatbelt sandbox of the adapters off.
+    pub sandbox_off: bool,
     /// The value typed for the guided login field (cleared when the dialog closes).
     pub auth_secret: Entity<TextField>,
     pub auth_plain: Entity<TextField>,
@@ -291,8 +319,13 @@ impl SourcesState {
             built: HashMap::new(),
             imported: None,
             imported_summary: None,
-            spotify: SpotifyUi::default(),
+            spotify: ImportUi::default(),
+            tidal: ImportUi::default(),
             client_id: cx.new(|cx| TextField::new(cx).label("Client ID").placeholder("Tu client ID de Spotify")),
+            tidal_client_id: cx.new(|cx| TextField::new(cx).label("Client ID").placeholder("Tu client ID de Tidal")),
+            tidal_paste: cx.new(|cx| {
+                TextField::new(cx).label("Dirección de redirección").placeholder("Pega aquí la dirección final")
+            }),
             status: HashMap::new(),
             scans: HashMap::new(),
             reports: HashMap::new(),
@@ -307,6 +340,10 @@ impl SourcesState {
             consent_ack: false,
             consent_busy: false,
             external_auth: None,
+            installing: false,
+            install_error: None,
+            uninstalling: None,
+            sandbox_off: settings::sandbox_off(),
             auth_secret: cx.new(|cx| TextField::new(cx).label("Valor").placeholder("Escríbelo aquí").secret(true)),
             auth_plain: cx.new(|cx| TextField::new(cx).label("Valor").placeholder("Escríbelo aquí")),
             logs: None,
@@ -446,10 +483,10 @@ fn spotify_login_job(
     client_id: &str,
     enrich: bool,
     cancel: &AtomicBool,
-    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
 ) {
     let failed = |error: play_import::ImportError| {
-        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+        let _ = sender.send(ImportMessage::Failed(error.to_string()));
     };
     let verifier = match play_import::generate_verifier() {
         Ok(verifier) => verifier,
@@ -468,12 +505,12 @@ fn spotify_login_job(
         Ok(url) => url,
         Err(error) => return failed(error),
     };
-    let _ = sender.send(SpotifyMessage::AuthUrl(url));
+    let _ = sender.send(ImportMessage::AuthUrl(url));
     let code = match play_import::wait_for_code(SPOTIFY_PORT, &state, play_import::DEFAULT_TIMEOUT, cancel) {
         Ok(code) => code,
         Err(error) => {
             if error == play_import::ImportError::Timeout {
-                let _ = sender.send(SpotifyMessage::Failed(format!(
+                let _ = sender.send(ImportMessage::Failed(format!(
                     "{error}; pulsa «Conectar con Spotify» de nuevo"
                 )));
             } else {
@@ -494,7 +531,7 @@ fn spotify_login_job(
     };
     if let Err(err) = play_account::save_provider_secret("spotify", &secret.encode()) {
         log::warn!("spotify: the secret could not be saved ({err:#})");
-        let _ = sender.send(SpotifyMessage::Failed("No se pudo guardar la sesión en el llavero".to_string()));
+        let _ = sender.send(ImportMessage::Failed("No se pudo guardar la sesión en el llavero".to_string()));
         return;
     }
     spotify_download_job(&secret, enrich, cancel, sender);
@@ -504,17 +541,17 @@ fn spotify_login_job(
 fn spotify_reimport_job(
     enrich: bool,
     cancel: &AtomicBool,
-    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
 ) {
     let raw = match play_account::load_provider_secret("spotify") {
         Ok(Some(secret)) => secret.expose().to_string(),
         _ => {
-            let _ = sender.send(SpotifyMessage::Failed("Falta iniciar sesión con Spotify".to_string()));
+            let _ = sender.send(ImportMessage::Failed("Falta iniciar sesión con Spotify".to_string()));
             return;
         }
     };
     let Some(secret) = listen::SpotifySecret::decode(&raw) else {
-        let _ = sender.send(SpotifyMessage::Failed("La sesión guardada no sirve; conecta de nuevo".to_string()));
+        let _ = sender.send(ImportMessage::Failed("La sesión guardada no sirve; conecta de nuevo".to_string()));
         return;
     };
     spotify_download_job(&secret, enrich, cancel, sender);
@@ -525,10 +562,10 @@ fn spotify_download_job(
     secret: &listen::SpotifySecret,
     enrich: bool,
     cancel: &AtomicBool,
-    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
 ) {
     let failed = |error: play_import::ImportError| {
-        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+        let _ = sender.send(ImportMessage::Failed(error.to_string()));
     };
     let mut secret = secret.clone();
     let tokens = play_import::Tokens::new(
@@ -554,17 +591,176 @@ fn spotify_download_job(
     let client = play_import::SpotifyClient::new(&secret.access_token);
     let progress = |progress: play_import::Progress| {
         let busy = if progress.stage == play_import::spotify::stage::ITEMS {
-            SpotifyBusy::Importing { done: progress.done, total: progress.total.unwrap_or(0) }
+            ImportBusy::Importing { done: progress.done, total: progress.total.unwrap_or(0) }
         } else {
-            SpotifyBusy::Importing { done: 0, total: 0 }
+            ImportBusy::Importing { done: 0, total: 0 }
         };
-        let _ = sender.send(SpotifyMessage::Progress(busy));
+        let _ = sender.send(ImportMessage::Progress(busy));
     };
     let mut library = match client.import(cancel, &progress) {
         Ok(library) => library,
         Err(error) => return failed(error),
     };
-    finish_spotify_library(&mut library, enrich, cancel, sender);
+    finish_job(&mut library, enrich, cancel, sender);
+}
+
+/// The login and the download of Tidal, on a background thread: waits for the browser redirect
+/// (or a pasted address), trades the code for tokens, saves the login to the keyring and
+/// downloads the library. Secrets travel from the field to the keyring inside this thread and
+/// never reach a log or an error.
+fn tidal_login_job(
+    client_id: &str,
+    state: &str,
+    verifier: &str,
+    enrich: bool,
+    cancel: &AtomicBool,
+    pasted: &Arc<Mutex<Option<String>>>,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
+) {
+    let failed = |error: play_import::ImportError| {
+        let _ = sender.send(ImportMessage::Failed(error.to_string()));
+    };
+    let url = match play_tidal::authorize_url(client_id, TIDAL_PORT, state, &play_tidal::challenge_s256(verifier)) {
+        Ok(url) => url,
+        Err(error) => return failed(error),
+    };
+    let _ = sender.send(ImportMessage::AuthUrl(url));
+    let code = match wait_for_tidal_code(state, cancel, pasted) {
+        Ok(code) => code,
+        Err(error) => {
+            if error == play_import::ImportError::Timeout {
+                let _ = sender.send(ImportMessage::Failed(format!(
+                    "{error}; pulsa «Conectar con Tidal» de nuevo"
+                )));
+            } else {
+                failed(error);
+            }
+            return;
+        }
+    };
+    let tokens = match play_tidal::exchange_code(client_id, &code, verifier, TIDAL_PORT) {
+        Ok(tokens) => tokens,
+        Err(error) => return failed(error),
+    };
+    let secret = listen::TidalSecret {
+        client_id: client_id.to_string(),
+        access_token: tokens.access_token().to_string(),
+        refresh_token: tokens.refresh_token().unwrap_or_default().to_string(),
+        expires_at: unix_secs(tokens.expires_at),
+    };
+    if let Err(err) = play_account::save_provider_secret("tidal", &secret.encode()) {
+        log::warn!("tidal: the secret could not be saved ({err:#})");
+        let _ = sender.send(ImportMessage::Failed("No se pudo guardar la sesión en el llavero".to_string()));
+        return;
+    }
+    tidal_download_job(&secret, enrich, cancel, sender);
+}
+
+/// Waits for the Tidal authorization code: the loopback listener when it binds, a pasted address
+/// otherwise (the port may be busy or the browser may run elsewhere). Bounded by the same
+/// timeout and the same cancellation either way; a code pasted at the last moment still counts.
+fn wait_for_tidal_code(
+    state: &str,
+    cancel: &AtomicBool,
+    pasted: &Arc<Mutex<Option<String>>>,
+) -> Result<String, play_import::ImportError> {
+    let take_pasted = || pasted.lock().ok().and_then(|mut slot| slot.take());
+    let listener = std::net::TcpListener::bind(format!("127.0.0.1:{TIDAL_PORT}")).ok();
+    match listener {
+        Some(listener) => match play_tidal::wait_for_code_on(&listener, state, play_tidal::DEFAULT_TIMEOUT, cancel) {
+            Ok(code) => Ok(code),
+            Err(error) => take_pasted().map(Ok).unwrap_or(Err(error)),
+        },
+        None => paste_wait_loop(cancel, pasted),
+    }
+}
+
+/// Waits for a pasted redirect address when the loopback listener could not bind. Same timeout
+/// and same cancellation as the listener; never blocks the window.
+fn paste_wait_loop(
+    cancel: &AtomicBool,
+    pasted: &Arc<Mutex<Option<String>>>,
+) -> Result<String, play_import::ImportError> {
+    let deadline = std::time::Instant::now() + play_tidal::DEFAULT_TIMEOUT;
+    loop {
+        if let Some(code) = pasted.lock().ok().and_then(|mut slot| slot.take()) {
+            return Ok(code);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(play_import::ImportError::Cancelled);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(play_import::ImportError::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Imports again with the Tidal login that is saved, refreshing the token when it ran dry.
+fn tidal_reimport_job(
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
+) {
+    let raw = match play_account::load_provider_secret("tidal") {
+        Ok(Some(secret)) => secret.expose().to_string(),
+        _ => {
+            let _ = sender.send(ImportMessage::Failed("Falta iniciar sesión con Tidal".to_string()));
+            return;
+        }
+    };
+    let Some(secret) = listen::TidalSecret::decode(&raw) else {
+        let _ = sender.send(ImportMessage::Failed("La sesión guardada no sirve; conecta de nuevo".to_string()));
+        return;
+    };
+    tidal_download_job(&secret, enrich, cancel, sender);
+}
+
+/// Downloads the Tidal library with the login, refreshing the token when it ran dry, then saves it.
+fn tidal_download_job(
+    secret: &listen::TidalSecret,
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
+) {
+    let failed = |error: play_import::ImportError| {
+        let _ = sender.send(ImportMessage::Failed(error.to_string()));
+    };
+    let mut secret = secret.clone();
+    let tokens = play_import::Tokens::new(
+        secret.access_token.clone(),
+        (!secret.refresh_token.trim().is_empty()).then(|| secret.refresh_token.clone()),
+        system_time(secret.expires_at),
+    );
+    if tokens.needs_refresh() {
+        match play_tidal::refresh_tokens(&secret.client_id, &secret.refresh_token) {
+            Ok(fresh) => {
+                secret.access_token = fresh.access_token().to_string();
+                if let Some(rotated) = fresh.refresh_token() {
+                    secret.refresh_token = rotated.to_string();
+                }
+                secret.expires_at = unix_secs(fresh.expires_at);
+                if let Err(err) = play_account::save_provider_secret("tidal", &secret.encode()) {
+                    log::warn!("tidal: the refreshed secret could not be saved ({err:#})");
+                }
+            }
+            Err(error) => return failed(error),
+        }
+    }
+    let client = play_tidal::TidalClient::new(&secret.access_token);
+    let progress = |progress: play_tidal::Progress| {
+        let busy = if progress.stage == play_tidal::client::stage::ITEMS {
+            ImportBusy::Importing { done: progress.done, total: progress.total.unwrap_or(0) }
+        } else {
+            ImportBusy::Importing { done: 0, total: 0 }
+        };
+        let _ = sender.send(ImportMessage::Progress(busy));
+    };
+    let mut library = match play_tidal::import_library(&client, &progress, cancel) {
+        Ok(library) => library,
+        Err(error) => return failed(error),
+    };
+    finish_job(&mut library, enrich, cancel, sender);
 }
 
 /// Imports the unzipped "Download your data" package of Spotify. The caller unzipped first: the
@@ -573,65 +769,91 @@ fn spotify_folder_job(
     dir: &std::path::Path,
     enrich: bool,
     cancel: &AtomicBool,
-    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
 ) {
     match play_import::takeout::import_dir(dir) {
-        Ok(mut library) => finish_spotify_library(&mut library, enrich, cancel, sender),
+        Ok(mut library) => finish_job(&mut library, enrich, cancel, sender),
         Err(error) => {
-            let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+            let _ = sender.send(ImportMessage::Failed(error.to_string()));
         }
     }
 }
 
-/// Completes the ISRCs the saved library still misses, on a background thread.
-fn spotify_enrich_job(cancel: &AtomicBool, sender: &std::sync::mpsc::Sender<SpotifyMessage>) {
+/// Runs the shared enrichment and save, answering `Done` or `Failed` for the sheet.
+fn finish_job(
+    library: &mut play_import::ImportedLibrary,
+    enrich: bool,
+    cancel: &AtomicBool,
+    sender: &std::sync::mpsc::Sender<ImportMessage>,
+) {
+    let report = |done: usize, total: usize| {
+        let _ = sender.send(ImportMessage::Progress(ImportBusy::Enriching { done, total }));
+    };
+    match finish_imported_library(library, enrich, cancel, &report) {
+        Ok(summary) => {
+            let _ = sender.send(ImportMessage::Done(summary));
+        }
+        Err(message) => {
+            let _ = sender.send(ImportMessage::Failed(message));
+        }
+    }
+}
+
+/// Completes the ISRCs the saved library still misses, on a background thread. Both services
+/// share the file, so this works for either of them.
+fn enrich_job(cancel: &AtomicBool, sender: &std::sync::mpsc::Sender<ImportMessage>) {
+    let report = |done: usize, total: usize| {
+        let _ = sender.send(ImportMessage::Progress(ImportBusy::Enriching { done, total }));
+    };
     let dir = settings::scrobble_dir();
     let mut library = match play_import::load(&dir) {
         Ok(library) => library,
         Err(error) => {
-            let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
+            let _ = sender.send(ImportMessage::Failed(error.to_string()));
             return;
         }
     };
-    if let Err(message) = enrich_with_musicbrainz(&mut library, cancel, sender) {
-        let _ = sender.send(SpotifyMessage::Failed(message));
+    if let Err(message) = enrich_missing_isrc(&mut library, cancel, &report) {
+        let _ = sender.send(ImportMessage::Failed(message));
         return;
     }
-    if let Err(error) = play_import::save(&dir, &library) {
-        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
-        return;
+    match store_imported(&library) {
+        Ok(summary) => {
+            let _ = sender.send(ImportMessage::Done(summary));
+        }
+        Err(message) => {
+            let _ = sender.send(ImportMessage::Failed(message));
+        }
     }
-    let (playlists, tracks, without_isrc, metadata_only) = listen::summarize_library(&library);
-    let _ = sender.send(SpotifyMessage::Done(listen::import_summary(playlists, tracks, without_isrc, metadata_only)));
 }
 
-/// Saves the library and answers the summary sentence for the sheet.
-fn finish_spotify_library(
+/// Enriches the library when asked and saves it, answering the summary sentence for the sheet.
+/// Shared by the Spotify and Tidal downloads: both write the same "Importadas" file.
+fn finish_imported_library(
     library: &mut play_import::ImportedLibrary,
     enrich: bool,
     cancel: &AtomicBool,
-    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
-) {
-    if enrich
-        && let Err(message) = enrich_with_musicbrainz(library, cancel, sender)
-    {
-        let _ = sender.send(SpotifyMessage::Failed(message));
-        return;
+    report: &dyn Fn(usize, usize),
+) -> Result<String, String> {
+    if enrich {
+        enrich_missing_isrc(library, cancel, report)?;
     }
-    if let Err(error) = play_import::save(&settings::scrobble_dir(), library) {
-        let _ = sender.send(SpotifyMessage::Failed(error.to_string()));
-        return;
-    }
+    store_imported(library)
+}
+
+/// Saves the library and answers the summary sentence for the sheet.
+fn store_imported(library: &play_import::ImportedLibrary) -> Result<String, String> {
+    play_import::save(&settings::scrobble_dir(), library).map_err(|error| error.to_string())?;
     let (playlists, tracks, without_isrc, metadata_only) = listen::summarize_library(library);
-    let _ = sender.send(SpotifyMessage::Done(listen::import_summary(playlists, tracks, without_isrc, metadata_only)));
+    Ok(listen::import_summary(playlists, tracks, without_isrc, metadata_only))
 }
 
 /// Completes the ISRCs of the songs that miss one, with MusicBrainz, at most one request per
-/// second. Best effort per song; cancelling stops the walk.
-fn enrich_with_musicbrainz(
+/// second. Best effort per song; cancelling stops the walk. `report` gets `(done, total)`.
+fn enrich_missing_isrc(
     library: &mut play_import::ImportedLibrary,
     cancel: &AtomicBool,
-    sender: &std::sync::mpsc::Sender<SpotifyMessage>,
+    report: &dyn Fn(usize, usize),
 ) -> Result<(), String> {
     fn missing(track: &play_import::ImportedTrack) -> bool {
         track.isrc.as_deref().is_none_or(|isrc| isrc.trim().is_empty())
@@ -651,7 +873,7 @@ fn enrich_with_musicbrainz(
         if missing(track) {
             *track = client.complete_track(track);
             done += 1;
-            let _ = sender.send(SpotifyMessage::Progress(SpotifyBusy::Enriching { done, total }));
+            report(done, total);
         }
         Ok(())
     };
@@ -666,10 +888,22 @@ fn enrich_with_musicbrainz(
     Ok(())
 }
 
+/// How the adapter would run right now, for the consent dialog: confined or not.
+fn sandbox_consent_text() -> String {
+    if !sandbox_available() {
+        return "no disponible en este sistema".to_string();
+    }
+    match providers::external_host().sandbox_mode() {
+        SandboxMode::Auto => {
+            "activado (restringido: sin red salvo los hosts declarados, sin tu llavero ni tus archivos, solo escribe en su carpeta de datos)".to_string()
+        }
+        SandboxMode::Off => "desactivado: el adaptador podrá leer tus archivos".to_string(),
+    }
+}
+
 /// What a failed external-adapter call says, in words that say what to do. It never carries
 /// technical details (paths, hashes, urls).
-pub fn external_error_text(error: &play_external::ExternalError) -> String {
-    match error {
+pub fn external_error_text(error: &play_external::ExternalError) -> String {    match error {
         play_external::ExternalError::ConsentRequired => {
             "Falta aprobar este adaptador antes de usarlo.".to_string()
         }
@@ -724,7 +958,9 @@ impl Model {
         self.sources.screen = Screen::List;
         self.sources.removing = None;
         self.sources.spotify.confirm_disconnect = false;
+        self.sources.tidal.confirm_disconnect = false;
         self.refresh_spotify(cx);
+        self.refresh_tidal(cx);
         self.refresh_source_status(cx);
         self.refresh_external(cx);
         cx.notify();
@@ -738,8 +974,11 @@ impl Model {
         self.sources.consent_ack = false;
         self.sources.external_auth = None;
         self.sources.logs = None;
+        self.sources.install_error = None;
+        self.sources.uninstalling = None;
         // The dialog may close mid-import: the work stops cleanly instead of running unseen.
         self.cancel_spotify();
+        self.cancel_tidal();
         self.clear_form(cx);
         cx.notify();
     }
@@ -1008,23 +1247,31 @@ impl Model {
     pub fn load_imported(&mut self, cx: &mut Context<Self>) {
         let dir = settings::scrobble_dir();
         cx.spawn(async move |this, cx| {
-            let (provider, summary, connected) = cx
+            let (provider, summary, spotify, tidal) = cx
                 .background_spawn(async move {
                     let provider = providers::build_imported(&dir);
                     let summary = imported_summary_of(&provider);
-                    let connected = play_account::load_provider_secret("spotify")
+                    let spotify = play_account::load_provider_secret("spotify")
                         .ok()
                         .flatten()
                         .and_then(|secret| listen::SpotifySecret::decode(secret.expose()))
                         .is_some();
-                    (provider, summary, connected)
+                    let tidal = play_account::load_provider_secret("tidal")
+                        .ok()
+                        .flatten()
+                        .and_then(|secret| listen::TidalSecret::decode(secret.expose()))
+                        .is_some();
+                    (provider, summary, spotify, tidal)
                 })
                 .await;
             this.update(cx, |model, cx| {
                 model.sources.imported = Some(provider);
                 model.sources.imported_summary = summary;
                 if model.sources.spotify.busy.is_none() {
-                    model.sources.spotify.connected = connected;
+                    model.sources.spotify.connected = spotify;
+                }
+                if model.sources.tidal.busy.is_none() {
+                    model.sources.tidal.connected = tidal;
                 }
                 model.rebuild_hub(cx);
                 model.refresh_source_status(cx);
@@ -1035,29 +1282,46 @@ impl Model {
         .detach();
     }
 
-    /// Asks the keyring whether a Spotify login is saved. Called when the sheet opens, away from
-    /// the window; the import threads set the flag themselves when they finish.
-    pub fn refresh_spotify(&mut self, cx: &mut Context<Self>) {
+    /// Asks the keyring whether an own-library login is saved. Called when the sheet opens, away
+    /// from the window; the import threads set the flag themselves when they finish.
+    fn refresh_import(&mut self, service: ImportService, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let connected = cx
                 .background_spawn(async move {
-                    play_account::load_provider_secret("spotify")
+                    let raw = play_account::load_provider_secret(service.secret_key())
                         .ok()
                         .flatten()
-                        .and_then(|secret| listen::SpotifySecret::decode(secret.expose()))
-                        .is_some()
+                        .map(|secret| secret.expose().to_string());
+                    match (service, raw) {
+                        (ImportService::Spotify, Some(raw)) => listen::SpotifySecret::decode(&raw).is_some(),
+                        (ImportService::Tidal, Some(raw)) => listen::TidalSecret::decode(&raw).is_some(),
+                        _ => false,
+                    }
                 })
                 .await;
             this.update(cx, |model, cx| {
                 // A running thread owns the flag while it works.
-                if model.sources.spotify.busy.is_none() {
-                    model.sources.spotify.connected = connected;
+                let ui = service.ui(&mut model.sources);
+                if ui.busy.is_none() {
+                    ui.connected = connected;
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Asks the keyring whether a Spotify login is saved. Called when the sheet opens, away from
+    /// the window; the import threads set the flag themselves when they finish.
+    pub fn refresh_spotify(&mut self, cx: &mut Context<Self>) {
+        self.refresh_import(ImportService::Spotify, cx);
+    }
+
+    /// Asks the keyring whether a Tidal login is saved. Called when the sheet opens, away from
+    /// the window; the import threads set the flag themselves when they finish.
+    pub fn refresh_tidal(&mut self, cx: &mut Context<Self>) {
+        self.refresh_import(ImportService::Tidal, cx);
     }
 
     // ------------------------------------------------------------ spotify import
@@ -1081,7 +1345,7 @@ impl Model {
         self.sources.spotify.auth_url = None;
         self.sources.spotify.summary = None;
         self.sources.spotify.confirm_disconnect = false;
-        self.sources.spotify.busy = Some(SpotifyBusy::Connecting);
+        self.sources.spotify.busy = Some(ImportBusy::Connecting);
         let cancel = Arc::new(AtomicBool::new(false));
         self.sources.spotify.cancel = Some(cancel.clone());
         let enrich = self.sources.spotify.enrich;
@@ -1092,7 +1356,7 @@ impl Model {
             .ok();
         self.sources.spotify.job += 1;
         let job = self.sources.spotify.job;
-        self.poll_spotify(messages, job, cx);
+        self.poll_import(ImportService::Spotify, messages, job, cx);
         cx.notify();
     }
 
@@ -1104,7 +1368,7 @@ impl Model {
         self.sources.spotify.error = None;
         self.sources.spotify.summary = None;
         self.sources.spotify.confirm_disconnect = false;
-        self.sources.spotify.busy = Some(SpotifyBusy::Importing { done: 0, total: 0 });
+        self.sources.spotify.busy = Some(ImportBusy::Importing { done: 0, total: 0 });
         let cancel = Arc::new(AtomicBool::new(false));
         self.sources.spotify.cancel = Some(cancel.clone());
         let enrich = self.sources.spotify.enrich;
@@ -1115,8 +1379,103 @@ impl Model {
             .ok();
         self.sources.spotify.job += 1;
         let job = self.sources.spotify.job;
-        self.poll_spotify(messages, job, cx);
+        self.poll_import(ImportService::Spotify, messages, job, cx);
         cx.notify();
+    }
+
+    /// Starts the Tidal login: the sheet shows the link, and the browser opens only when the
+    /// user asks for it. Everything (redirect, tokens, download) runs on a background thread.
+    /// When the loopback listener misses the redirect, a pasted address counts instead.
+    pub fn start_tidal_connect(&mut self, cx: &mut Context<Self>) {
+        if self.sources.tidal.busy.is_some() {
+            return;
+        }
+        let typed = self.sources.tidal_client_id.read(cx).text().to_string();
+        let client_id = match listen::validate_tidal_client_id(&typed) {
+            Ok(id) => id,
+            Err(message) => {
+                self.sources.tidal.error = Some(message.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let (verifier, state) = match (play_tidal::generate_verifier(), play_tidal::generate_state()) {
+            (Ok(verifier), Ok(state)) => (verifier, state),
+            _ => {
+                self.sources.tidal.error = Some("No se pudo iniciar la conexión".to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.sources.tidal.error = None;
+        self.sources.tidal.auth_url = None;
+        self.sources.tidal.summary = None;
+        self.sources.tidal.confirm_disconnect = false;
+        self.sources.tidal.pending_state = Some(state.clone());
+        self.sources.tidal.busy = Some(ImportBusy::Connecting);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sources.tidal.cancel = Some(cancel.clone());
+        let pasted = Arc::new(Mutex::new(None));
+        self.sources.tidal.pasted = Some(pasted.clone());
+        self.sources.tidal_paste.update(cx, |field, cx| field.set_text("", cx));
+        let enrich = self.sources.tidal.enrich;
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("tidal-connect".to_string())
+            .spawn(move || tidal_login_job(&client_id, &state, &verifier, enrich, &cancel, &pasted, &sender))
+            .ok();
+        self.sources.tidal.job += 1;
+        let job = self.sources.tidal.job;
+        self.poll_import(ImportService::Tidal, messages, job, cx);
+        cx.notify();
+    }
+
+    /// Imports again with the Tidal login that is saved, without asking the browser.
+    pub fn import_tidal_again(&mut self, cx: &mut Context<Self>) {
+        if self.sources.tidal.busy.is_some() {
+            return;
+        }
+        self.sources.tidal.error = None;
+        self.sources.tidal.summary = None;
+        self.sources.tidal.confirm_disconnect = false;
+        self.sources.tidal.busy = Some(ImportBusy::Importing { done: 0, total: 0 });
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sources.tidal.cancel = Some(cancel.clone());
+        let enrich = self.sources.tidal.enrich;
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("tidal-import".to_string())
+            .spawn(move || tidal_reimport_job(enrich, &cancel, &sender))
+            .ok();
+        self.sources.tidal.job += 1;
+        let job = self.sources.tidal.job;
+        self.poll_import(ImportService::Tidal, messages, job, cx);
+        cx.notify();
+    }
+
+    /// Uses the redirect address the user pasted for the running Tidal login: a bad address
+    /// answers right away in the sheet, a good one goes to the waiting thread.
+    pub fn use_pasted_tidal_url(&mut self, cx: &mut Context<Self>) {
+        let Some(expected) = self.sources.tidal.pending_state.clone() else {
+            self.sources.tidal.error = Some("Conecta con Tidal primero".to_string());
+            cx.notify();
+            return;
+        };
+        let pasted = self.sources.tidal_paste.read(cx).text().to_string();
+        match sources::tidal_code_from_pasted(&pasted, &expected) {
+            Err(message) => {
+                self.sources.tidal.error = Some(message.to_string());
+                cx.notify();
+            }
+            Ok(code) => {
+                if let Some(slot) = self.sources.tidal.pasted.clone() {
+                    slot.lock().ok().and_then(|mut slot| slot.replace(code));
+                }
+                self.sources.tidal_paste.update(cx, |field, cx| field.set_text("", cx));
+                self.cancel_tidal();
+                cx.notify();
+            }
+        }
     }
 
     /// Opens the folder picker for the unzipped "Download your data" package of Spotify.
@@ -1147,7 +1506,7 @@ impl Model {
         self.sources.spotify.error = None;
         self.sources.spotify.summary = None;
         self.sources.spotify.confirm_disconnect = false;
-        self.sources.spotify.busy = Some(SpotifyBusy::Importing { done: 0, total: 0 });
+        self.sources.spotify.busy = Some(ImportBusy::Importing { done: 0, total: 0 });
         let cancel = Arc::new(AtomicBool::new(false));
         self.sources.spotify.cancel = Some(cancel.clone());
         let enrich = self.sources.spotify.enrich;
@@ -1158,64 +1517,82 @@ impl Model {
             .ok();
         self.sources.spotify.job += 1;
         let job = self.sources.spotify.job;
-        self.poll_spotify(messages, job, cx);
+        self.poll_import(ImportService::Spotify, messages, job, cx);
         cx.notify();
     }
+
+    // ------------------------------------------------------------ tidal import
 
     /// Completes the ISRCs the library still misses, with MusicBrainz (at most one request per
     /// second), on a background thread with progress and cancellation.
-    pub fn enrich_imported(&mut self, cx: &mut Context<Self>) {
-        if self.sources.spotify.busy.is_some() {
+    pub fn enrich_imported(&mut self, service: ImportService, cx: &mut Context<Self>) {
+        if service.ui(&mut self.sources).busy.is_some() {
             return;
         }
         if self.sources.imported_summary.is_none() {
-            self.sources.spotify.error = Some("Importa primero tu biblioteca".to_string());
+            service.ui(&mut self.sources).error = Some("Importa primero tu biblioteca".to_string());
             cx.notify();
             return;
         }
-        self.sources.spotify.error = None;
-        self.sources.spotify.busy = Some(SpotifyBusy::Enriching { done: 0, total: 0 });
+        let ui = service.ui(&mut self.sources);
+        ui.error = None;
+        ui.busy = Some(ImportBusy::Enriching { done: 0, total: 0 });
         let cancel = Arc::new(AtomicBool::new(false));
-        self.sources.spotify.cancel = Some(cancel.clone());
+        ui.cancel = Some(cancel.clone());
         let (sender, messages) = std::sync::mpsc::channel();
         std::thread::Builder::new()
-            .name("spotify-enrich".to_string())
-            .spawn(move || spotify_enrich_job(&cancel, &sender))
+            .name(format!("{}-enrich", service.secret_key()))
+            .spawn(move || enrich_job(&cancel, &sender))
             .ok();
-        self.sources.spotify.job += 1;
-        let job = self.sources.spotify.job;
-        self.poll_spotify(messages, job, cx);
+        let ui = service.ui(&mut self.sources);
+        ui.job += 1;
+        let job = ui.job;
+        self.poll_import(service, messages, job, cx);
         cx.notify();
     }
 
-    /// Stops the running login, download or enrichment. The thread answers as cancelled.
-    pub fn cancel_spotify(&mut self) {
-        if let Some(cancel) = self.sources.spotify.cancel.take() {
+    /// Stops the running login, download or enrichment of one service. The thread answers as cancelled.
+    fn cancel_import(&mut self, service: ImportService) {
+        if let Some(cancel) = service.ui(&mut self.sources).cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Forgets the Spotify login (keyring and client id) and the imported library. The first
-    /// click arms the button, the second removes everything.
-    pub fn disconnect_spotify(&mut self, cx: &mut Context<Self>) {
-        if self.sources.spotify.busy.is_some() {
+    /// Stops the running Spotify login, download or enrichment. The thread answers as cancelled.
+    pub fn cancel_spotify(&mut self) {
+        self.cancel_import(ImportService::Spotify);
+    }
+
+    /// Stops the running Tidal login, download or enrichment. The thread answers as cancelled.
+    pub fn cancel_tidal(&mut self) {
+        self.cancel_import(ImportService::Tidal);
+    }
+
+    /// Forgets one service login (keyring and client id) and the imported library. The first
+    /// click arms the button, the second removes everything. Both services share the same
+    /// "Importadas" file, so disconnecting either one clears it.
+    pub fn disconnect_import(&mut self, service: ImportService, cx: &mut Context<Self>) {
+        let ui = service.ui(&mut self.sources);
+        if ui.busy.is_some() {
             return;
         }
-        if !self.sources.spotify.confirm_disconnect {
-            self.sources.spotify.confirm_disconnect = true;
+        if !ui.confirm_disconnect {
+            ui.confirm_disconnect = true;
             cx.notify();
             return;
         }
-        self.sources.spotify.confirm_disconnect = false;
-        self.cancel_spotify();
+        ui.confirm_disconnect = false;
+        self.cancel_import(service);
+        let key = service.secret_key();
+        let name = service.name();
         let dir = settings::scrobble_dir();
         cx.spawn(async move |this, cx| {
             cx.background_spawn(async move {
-                if let Err(err) = play_account::delete_provider_secret("spotify") {
-                    log::warn!("spotify: the secret could not be deleted ({err:#})");
+                if let Err(err) = play_account::delete_provider_secret(key) {
+                    log::warn!("{key}: the secret could not be deleted ({err:#})");
                 }
                 if let Err(err) = play_import::forget_all(&dir) {
-                    log::warn!("spotify: the library could not be deleted ({err})");
+                    log::warn!("{key}: the library could not be deleted ({err})");
                 }
             })
             .await;
@@ -1224,15 +1601,18 @@ impl Model {
                     imported.forget();
                 }
                 model.sources.imported_summary = None;
-                model.sources.spotify.connected = false;
-                model.sources.spotify.summary = None;
-                model.sources.spotify.error = None;
-                model.sources.spotify.auth_url = None;
+                let ui = service.ui(&mut model.sources);
+                ui.connected = false;
+                ui.summary = None;
+                ui.error = None;
+                ui.auth_url = None;
+                ui.pending_state = None;
+                ui.pasted = None;
                 model.update_prefs(|prefs| sources::forget(prefs, IMPORTED_ID), cx);
                 model.rebuild_hub(cx);
                 model.refresh_source_status(cx);
                 model.library_sources_changed(cx);
-                model.say("Desconectaste Spotify y borraste lo importado", cx);
+                model.say(format!("Desconectaste {name} y borraste lo importado"), cx);
                 cx.notify();
             })
             .ok();
@@ -1240,35 +1620,57 @@ impl Model {
         .detach();
     }
 
-    /// Picks up the progress of the import thread until it answers. Closing the sheet cancels the
+    /// Forgets the Spotify login (keyring and client id) and the imported library. The first
+    /// click arms the button, the second removes everything.
+    pub fn disconnect_spotify(&mut self, cx: &mut Context<Self>) {
+        self.disconnect_import(ImportService::Spotify, cx);
+    }
+
+    /// Forgets the Tidal login (keyring and client id) and the imported library. The first
+    /// click arms the button, the second removes everything.
+    pub fn disconnect_tidal(&mut self, cx: &mut Context<Self>) {
+        self.disconnect_import(ImportService::Tidal, cx);
+    }
+
+    /// Picks up the progress of an import thread until it answers. Closing the sheet cancels the
     /// work; the loop then only puts the thread to rest.
-    fn poll_spotify(&mut self, messages: std::sync::mpsc::Receiver<SpotifyMessage>, job: u64, cx: &mut Context<Self>) {
+    fn poll_import(
+        &mut self,
+        service: ImportService,
+        messages: std::sync::mpsc::Receiver<ImportMessage>,
+        job: u64,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(IMPORT_POLL).await;
                 let running = this.update(cx, |model, cx| {
-                    if model.sources.spotify.busy.is_none() || model.sources.spotify.job != job {
+                    let ui = service.ui(&mut model.sources);
+                    if ui.busy.is_none() || ui.job != job {
                         return false;
                     }
                     let mut finished = false;
                     loop {
                         match messages.try_recv() {
-                            Ok(SpotifyMessage::AuthUrl(url)) => {
-                                model.sources.spotify.auth_url = Some(url);
+                            Ok(ImportMessage::AuthUrl(url)) => {
+                                service.ui(&mut model.sources).auth_url = Some(url);
                             }
-                            Ok(SpotifyMessage::Progress(busy)) => {
-                                model.sources.spotify.busy = Some(busy);
+                            Ok(ImportMessage::Progress(busy)) => {
+                                service.ui(&mut model.sources).busy = Some(busy);
                             }
-                            Ok(SpotifyMessage::Done(summary)) => {
-                                model.spotify_import_done(summary, job, cx);
+                            Ok(ImportMessage::Done(summary)) => {
+                                model.import_done(service, summary, job, cx);
                                 finished = true;
                                 break;
                             }
-                            Ok(SpotifyMessage::Failed(error)) => {
-                                model.sources.spotify.busy = None;
-                                model.sources.spotify.auth_url = None;
-                                model.sources.spotify.cancel = None;
-                                model.sources.spotify.error = Some(error);
+                            Ok(ImportMessage::Failed(error)) => {
+                                let ui = service.ui(&mut model.sources);
+                                ui.busy = None;
+                                ui.auth_url = None;
+                                ui.cancel = None;
+                                ui.pending_state = None;
+                                ui.pasted = None;
+                                ui.error = Some(error);
                                 finished = true;
                                 break;
                             }
@@ -1276,11 +1678,13 @@ impl Model {
                             // The thread died without answering: stop waiting instead of polling
                             // forever.
                             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                                model.sources.spotify.busy = None;
-                                model.sources.spotify.auth_url = None;
-                                model.sources.spotify.cancel = None;
-                                model.sources.spotify.error =
-                                    Some("La importación se interrumpió".to_string());
+                                let ui = service.ui(&mut model.sources);
+                                ui.busy = None;
+                                ui.auth_url = None;
+                                ui.cancel = None;
+                                ui.pending_state = None;
+                                ui.pasted = None;
+                                ui.error = Some("La importación se interrumpió".to_string());
                                 finished = true;
                                 break;
                             }
@@ -1299,13 +1703,17 @@ impl Model {
 
     /// The import thread answered: reload the provider from disk and show it. The file read runs
     /// away from the window; only then does the hub and the library learn about the import.
-    fn spotify_import_done(&mut self, summary: String, job: u64, cx: &mut Context<Self>) {
-        self.sources.spotify.busy = None;
-        self.sources.spotify.auth_url = None;
-        self.sources.spotify.cancel = None;
-        self.sources.spotify.error = None;
-        self.sources.spotify.connected = true;
-        self.sources.spotify.summary = Some(summary.clone());
+    fn import_done(&mut self, service: ImportService, summary: String, job: u64, cx: &mut Context<Self>) {
+        let ui = service.ui(&mut self.sources);
+        ui.busy = None;
+        ui.auth_url = None;
+        ui.cancel = None;
+        ui.pending_state = None;
+        ui.pasted = None;
+        ui.error = None;
+        ui.connected = true;
+        ui.summary = Some(summary.clone());
+        let name = service.name();
         cx.spawn(async move |this, cx| {
             let dir = settings::scrobble_dir();
             let (provider, summary) = cx
@@ -1316,7 +1724,7 @@ impl Model {
                 })
                 .await;
             this.update(cx, |model, cx| {
-                if model.sources.spotify.job != job {
+                if service.ui(&mut model.sources).job != job {
                     return;
                 }
                 model.sources.imported = Some(provider);
@@ -1324,7 +1732,7 @@ impl Model {
                 model.rebuild_hub(cx);
                 model.refresh_source_status(cx);
                 model.library_sources_changed(cx);
-                model.say("Listo: tu biblioteca de Spotify ya está en Importadas", cx);
+                model.say(format!("Listo: tu biblioteca de {name} ya está en Importadas"), cx);
                 cx.notify();
             })
             .ok();
@@ -2161,6 +2569,134 @@ impl Model {
         self.say("Ahí van las carpetas de tus adaptadores", cx);
     }
 
+    /// Opens the system folder picker for an adapter folder and installs what was chosen. The
+    /// copy is validated strictly on a background thread; the consent dialog opens afterwards.
+    /// Installing never approves and never runs anything.
+    pub fn pick_adapter_folder(&mut self, cx: &mut Context<Self>) {
+        if self.sources.installing {
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Elige la carpeta del adaptador".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            this.update(cx, |model, cx| model.install_adapter_folder(paths.into_iter().next(), cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn install_adapter_folder(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(dir) = dir else {
+            return;
+        };
+        self.sources.install_error = None;
+        self.sources.uninstalling = None;
+        self.sources.installing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let adapters = settings::external_adapters_dir();
+            let installed = cx
+                .background_spawn({
+                    let adapters = adapters.clone();
+                    async move {
+                        play_external::ExternalHost::install_from_dir(&dir, &adapters, false)
+                    }
+                })
+                .await;
+            match installed {
+                Ok(installed) => {
+                    this.update(cx, |model, cx| {
+                        model.sources.installing = false;
+                        model.refresh_external(cx);
+                        model.open_consent(&installed.provider_id, cx);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Err(error) => {
+                    let message = sources::install_error_text(&error, &adapters);
+                    this.update(cx, |model, cx| {
+                        model.sources.installing = false;
+                        model.sources.install_error = Some(message);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Removes an installed adapter: stops it, deletes its folder and revokes its consent. The
+    /// first click arms the button, the second removes it. The adapter's own data stays, so a
+    /// reinstall finds its login again.
+    pub fn uninstall_external(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.sources.uninstalling.as_deref() != Some(id) {
+            self.sources.uninstalling = Some(id.to_string());
+            self.sources.install_error = None;
+            cx.notify();
+            return;
+        }
+        self.sources.uninstalling = None;
+        self.sources.external_busy = Some(id.to_string());
+        cx.notify();
+        let id = id.to_string();
+        let adapters = settings::external_adapters_dir();
+        cx.spawn(async move |this, cx| {
+            let removed = cx
+                .background_spawn({
+                    let id = id.clone();
+                    async move {
+                        providers::external_host()
+                            .uninstall(&id)
+                            .map_err(|error| sources::install_error_text(&error, &adapters))
+                    }
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                model.sources.external_busy = None;
+                match removed {
+                    Ok(()) => {
+                        model.sources.configs.retain(|other| other.id != id);
+                        model.sources.built.remove(&id);
+                        settings::save_sources(&model.sources.configs);
+                        model.update_prefs(|prefs| sources::forget(prefs, &id), cx);
+                        model.rebuild_hub(cx);
+                        model.refresh_source_status(cx);
+                        model.refresh_external(cx);
+                        model.say("Adaptador desinstalado", cx);
+                    }
+                    Err(message) => {
+                        model.sources.install_error = Some(message);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Turns the macOS Seatbelt sandbox of third-party adapters off or back on. Saved to the
+    /// settings and applied to the host right away; new activations use it.
+    pub fn set_sandbox_off(&mut self, off: bool, cx: &mut Context<Self>) {
+        if self.sources.sandbox_off == off {
+            return;
+        }
+        self.sources.sandbox_off = off;
+        settings::save_sandbox_off(off);
+        providers::external_host()
+            .set_sandbox_mode(if off { SandboxMode::Off } else { SandboxMode::Auto });
+        cx.notify();
+    }
+
     /// Opens the consent dialog of an adapter: what the host must show before it ever runs.
     pub fn open_consent(&mut self, id: &str, cx: &mut Context<Self>) {
         let id = id.to_string();
@@ -2574,6 +3110,12 @@ impl Model {
             })
             .detach();
         }
+        cx.subscribe(&self.sources.tidal_paste.clone(), |model, _, event: &TextFieldEvent, cx| match event {
+            TextFieldEvent::Submitted(_) => model.use_pasted_tidal_url(cx),
+            TextFieldEvent::Cancelled => {}
+            TextFieldEvent::Changed(_) => {}
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------ sound
@@ -2788,6 +3330,7 @@ fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         })
         .child(div().id("sources-scroll").max_h(px(430.)).overflow_y_scroll().child(cards))
         .child(spotify_section(model, &s, cx))
+        .child(tidal_section(model, &s, cx))
         .child(external_section(model, &s, cx))
         .action(add_folder)
         .action(add_server)
@@ -3311,6 +3854,12 @@ fn spotify_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElemen
                 .type_style(BODY_MEDIUM)
                 .text_color(muted(s))
                 .child("Copia TUS playlists y tu biblioteca a este equipo, una sola vez o cuando tú lo pidas. Atic Play no toca ni reproduce el audio de Spotify: las canciones suenan desde tus otras fuentes."),
+        )
+        .child(
+            div()
+                .type_style(BODY_SMALL)
+                .text_color(muted(s))
+                .child("«Importadas» es una sola biblioteca: importar reemplaza lo que haya, venga de Spotify o de Tidal."),
         );
 
     // The state of the work: error, progress or summary.
@@ -3335,7 +3884,7 @@ fn spotify_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElemen
 
     match (spotify.busy.clone(), spotify.auth_url.clone()) {
         // Waiting for the browser redirect: show the link, open it only on demand.
-        (Some(SpotifyBusy::Connecting), Some(url)) => {
+        (Some(ImportBusy::Connecting), Some(url)) => {
             let open = {
                 let url = url.clone();
                 Button::new("spotify-open", "Abrir en el navegador").tonal().on_click(move |_, _, _| open_url(&url))
@@ -3410,7 +3959,7 @@ fn spotify_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElemen
                 let model = model.clone();
                 Button::new("spotify-complete", "Completar ISRC ahora")
                     .text()
-                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.enrich_imported(cx)))
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.enrich_imported(ImportService::Spotify, cx)))
             };
             let disconnect = {
                 let model = model.clone();
@@ -3482,12 +4031,212 @@ fn spotify_folder_row(model: &Entity<Model>, s: &Scheme) -> AnyElement {
         .into_any_element()
 }
 
+/// "Tidal": copy your own Tidal playlists and favourites to this machine, once or whenever
+/// you ask. The audio never leaves Tidal: the songs sound from your library or servers, matched
+/// by ISRC or metadata — the same read-only "Importadas" provider Spotify uses.
+fn tidal_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement {
+    let (tidal, client_id, paste) = {
+        let state = model.read(cx);
+        (state.sources.tidal.clone(), state.sources.tidal_client_id.clone(), state.sources.tidal_paste.clone())
+    };
+    let redirect = play_tidal::redirect_uri(TIDAL_PORT);
+
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .p(px(16.))
+        .rounded(px(20.))
+        .bg(s.surface_container)
+        .child(div().type_emphasized(TITLE_MEDIUM).text_color(s.on_surface).child("Tidal"))
+        .child(
+            div()
+                .type_style(BODY_MEDIUM)
+                .text_color(muted(s))
+                .child("Importa tus playlists y favoritos de Tidal. El audio no sale de Tidal: se reproduce desde tu biblioteca o servidores."),
+        )
+        .child(
+            div()
+                .type_style(BODY_SMALL)
+                .text_color(muted(s))
+                .child("«Importadas» es una sola biblioteca: importar reemplaza lo que haya, venga de Spotify o de Tidal."),
+        );
+
+    // The state of the work: error, progress or summary.
+    if let Some(error) = tidal.error.clone() {
+        section = section.child(div().type_style(BODY_MEDIUM).text_color(s.error).child(error));
+    }
+    if let Some(busy) = tidal.busy.clone() {
+        section = section.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(LoadingIndicator::new().size(px(20.)))
+                .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child(busy.progress_text())),
+        );
+    }
+    if let Some(summary) = tidal.summary.clone() {
+        section = section.child(
+            div().type_style(BODY_MEDIUM).text_color(s.primary).child(format!("Listo: {summary}")),
+        );
+    }
+
+    match (tidal.busy.clone(), tidal.auth_url.clone()) {
+        // Waiting for the browser redirect: show the link, open it only on demand, or take a
+        // pasted address when the loopback listener misses the browser.
+        (Some(ImportBusy::Connecting), Some(url)) => {
+            let open = {
+                let url = url.clone();
+                Button::new("tidal-open", "Abrir en el navegador").tonal().on_click(move |_, _, _| open_url(&url))
+            };
+            let cancel = {
+                let model = model.clone();
+                Button::new("tidal-cancel", "Cancelar")
+                    .text()
+                    .on_click(move |_, _, cx| model.update(cx, |model, _| model.cancel_tidal()))
+            };
+            let paste_button = {
+                let model = model.clone();
+                Button::new("tidal-paste-use", "Usar esta dirección")
+                    .tonal()
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.use_pasted_tidal_url(cx)))
+            };
+            section = section
+                .child(div().type_style(BODY_MEDIUM).text_color(muted(s)).child("Abre este enlace en tu navegador y autoriza a tu app:"))
+                .child(div().type_style(BODY_MEDIUM).text_color(s.on_surface).child(url))
+                .child(div().flex().items_center().gap(px(8.)).child(open).child(cancel))
+                .child(
+                    div()
+                        .type_style(BODY_MEDIUM)
+                        .text_color(muted(s))
+                        .child("Si el navegador no vuelve a la app, pega aquí la dirección final y usa «Usar esta dirección»:"),
+                )
+                .child(AnyView::from(paste))
+                .child(div().flex().items_center().gap(px(8.)).child(paste_button))
+                .child(
+                    div()
+                        .type_style(BODY_SMALL)
+                        .text_color(muted(s))
+                        .child("Tienes unos 3 minutos; cerrar la hoja cancela la conexión. Si tu app de Tidal usa otra URI de redirección, cámbiala en la barra del navegador y pega aquí la dirección final."),
+                );
+        }
+        // Working: only cancellation is offered.
+        (Some(_), _) => {
+            let model = model.clone();
+            section = section.child(
+                Button::new("tidal-cancel", "Cancelar")
+                    .text()
+                    .on_click(move |_, _, cx| model.update(cx, |model, _| model.cancel_tidal())),
+            );
+        }
+        // Idle, never connected: the client id and the why.
+        (None, _) if !tidal.connected => {
+            let docs = Button::new("tidal-dev", "Cómo conseguir un client ID")
+                .text()
+                .on_click(move |_, _, _| open_url("https://developer.tidal.com"));
+            section = section
+                .child(
+                    div()
+                        .type_style(BODY_MEDIUM)
+                        .text_color(muted(s))
+                        .child("Necesitas tu propio client ID: crea una app en modo desarrollo en developer.tidal.com y registra esta URI de redirección:"),
+                )
+                .child(div().type_style(BODY_MEDIUM).text_color(s.on_surface).child(redirect))
+                .child(AnyView::from(client_id));
+            let connect = {
+                let model = model.clone();
+                Button::new("tidal-connect", "Conectar con Tidal")
+                    .filled()
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.start_tidal_connect(cx)))
+            };
+            section = section.child(
+                div().flex().items_center().gap(px(8.)).child(connect).child(docs),
+            );
+        }
+        // Idle, connected: import again, enrich, or forget everything.
+        (None, _) => {
+            let again = {
+                let model = model.clone();
+                Button::new("tidal-again", "Importar de nuevo")
+                    .tonal()
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.import_tidal_again(cx)))
+            };
+            let enrich = {
+                let model = model.clone();
+                Switch::new("tidal-enrich", tidal.enrich).on_toggle(move |on, _, cx| {
+                    model.update(cx, |model, cx| {
+                        model.sources.tidal.enrich = on;
+                        cx.notify();
+                    });
+                })
+            };
+            let complete = {
+                let model = model.clone();
+                Button::new("tidal-complete", "Completar ISRC ahora")
+                    .text()
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.enrich_imported(ImportService::Tidal, cx)))
+            };
+            let disconnect = {
+                let model = model.clone();
+                let label = if tidal.confirm_disconnect {
+                    "¿Desconectar y borrar? Toca de nuevo"
+                } else {
+                    "Desconectar y borrar datos de Tidal"
+                };
+                let button = Button::new("tidal-disconnect", label);
+                (if tidal.confirm_disconnect { button.filled() } else { button.text() })
+                    .on_click(move |_, _, cx| model.update(cx, |model, cx| model.disconnect_tidal(cx)))
+            };
+            section = section
+                .child(div().type_style(BODY_MEDIUM).text_color(s.primary).child("Conectado con Tidal"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Completar ISRC con MusicBrainz"))
+                                .child(
+                                    div()
+                                        .type_style(BODY_SMALL)
+                                        .text_color(muted(s))
+                                        .child("Para las canciones sin ISRC, una petición por segundo."),
+                                ),
+                        )
+                        .child(enrich),
+                )
+                .child(div().flex().items_center().gap(px(8.)).child(again).child(complete))
+                .child(
+                    div()
+                        .type_style(BODY_SMALL)
+                        .text_color(muted(s))
+                        .child("Desconectar borra los tokens del llavero, el client ID y la biblioteca importada."),
+                )
+                .child(disconnect);
+        }
+    }
+    section.into_any_element()
+}
+
 /// "Fuentes externas": what an adapter is, the folder that holds them and one card per
 /// discovered adapter. Nothing here runs anything: activating goes through the consent dialog.
 fn external_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement {
-    let (summaries, loading, busy) = {
+    let (summaries, loading, busy, installing, install_error) = {
         let state = model.read(cx);
-        (state.sources.external.clone(), state.sources.external_loading, state.sources.external_busy.clone())
+        (
+            state.sources.external.clone(),
+            state.sources.external_loading,
+            state.sources.external_busy.clone(),
+            state.sources.installing,
+            state.sources.install_error.clone(),
+        )
     };
     let mut section = div()
         .flex()
@@ -3502,7 +4251,7 @@ fn external_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyEleme
                 .child("Un adaptador es un programa aparte que trae música de otro servicio."),
         );
     let buttons = {
-        let (folder_model, refresh_model) = (model.clone(), model.clone());
+        let (folder_model, refresh_model, install_model) = (model.clone(), model.clone(), model.clone());
         div().flex().items_center().gap(px(8.))
             .child(
                 Button::new("external-open-folder", "Abrir carpeta")
@@ -3511,22 +4260,33 @@ fn external_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyEleme
                     .on_click(move |_, _, cx| folder_model.update(cx, |model, cx| model.open_adapters_folder(cx))),
             )
             .child(
+                Button::new("external-install", if installing { "Instalando…" } else { "Instalar desde carpeta…" })
+                    .tonal()
+                    .icon("folder-plus")
+                    .disabled(installing)
+                    .on_click(move |_, _, cx| install_model.update(cx, |model, cx| model.pick_adapter_folder(cx))),
+            )
+            .child(
                 Button::new("external-refresh", "Actualizar")
                     .text()
                     .icon("refresh")
                     .on_click(move |_, _, cx| refresh_model.update(cx, |model, cx| model.refresh_external(cx))),
             )
-            .when(loading, |row| {
+            .when(loading || installing, |row| {
                 row.child(LoadingIndicator::new().size(px(18.)))
             })
     };
     section = section.child(buttons);
+    if let Some(error) = install_error {
+        section = section.child(div().type_style(BODY_MEDIUM).text_color(s.error).child(error));
+    }
+    section = section.child(sandbox_row(model, s, cx));
     if summaries.is_empty() && !loading {
         section = section.child(
             div()
                 .type_style(BODY_SMALL)
                 .text_color(muted(s))
-                .child("Todavía no hay adaptadores. Copia la carpeta de uno en «Abrir carpeta»."),
+                .child("Todavía no hay adaptadores. Tráelo con «Instalar desde carpeta…»."),
         );
     }
     for summary in &summaries {
@@ -3535,16 +4295,70 @@ fn external_section(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyEleme
     section.into_any_element()
 }
 
+/// The global sandbox switch (advanced): whether third-party adapters run confined. On
+/// systems without a sandbox only a note shows, never a switch that would mislead.
+fn sandbox_row(model: &Entity<Model>, s: &Scheme, cx: &mut App) -> AnyElement {
+    if !sandbox_available() {
+        return div()
+            .type_style(BODY_SMALL)
+            .text_color(muted(s))
+            .child("Sandbox no disponible en este sistema.")
+            .into_any_element();
+    }
+    let off = model.read(cx).sources.sandbox_off;
+    let switch = {
+        let model = model.clone();
+        Switch::new("external-sandbox", !off).on_toggle(move |on, _, cx| {
+            model.update(cx, |model, cx| model.set_sandbox_off(!on, cx));
+        })
+    };
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .p(px(16.))
+        .rounded(px(20.))
+        .bg(s.surface_container)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().type_style(LABEL_MEDIUM).text_color(s.on_surface).child("Sandbox de macOS (avanzado)"))
+                .child(
+                    div()
+                        .type_style(BODY_SMALL)
+                        .text_color(muted(s))
+                        .child("Los adaptadores corren restringidos: sin red salvo los hosts declarados, sin tu llavero ni tus archivos; solo escriben en su carpeta de datos."),
+                ),
+        )
+        .child(switch);
+    let mut wrap = div().flex().flex_col().gap(px(6.)).child(row);
+    if off {
+        wrap = wrap.child(
+            div()
+                .type_style(BODY_SMALL)
+                .text_color(s.error)
+                .child("Solo si un adaptador no arranca; el adaptador podrá leer tus archivos."),
+        );
+    }
+    wrap.into_any_element()
+}
+
 /// One discovered adapter: who it is, how it is doing and the one thing to do with it.
 fn external_card(
     model: &Entity<Model>,
     summary: &ExternalSummary,
     busy: bool,
     s: &Scheme,
-    _cx: &mut App,
+    cx: &mut App,
 ) -> AnyElement {
     use sources::ExternalState;
     let state = ExternalState::of(summary);
+    let uninstall_armed = model.read(cx).sources.uninstalling.as_deref() == Some(summary.id.as_str());
     let status_color = match state {
         ExternalState::Active => s.primary,
         ExternalState::Invalid(_) | ExternalState::NeedsApproval | ExternalState::Crashed | ExternalState::Disabled => {
@@ -3614,6 +4428,16 @@ fn external_card(
             );
         }
     }
+    {
+        let (model, id) = (model.clone(), id.clone());
+        let label = if uninstall_armed { "¿Desinstalar? Toca de nuevo" } else { "Desinstalar" };
+        actions = actions.child(
+            Button::new(eid(format!("external-uninstall-{id}")), label)
+                .text()
+                .disabled(busy)
+                .on_click(move |_, _, cx| model.update(cx, |model, cx| model.uninstall_external(&id, cx))),
+        );
+    }
     if busy {
         actions = actions.child(LoadingIndicator::new().size(px(18.)));
     }
@@ -3645,6 +4469,15 @@ fn external_card(
                                 .when_some(subtitle, |line, subtitle| {
                                     line.child(div().text_color(muted(s)).child(format!(" · {subtitle}")))
                                 }),
+                        )
+                        .child(
+                            div()
+                                .type_style(BODY_SMALL)
+                                .text_color(muted(s))
+                                .child(sources::sandbox_line(
+                                    sandbox_available(),
+                                    providers::external_host().sandbox_mode(),
+                                )),
                         ),
                 ),
         )
@@ -3732,7 +4565,8 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                 .child(line("Carpeta: ", request.directory.to_string_lossy().into_owned()))
                 .child(line("Programa (sha256): ", sources::short_hash(&request.executable_hash)))
                 .child(line("Hace: ", capabilities))
-                .child(line("Permisos: ", permissions)),
+                .child(line("Permisos: ", permissions))
+                .child(line("Sandbox: ", sandbox_consent_text())),
         )
         .child(
             div()

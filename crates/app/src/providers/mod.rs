@@ -131,15 +131,20 @@ impl Provider for UnusableSource {
 }
 
 /// The host of the external adapters, owned once per run. The adapters folder, their private
-/// data and the consent file all live next to the settings (see [`crate::settings`]).
+/// data and the consent file all live next to the settings (see [`crate::settings`]). It starts
+/// with the sandbox the user chose in the settings: sandbox when available, unless turned off.
 pub fn external_host() -> &'static ExternalHost {
     static HOST: OnceLock<ExternalHost> = OnceLock::new();
     HOST.get_or_init(|| {
-        ExternalHost::new(
+        let host = ExternalHost::new(
             &crate::settings::external_adapters_dir(),
             &crate::settings::external_data_dir(),
             &crate::settings::external_consent_path(),
-        )
+        );
+        if crate::settings::sandbox_off() {
+            host.set_sandbox_mode(play_external::SandboxMode::Off);
+        }
+        host
     })
 }
 
@@ -769,8 +774,39 @@ mod tests {
     }
 
     #[test]
-    fn a_source_that_cannot_be_used_yet_is_in_the_hub_but_no_page_picks_it() {
-        let casa = UnusableSource::new("casa", KIND_SUBSONIC, "Casa", ProviderStatus::SignedOut);
+    fn installing_a_folder_never_approves_nor_starts_it() {
+        let root = std::env::temp_dir().join(format!("atic-play-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let adapters = root.join("adapters");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let hash = play_external::sha256_of(&src.join("run.sh")).unwrap();
+        let manifest = serde_json::json!({
+            "providerId": "demo",
+            "name": "Demo",
+            "version": "1.0",
+            "apiVersion": "1.0",
+            "entry": {"command": "run.sh"},
+            "capabilities": [],
+            "sha256": hash,
+        });
+        std::fs::write(src.join("provider.json"), serde_json::to_string(&manifest).unwrap()).unwrap();
+        let host = ExternalHost::new(&adapters, &root.join("data"), &root.join("consent.json"));
+        let installed = host.install(&src, false).unwrap();
+        assert_eq!(installed.provider_id, "demo");
+        // The install copied the folder, but approved nothing and started nothing: the card
+        // asks for consent first and the hub rule refuses to start it.
+        let summary = external_summary_of(&host, "demo");
+        assert!(!summary.approved);
+        assert!(!sources::may_start_adapter(&summary));
+        assert_eq!(sources::ExternalState::of(&summary), sources::ExternalState::Unverified);
+        assert!(!host.is_active("demo"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_used_yet_is_in_the_hub_but_no_page_picks_it() {        let casa = UnusableSource::new("casa", KIND_SUBSONIC, "Casa", ProviderStatus::SignedOut);
         let hub = Hub::new(vec![Arc::new(casa)]);
         let entry = &hub.entries()[0];
         assert_eq!(entry.status, ProviderStatus::SignedOut);

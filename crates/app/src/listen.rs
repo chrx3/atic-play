@@ -112,6 +112,48 @@ impl SpotifySecret {
     }
 }
 
+/// What the keyring keeps under `tidal`: the user's own client id plus the tokens of the last
+/// login. Same shape as [`SpotifySecret`]; `Debug` never shows them.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TidalSecret {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    /// Unix seconds when the access token stops working, 0 when unknown.
+    #[serde(default)]
+    pub expires_at: i64,
+}
+
+impl TidalSecret {
+    pub fn is_complete(&self) -> bool {
+        !self.client_id.trim().is_empty() && !self.refresh_token.trim().is_empty()
+    }
+
+    /// Encodes the secret for the keyring. The caller saves it with `save_provider_secret`.
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Reads what [`TidalSecret::encode`] wrote. A damaged value is no login.
+    pub fn decode(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok().filter(|secret: &Self| secret.is_complete())
+    }
+}
+
+impl fmt::Debug for TidalSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TidalSecret")
+            .field("client_id", &"<redacted>")
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
 impl fmt::Debug for SpotifySecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SpotifySecret")
@@ -172,9 +214,21 @@ impl fmt::Debug for LastFmSecret {
 
 /// The client id the user pasted, or why it cannot be used.
 pub fn validate_client_id(raw: &str) -> Result<String, &'static str> {
+    validate_service_client_id(raw, "Spotify")
+}
+
+/// The Tidal client id the user pasted, or why it cannot be used.
+pub fn validate_tidal_client_id(raw: &str) -> Result<String, &'static str> {
+    validate_service_client_id(raw, "Tidal")
+}
+
+fn validate_service_client_id(raw: &str, service: &str) -> Result<String, &'static str> {
     let id = raw.trim().to_string();
     if id.is_empty() {
-        return Err("Pega tu client ID de Spotify");
+        return Err(match service {
+            "Tidal" => "Pega tu client ID de Tidal",
+            _ => "Pega tu client ID de Spotify",
+        });
     }
     if id.chars().count() > 128 || id.chars().any(char::is_whitespace) {
         return Err("Ese client ID no parece válido");
@@ -461,6 +515,25 @@ mod tests {
     }
 
     #[test]
+    fn tidal_secrets_encode_and_hide() {
+        let secret = TidalSecret {
+            client_id: "client-hunter2".into(),
+            access_token: "access-hunter2".into(),
+            refresh_token: "refresh-hunter2".into(),
+            expires_at: 1_700_000_000,
+        };
+        assert!(secret.is_complete());
+        let back = TidalSecret::decode(&secret.encode()).unwrap();
+        assert_eq!(back, secret);
+        let shown = format!("{secret:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+        assert!(TidalSecret::decode("not json").is_none());
+        assert!(TidalSecret::decode(r#"{"client_id":"a"}"#).is_none(), "tokens are required");
+        assert!(!TidalSecret::default().is_complete());
+    }
+
+    #[test]
     fn lastfm_secrets_keep_the_key_but_never_the_password() {
         let secret = LastFmSecret {
             api_key: "key-hunter2".into(),
@@ -489,6 +562,9 @@ mod tests {
         assert_eq!(validate_client_id("  abc123  ").unwrap(), "abc123");
         assert_eq!(validate_client_id(""), Err("Pega tu client ID de Spotify"));
         assert_eq!(validate_client_id("con espacios"), Err("Ese client ID no parece válido"));
+        assert_eq!(validate_tidal_client_id("  abc123  ").unwrap(), "abc123");
+        assert_eq!(validate_tidal_client_id(""), Err("Pega tu client ID de Tidal"));
+        assert_eq!(validate_tidal_client_id("con espacios"), Err("Ese client ID no parece válido"));
         assert_eq!(validate_token(" tok "), Ok("tok".to_string()));
         assert_eq!(validate_token("  "), Err("Pega tu token de ListenBrainz"));
         let empty =

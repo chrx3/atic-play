@@ -20,6 +20,8 @@ play-lyrics = { path = "../lyrics" }
 play-provider = { path = "../provider" }
 # The user's own Spotify library, imported once to this machine (read-only provider).
 play-import = { path = "../import" }
+# The user's own Tidal library, imported the same way (same read-only provider).
+play-tidal = { path = "../tidal" }
 # Scrobbling to ListenBrainz and Last.fm, from a background thread.
 play-scrobble = { path = "../scrobble" }
 # Music sources the user adds: a Subsonic / Navidrome server, a Jellyfin server,

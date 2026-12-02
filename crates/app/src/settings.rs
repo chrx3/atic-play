@@ -343,6 +343,9 @@ pub struct Settings {
     pub listen: ListenPrefs,
     /// The status item in the macOS menu bar and what closing the window does.
     pub menu_bar: MenuBarPrefs,
+    /// Whether the user turned the macOS Seatbelt sandbox of third-party adapters off
+    /// (`true` runs them unconfined). Off by default: `false` means "sandbox when available".
+    pub external_sandbox_off: bool,
     /// How far ahead of the clock the lyrics run, in milliseconds; `None` is the default.
     pub lyrics_offset_ms: Option<i32>,
     /// How songs follow each other and sound: gapless, crossfade, equalizer and silence
@@ -595,6 +598,8 @@ impl Settings {
             menu_bar: map
                 .get("menu_bar")
                 .map_or_else(MenuBarPrefs::default, MenuBarPrefs::from_value),
+            // On by default (sandbox when available): only an explicit `true` turns it off.
+            external_sandbox_off: map.get("external_sandbox_off").and_then(serde_json::Value::as_bool).unwrap_or(false),
             // Any number is read and made valid; anything else is the default.
             lyrics_offset_ms: map
                 .get("lyrics_offset_ms")
@@ -871,6 +876,19 @@ pub fn local_index_path(provider_id: &str) -> PathBuf {
     path().with_file_name(format!("local-{provider_id}.json"))
 }
 
+/// Whether the user turned the macOS Seatbelt sandbox of third-party adapters off.
+pub fn sandbox_off() -> bool {
+    get().external_sandbox_off
+}
+
+/// Remembers whether the adapters run with the sandbox (`false`, the default) or without it.
+pub fn save_sandbox_off(off: bool) {
+    if get().external_sandbox_off == off {
+        return;
+    }
+    update(|settings| settings.external_sandbox_off = off);
+}
+
 /// Where the external adapters live: `<data dir>/atic-play/providers/<adapter-id>/provider.json`,
 /// next to the settings. It is created on demand, so discovering without adapters is an empty list.
 pub fn external_adapters_dir() -> PathBuf {
@@ -1019,6 +1037,19 @@ mod tests {
         let partial: Settings = serde_json::from_str(r#"{"dark": true}"#).unwrap();
         assert_eq!(partial.dark, Some(true));
         assert_eq!(partial.volume, None);
+    }
+
+    #[test]
+    fn the_adapter_sandbox_is_on_unless_turned_off() {
+        let off = |json: &str| Settings::parse(json).unwrap().external_sandbox_off;
+        assert!(!off(r#"{}"#), "missing is the sandbox when available");
+        assert!(off(r#"{"external_sandbox_off": true}"#));
+        assert!(!off(r#"{"external_sandbox_off": false}"#));
+        assert!(!off(r#"{"external_sandbox_off": "sí"}"#), "damaged is the default");
+        assert!(!Settings::default().external_sandbox_off);
+        // The manual read and the derived one agree.
+        let derived: Settings = serde_json::from_str(r#"{"external_sandbox_off": true}"#).unwrap();
+        assert!(derived.external_sandbox_off);
     }
 
     #[test]

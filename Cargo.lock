@@ -477,6 +477,7 @@ dependencies = [
  "play-provider",
  "play-scrobble",
  "play-subsonic",
+ "play-tidal",
  "play-ytmusic",
  "raw-window-handle",
  "serde",

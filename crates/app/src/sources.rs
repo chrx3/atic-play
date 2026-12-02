@@ -15,10 +15,10 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use play_external::{ExternalError, SandboxMode};
 use play_provider::{Prefs, ProviderConfig, Quality, ids::is_valid_provider_id};
 use play_subsonic::{Auth, ReplayGainMode, SubsonicConfig};
 use serde::{Deserialize, Serialize};
-
 use crate::providers::{FAKE_ID, IMPORTED_ID, YTM_ID, YTM_KIND};
 
 pub const KIND_SUBSONIC: &str = "subsonic";
@@ -667,6 +667,96 @@ pub fn may_start_adapter(summary: &ExternalSummary) -> bool {
         && !summary.hash_changed
 }
 
+// ---------------------------------------------------------------- the own-library imports (Spotify, Tidal)
+
+/// What an own-library import is doing, for the "Importar" section. Both services share it:
+/// the login waits for the browser, the download copies the library, the enrichment completes
+/// ISRCs with MusicBrainz.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ImportBusy {
+    /// Waiting for the browser redirect; the url is in the import state.
+    #[default]
+    Connecting,
+    /// Downloading the library (`done` of `total` playlists, when known).
+    Importing { done: usize, total: usize },
+    /// Completing ISRCs with MusicBrainz (`done` of `total` songs).
+    Enriching { done: usize, total: usize },
+}
+
+impl ImportBusy {
+    pub fn progress_text(&self) -> String {
+        match self {
+            ImportBusy::Connecting => "Esperando tu autorización en el navegador…".to_string(),
+            ImportBusy::Importing { done, total } if *total > 0 => {
+                format!("Copiando playlists {done} de {total}…")
+            }
+            ImportBusy::Importing { .. } => "Copiando tu biblioteca…".to_string(),
+            ImportBusy::Enriching { done, total } if *total > 0 => {
+                format!("Completando ISRC {done} de {total}…")
+            }
+            ImportBusy::Enriching { .. } => "Completando ISRC…".to_string(),
+        }
+    }
+}
+
+/// Reads the authorization `code` out of a Tidal redirect address the user pasted by hand.
+/// The loopback listener misses the redirect when the port is busy or the browser runs
+/// elsewhere; the pasted address carries the same `code` and `state`. Only a `code` whose
+/// `state` equals `expected_state` is accepted. Words for the user, never the address.
+pub fn tidal_code_from_pasted(url: &str, expected_state: &str) -> Result<String, &'static str> {
+    use play_import::ImportError;
+    match play_tidal::parse_callback_url(url, expected_state) {
+        Ok(code) => Ok(code),
+        Err(ImportError::Cancelled) => Err("Se canceló la autorización en Tidal"),
+        Err(_) => Err("Esa dirección no trae un código válido"),
+    }
+}
+
+/// Whether a third-party adapter runs confined, for its card and its consent dialog.
+pub fn sandbox_line(available: bool, mode: SandboxMode) -> &'static str {
+    if !available {
+        return "Sandbox no disponible en este sistema.";
+    }
+    match mode {
+        SandboxMode::Auto => "Sandbox de macOS: activado.",
+        SandboxMode::Off => "Sin sandbox: el adaptador podrá leer tus archivos.",
+    }
+}
+
+/// Why installing an adapter folder failed, in words that say what to do. It never carries
+/// internal paths (the adapters folder, staging dirs) or secrets: the offending absolute
+/// prefix is replaced by what the user knows.
+pub fn install_error_text(error: &ExternalError, adapters_dir: &std::path::Path) -> String {
+    let utter = |detail: &str| utter_install_detail(detail, adapters_dir);
+    match error {
+        ExternalError::ConsentRequired => "Falta aprobar este adaptador antes de usarlo.".to_string(),
+        ExternalError::HashChanged => "El programa del adaptador cambió. Revísalo y apruébalo de nuevo.".to_string(),
+        ExternalError::Incompatible => "El adaptador habla otra versión del protocolo. Actualízalo.".to_string(),
+        ExternalError::Disabled => "El adaptador se cayó varias veces y quedó desactivado. Reactívalo.".to_string(),
+        ExternalError::Invalid(detail) => utter(detail),
+        ExternalError::Unavailable(detail) => utter(detail),
+        ExternalError::Network(detail) => utter(detail),
+        ExternalError::Cancelled => "Se canceló la petición.".to_string(),
+        ExternalError::Adapter(error) => format!("{error}."),
+    }
+}
+
+fn utter_install_detail(detail: &str, adapters_dir: &std::path::Path) -> String {
+    let mut text = detail.trim().to_string();
+    let internal = adapters_dir.to_string_lossy().into_owned();
+    if !internal.is_empty() {
+        text = text.replace(internal.as_str(), "la carpeta de adaptadores");
+    }
+    // Home dirs and tmp staging names are ours, never the user's: keep the words, drop the rest.
+    if text.contains("atic-play") || text.contains(".tmp-") {
+        text = text.split_once(" (").map(|(head, _)| head.to_string()).unwrap_or(text);
+    }
+    if !text.ends_with(['.', '!', '?']) {
+        text.push('.');
+    }
+    text
+}
+
 /// The sha256 as the consent dialog shows it: the first bytes, not the whole hash.
 pub fn short_hash(hash: &str) -> String {
     hash.chars().take(12).collect()
@@ -1211,5 +1301,94 @@ mod tests {
         for key in ["secret", "token", "passwd", "api_key", "apikey"] {
             assert!(!text.to_lowercase().contains(&format!("\"{key}\"")), "{text}");
         }
+    }
+
+    // ------------------------------------------------------------ the own-library imports
+
+    #[test]
+    fn import_states_read_in_spanish() {
+        assert_eq!(
+            ImportBusy::Connecting.progress_text(),
+            "Esperando tu autorización en el navegador…"
+        );
+        assert_eq!(
+            ImportBusy::Importing { done: 2, total: 9 }.progress_text(),
+            "Copiando playlists 2 de 9…"
+        );
+        assert_eq!(ImportBusy::Importing { done: 0, total: 0 }.progress_text(), "Copiando tu biblioteca…");
+        assert_eq!(
+            ImportBusy::Enriching { done: 3, total: 40 }.progress_text(),
+            "Completando ISRC 3 de 40…"
+        );
+        assert_eq!(ImportBusy::Enriching { done: 0, total: 0 }.progress_text(), "Completando ISRC…");
+        assert_eq!(ImportBusy::default(), ImportBusy::Connecting);
+    }
+
+    #[test]
+    fn a_pasted_tidal_url_only_counts_with_the_right_state() {
+        let code = tidal_code_from_pasted("https://mi.app/ya?code=code-1&state=state-1", "state-1").unwrap();
+        assert_eq!(code, "code-1");
+        // A denial is a cancellation, not a code.
+        assert_eq!(
+            tidal_code_from_pasted("https://mi.app/ya?error=access_denied&state=s", "s"),
+            Err("Se canceló la autorización en Tidal")
+        );
+        // A wrong state, a missing code or an empty address never counts.
+        for url in [
+            "https://mi.app/ya?code=c&state=other",
+            "https://mi.app/ya?state=s",
+            "https://mi.app/ya",
+            "",
+        ] {
+            assert_eq!(
+                tidal_code_from_pasted(url, "expected"),
+                Err("Esa dirección no trae un código válido"),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sandbox_state_reads_in_one_line() {
+        use play_external::SandboxMode;
+        assert_eq!(sandbox_line(true, SandboxMode::Auto), "Sandbox de macOS: activado.");
+        assert_eq!(
+            sandbox_line(true, SandboxMode::Off),
+            "Sin sandbox: el adaptador podrá leer tus archivos."
+        );
+        assert_eq!(
+            sandbox_line(false, SandboxMode::Auto),
+            "Sandbox no disponible en este sistema."
+        );
+        assert_eq!(sandbox_line(false, SandboxMode::Off), "Sandbox no disponible en este sistema.");
+    }
+
+    #[test]
+    fn install_errors_say_what_to_do_without_internal_paths() {
+        use std::path::Path;
+        let dir = Path::new("/Users/ana/Library/Application Support/atic-play/providers");
+        // What the user can fix is said as it is.
+        let hash = install_error_text(
+            &ExternalError::Invalid("el hash declarado no coincide con el ejecutable".into()),
+            dir,
+        );
+        assert_eq!(hash, "el hash declarado no coincide con el ejecutable.");
+        let installed = install_error_text(
+            &ExternalError::Invalid(
+                "ese adaptador ya está instalado (usa «sobrescribir» para reemplazarlo)".into(),
+            ),
+            dir,
+        );
+        assert!(installed.contains("ya está instalado"), "{installed}");
+        // Internal paths never leak: the adapters folder and staging dirs are redacted or cut.
+        let staging = format!(
+            "no se pudo instalar el adaptador (Permission denied (os error 13) {}/.demo.tmp-1-2)",
+            dir.display()
+        );
+        let text = install_error_text(&ExternalError::Invalid(staging), dir);
+        assert!(!text.contains("ana") && !text.contains(".tmp-"), "{text}");
+        assert!(text.contains("carpeta de adaptadores") || text.contains("no se pudo instalar"), "{text}");
+        // A cancelled install reads as itself.
+        assert_eq!(install_error_text(&ExternalError::Cancelled, dir), "Se canceló la petición.");
     }
 }
