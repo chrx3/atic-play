@@ -224,6 +224,15 @@ pub fn char_fill(at: f32, progress: f32, edge: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
+/// How bright one letter of the line being sung is, 0 to 1. The sung part is always fully lit: it
+/// must not wait for the row's own fade-in (`row_opacity`, a slow spring while the list scrolls
+/// to the new line), or the wave would run unseen under the animation and show up already
+/// half-way across when it ends. Only the part still to come keeps the row's own level.
+pub fn letter_level(row_opacity: f32, bright: f32) -> f32 {
+    let unsung = row_opacity.min(NEXT_OPACITY);
+    unsung + (1. - unsung) * bright
+}
+
 /// The width of the front of the wave for a line: [`WAVE_EDGE_CHARS`] characters in 0-to-1
 /// units of the line.
 pub fn wave_edge(text: &str) -> f32 {
@@ -1355,6 +1364,21 @@ mod tests {
             .map(|ch| &"sí tú"[ch.bytes.clone()])
             .collect();
         assert_eq!(joined, "sítú");
+    }
+
+    #[test]
+    fn the_sung_part_is_lit_even_while_the_row_is_still_fading_in() {
+        // The row of a new line starts at the dim level and fades in over the scroll: the wave
+        // must already show white where it has passed, from the first frame.
+        let mid_fade = 0.5;
+        assert_eq!(letter_level(mid_fade, 1.), 1., "sung letters are white at once");
+        assert_eq!(letter_level(mid_fade, 0.), mid_fade.min(NEXT_OPACITY), "the rest keeps the row's level");
+        let half = letter_level(mid_fade, 0.5);
+        assert!(half > NEXT_OPACITY && half < 1.);
+        // The row fully in does not change what a sung letter looks like.
+        assert_eq!(letter_level(1., 1.), 1.);
+        // And a row that is still dimmer than the next-line level keeps the dimmer one.
+        assert_eq!(letter_level(0.3, 0.), 0.3);
     }
 
     #[test]

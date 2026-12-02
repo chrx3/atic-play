@@ -31,7 +31,7 @@ use crate::ellipsis;
 use crate::icons::icon;
 use crate::lyrics_view::{
     Fill, Flow, Kind, NEXT_OPACITY, PAINT_HZ, Row, Type, active_row, anchor_for, breath, build_rows,
-    char_fill, dot_fill, extrapolate, followed_position, paints_by_itself, quantize_time,
+    char_fill, dot_fill, extrapolate, followed_position, letter_level, paints_by_itself, quantize_time,
     row_progress, sing_progress, split_chars, stack, until_next_row, until_next_step, wave_edge,
 };
 use crate::model::{Clock, LyricsState, Model, RepeatMode};
@@ -1110,7 +1110,7 @@ impl NowPlaying {
                     .iter()
                     .map(|letter| {
                         let bright = char_fill(letter.at, progress, edge);
-                        let level = unsung + (shown.opacity - unsung) * bright;
+                        let level = letter_level(shown.opacity, bright);
                         (
                             letter.bytes.clone(),
                             HighlightStyle {
