@@ -17,7 +17,7 @@ use gpui::{
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
-    Button, ButtonGroup, ButtonGroupItem, Card, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Popover, Scheme, Segment, SegmentedButtons,
+    Button, ButtonGroup, ButtonGroupItem, Card, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, PopDirection, Popover, Scheme, Segment, SegmentedButtons,
     Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress, corner,
     interaction::keyboard_focus,
     motion::{MotionSettings, animate_f32, clock, replay},
@@ -371,7 +371,7 @@ impl Render for MiniPlayer {
                             button.set(Some(here));
                         },
                         |_, _, _, _| {},
-                    )))
+                    ).size_full()))
                     .child(
                         IconButton::new("mini-volume-button", icon(volume_icon_name(volume)))
                             .size(px(40.))
@@ -677,6 +677,11 @@ pub struct NowPlaying {
     seek_generation: u64,
     /// Whether the speed menu is open (view-local).
     speed_open: bool,
+    /// The row of the speed, sleep and EQ buttons: a click on it is not "outside" the options
+    /// that float under it (see `quick_options`).
+    quick_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The left column of the sheet, to place the options under the buttons in it.
+    left_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Whether the sleep menu is open (view-local).
     sleep_open: bool,
     /// Last stats snapshot for the Detalles tab (~2 Hz, only while visible).
@@ -707,8 +712,10 @@ impl NowPlaying {
             seek_value: None,
             last_seek: Instant::now(),
             seek_generation: 0,
-            speed_open: false,
-            sleep_open: false,
+            speed_open: crate::dev::quick_options().0,
+            quick_bounds: Rc::new(Cell::new(None)),
+            left_bounds: Rc::new(Cell::new(None)),
+            sleep_open: crate::dev::quick_options().1,
             stats_cache: None,
             stats_at: Instant::now() - std::time::Duration::from_secs(10),
         }
@@ -1718,30 +1725,70 @@ impl Render for NowPlaying {
         };
         let eq = {
             let eq_model = self.model.clone();
+            let view = view.clone();
             Button::new("now-eq", "EQ")
                 .tonal()
                 .m3_size(M3ButtonSize::Xs)
                 .icon("gauge")
                 .tooltip("Ecualizador")
                 .on_click(move |_, _, cx| {
+                    view.update(cx, |view, cx| {
+                        view.speed_open = false;
+                        view.sleep_open = false;
+                        cx.notify();
+                    });
                     eq_model.update(cx, |model, cx| {
                         model.dialogs.eq_open = true;
                         cx.notify();
                     })
                 })
         };
+        let quick_bounds = self.quick_bounds.clone();
         let mut extra = div()
+            .relative()
             .flex()
             .items_center()
             .gap(px(8.))
             .pt(px(8.))
+            // Where the buttons are, to tell a click on them from a click outside the options.
+            .child(div().absolute().inset(px(0.)).child(canvas(
+                move |here, _, _| {
+                    quick_bounds.set(Some(here));
+                },
+                |_, _, _, _| {},
+            ).size_full()))
             .child(quick)
             .child(eq);
-        // The options open under the buttons as chips that wrap inside the column: a plain row
-        // of text buttons ran out of it and sat on top of the lyrics.
-        let options_row = || {
-            div().flex().flex_wrap().items_center().gap(px(6.)).w_full().pt(px(8.))
+        // The options float under the buttons over the sheet, as chips that wrap: opening them
+        // in the column pushed the volume and the queue count down and up on every press.
+        let options_row = || div().flex().flex_wrap().items_center().gap(px(6.)).w_full();
+        let quick_options = |row: gpui::Div| -> AnyElement {
+            let view = view.clone();
+            let bounds = self.quick_bounds.clone();
+            // Not anchored: an anchored popover is drawn deferred, and the sheet is already.
+            Popover::new("now-quick-popover")
+                .direction(PopDirection::Down)
+                .width(px(320.))
+                .padding(px(10.))
+                .radius(corner::L)
+                .gap(px(6.))
+                .on_dismiss(move |_, window, cx| {
+                    // A press on the buttons themselves toggles the options on its own.
+                    if bounds.get().is_some_and(|bounds| bounds.contains(&window.mouse_position())) {
+                        return;
+                    }
+                    view.update(cx, |view, cx| {
+                        if view.speed_open || view.sleep_open {
+                            view.speed_open = false;
+                            view.sleep_open = false;
+                            cx.notify();
+                        }
+                    });
+                })
+                .child(row)
+                .into_any_element()
         };
+        let mut options: Option<AnyElement> = None;
         if self.speed_open {
             let mut row = options_row();
             for step in crate::playback::SPEED_STEPS {
@@ -1766,7 +1813,7 @@ impl Render for NowPlaying {
                     }),
                 );
             }
-            extra = div().flex().flex_col().w_full().child(extra).child(row);
+            options = Some(quick_options(row));
         }
         if self.sleep_open {
             let mut row = options_row();
@@ -1828,13 +1875,27 @@ impl Render for NowPlaying {
                         }),
                 );
             }
-            extra = div().flex().flex_col().w_full().child(extra).child(row);
+            options = Some(quick_options(row));
         }
+        // Where the options go: right under the buttons, over what follows (the volume and the
+        // queue count), so opening them moves nothing. Last in the column to paint above it.
+        let options_top = match (self.quick_bounds.get(), self.left_bounds.get()) {
+            (Some(quick), Some(left)) => f32::from(quick.bottom() - left.top()) + 4.,
+            _ => 96.,
+        };
+        let left_bounds = self.left_bounds.clone();
         let left = div()
+            .relative()
             .flex()
             .flex_col()
             .flex_none()
             .w(px(340.))
+            .child(div().absolute().inset(px(0.)).child(canvas(
+                move |here, _, _| {
+                    left_bounds.set(Some(here));
+                },
+                |_, _, _, _| {},
+            ).size_full()))
             .child(stage)
             .child(title_row)
             .child(seek)
@@ -1847,7 +1908,10 @@ impl Render for NowPlaying {
                     .text_size(px(12.))
                     .text_color(s.on_surface_variant)
                     .child(format!("{queue_len} en la cola")),
-            );
+            )
+            .children(options.map(|options| {
+                div().absolute().top(px(options_top)).left(px(0.)).child(options)
+            }));
 
         let now_tab = self.model.read(cx).now_tab.min(2);
         let tabs = SegmentedButtons::new(

@@ -9,6 +9,8 @@
 //! - `ATIC_PLAY_OPEN=<state>`: see [`Open`].
 //! - `ATIC_PLAY_LYRICS_DEMO`, `ATIC_PLAY_LYRICS_AT`, `ATIC_PLAY_LYRICS_PAUSED`: see
 //!   [`lyrics_demo`].
+//! - `ATIC_PLAY_QUICK=speed|sleep`: the «Reproduciendo» sheet starts with the speed or the sleep
+//!   timer options open (see [`quick_options`]).
 //! - `ATIC_PLAY_SLOW=<factor>`: see [`slow_motion`].
 //! - `ATIC_PLAY_DISPLAY=<n>|primary`: see [`pick_display`]. In a review the window opens on the
 //!   second monitor by default.
@@ -153,6 +155,16 @@ pub fn lyrics_demo_paused() -> bool {
 /// letter by letter.
 pub fn lyrics_demo_speed() -> f32 {
     slow_motion().map_or(1., |factor| 1. / factor)
+}
+
+/// `ATIC_PLAY_QUICK=speed|sleep`: which options of the sheet start open, as (speed, sleep), so
+/// they can be looked at in a review without a click.
+pub fn quick_options() -> (bool, bool) {
+    match std::env::var("ATIC_PLAY_QUICK").ok().as_deref().map(str::trim) {
+        Some("speed") => (true, false),
+        Some("sleep") => (false, true),
+        _ => (false, false),
+    }
 }
 
 /// `ATIC_PLAY_SLOW=<factor>`: every animation of the app runs that many times slower (2 to 20),
