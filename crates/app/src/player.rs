@@ -10,18 +10,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, Font, FontFeatures,
+    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, ElementId, Entity, FocusHandle, Font, FontFeatures,
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Render, ScrollWheelEvent, SharedString,
     StatefulInteractiveElement, StyledText, Styled, TextRun, Window, canvas, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
-    ButtonGroup, ButtonGroupItem, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
-    Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress,
+    Button, ButtonGroup, ButtonGroupItem, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
+    Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress, corner,
+    interaction::keyboard_focus,
     motion::{MotionSettings, animate_f32, clock, replay},
     theme::{
-        alpha,
+        alpha, text,
         type_scale::{BODY_MEDIUM, HEADLINE_SMALL, TITLE_MEDIUM, TypeScaleExt},
     },
 };
@@ -29,6 +30,7 @@ use gpui_m3::{
 use crate::covers::CoverCache;
 use crate::ellipsis;
 use crate::icons::icon;
+use crate::sleep::SleepKind;
 use crate::lyrics_view::{
     Fill, Flow, Kind, NEXT_OPACITY, PAINT_HZ, Row, Type, active_row, anchor_for, breath, build_rows,
     char_fill, dot_fill, extrapolate, followed_position, letter_level, paints_by_itself, quantize_time,
@@ -153,67 +155,95 @@ impl Render for MiniPlayer {
             .as_ref()
             .map_or_else(|| "Elige algo en Inicio".to_string(), Track::subtitle);
 
-        let info = div()
-            .id("mini-info")
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .flex_shrink()
-            .min_w(px(124.))
-            .max_w(px(230.))
-            .cursor_pointer()
-            .on_click({
-                let model = model.clone();
-                move |_, _, cx| {
-                    model.update(cx, |model, cx| {
-                        model.now_open = true;
-                        cx.notify();
-                    })
+        let info = keyboard_focus(
+            div()
+                .id("mini-info")
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .flex_shrink()
+                .min_w(px(124.))
+                .max_w(px(230.))
+                .rounded(corner::M)
+                .cursor_pointer()
+                .hover({
+                    let hover = alpha(s.on_surface, 0.07);
+                    move |style| style.bg(hover)
+                })
+                .child(artwork)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .id("mini-title-text")
+                                .type_style(TITLE_MEDIUM)
+                                .text_size(px(14.))
+                                .tooltip(Tooltip::text(title.clone()))
+                                .child(ellipsis::carousel("mini-title", title).fade(s.surface_container_high)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_shrink()
+                                        .min_w_0()
+                                        .text_size(px(12.))
+                                        .text_color(s.on_surface_variant)
+                                        .child(ellipsis::ellipsis(subtitle)),
+                                )
+                                // A narrow bar keeps the room for the title and the controls.
+                                .children(
+                                    badge
+                                        .as_ref()
+                                        .filter(|_| layout.total)
+                                        .map(|badge| crate::badge::chip("mini-quality", badge)),
+                                ),
+                        ),
+                ),
+            &ElementId::from("mini-info"),
+            Corners::all(corner::M),
+            false,
+            window,
+            cx,
+        )
+        .on_click({
+            let model = model.clone();
+            move |_, _, cx| {
+                model.update(cx, |model, cx| {
+                    model.now_open = true;
+                    cx.notify();
+                })
+            }
+        })
+        .on_key_down({
+            let model = model.clone();
+            move |event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.as_str();
+                if key != "enter" && key != "space" {
+                    return;
                 }
-            })
-            .child(artwork)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .id("mini-title-text")
-                            .type_style(TITLE_MEDIUM)
-                            .text_size(px(14.))
-                            .tooltip(Tooltip::text(title.clone()))
-                            .child(ellipsis::carousel("mini-title", title).fade(s.surface_container_high)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex_shrink()
-                                    .min_w_0()
-                                    .text_size(px(12.))
-                                    .text_color(s.on_surface_variant)
-                                    .child(ellipsis::ellipsis(subtitle)),
-                            )
-                            // A narrow bar keeps the room for the title and the controls.
-                            .children(
-                                badge
-                                    .as_ref()
-                                    .filter(|_| layout.total)
-                                    .map(|badge| crate::badge::chip("mini-quality", badge)),
-                            ),
-                    ),
-            );
+                // Espacio is also the play/pause key of the window, so without this the
+                // focused info would both open the sheet and toggle playback.
+                cx.stop_propagation();
+                model.update(cx, |model, cx| {
+                    model.now_open = true;
+                    cx.notify();
+                })
+            }
+        });
 
         let mut controls = div().flex().items_center().gap(px(6.));
         if layout.extra {
             controls = controls.child(
                 IconButton::new("mini-shuffle", icon("shuffle"))
-                    .when(shuffle, |button| button.tonal())
+                    .selected(shuffle)
                     .size(px(40.))
                     .disabled(!has_track)
                     .tooltip(if shuffle {
@@ -252,7 +282,7 @@ impl Render for MiniPlayer {
                         "repeat"
                     }),
                 )
-                .when(repeat != RepeatMode::Off, |button| button.tonal())
+                .selected(repeat != RepeatMode::Off)
                 .size(px(40.))
                 .disabled(!has_track)
                 .tooltip(match repeat {
@@ -356,7 +386,7 @@ impl Render for MiniPlayer {
                     .right(px(0.))
                     .w(px(180.))
                     .p(px(14.))
-                    .rounded(px(16.))
+                    .rounded(corner::L)
                     .bg(s.surface_container_highest)
                     .shadow(gpui_m3::Elevation::Level2.shadow(&s))
                     .flex()
@@ -1163,7 +1193,7 @@ impl NowPlaying {
                 .w(px(panel_w))
                 .h(px(height))
                 .px(px(LYRIC_PAD))
-                .rounded(px(16.))
+                .rounded(corner::L)
                 .cursor_pointer()
                 .hover({
                     let hover = alpha(s.on_surface, 0.07);
@@ -1194,7 +1224,7 @@ impl NowPlaying {
                         div()
                             .absolute()
                             .inset_0()
-                            .rounded(px(16.))
+                            .rounded(corner::L)
                             .border_2()
                             .border_color(s.primary),
                     )
@@ -1308,14 +1338,14 @@ impl NowPlaying {
                         .gap(px(12.))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(text::LABEL)
                                 .text_color(s.on_surface_variant)
                                 .child(row.label.clone()),
                         )
                         .child(
                             div()
                                 .font(tabular(FontWeight::NORMAL))
-                                .text_size(px(12.5))
+                                .text_size(text::LABEL)
                                 .text_color(s.on_surface)
                                 .child(row.value.clone()),
                         ),
@@ -1538,7 +1568,7 @@ impl Render for NowPlaying {
             .pt(px(8.))
             .child(
                 IconButton::new("now-shuffle", icon("shuffle"))
-                    .when(shuffle, |button| button.tonal())
+                    .selected(shuffle)
                     .size(px(44.))
                     .disabled(!has_track)
                     .tooltip(if shuffle {
@@ -1574,7 +1604,7 @@ impl Render for NowPlaying {
                         "repeat"
                     }),
                 )
-                .when(repeat != RepeatMode::Off, |button| button.tonal())
+                .selected(repeat != RepeatMode::Off)
                 .size(px(44.))
                 .disabled(!has_track)
                 .tooltip(match repeat {
@@ -1602,12 +1632,13 @@ impl Render for NowPlaying {
 
         // Speed, sleep timer and EQ under the transport. The menus are view-local: they
         // only change what this sheet shows.
-        let (speed, sleep_active, sleep_text, _tech_open) = {
+        let (speed, sleep_active, sleep_text, sleep_kind, _tech_open) = {
             let m = self.model.read(cx);
             (
                 m.speed,
                 m.sleep.is_active(),
                 m.sleep.remaining_text(),
+                m.sleep.kind.clone(),
                 m.tech_open,
             )
         };
@@ -1702,12 +1733,14 @@ impl Render for NowPlaying {
             for minutes in [15u32, 30, 45, 60, 90] {
                 let model = self.model.clone();
                 let view = view.clone();
+                let active = sleep_kind == Some(SleepKind::Minutes(minutes));
                 row = row.child(
                     Chip::new(
                         SharedString::from(format!("now-sleep-{minutes}")),
                         format!("{minutes} min"),
                     )
                     .size(ChipSize::Small)
+                    .filter(active)
                     .muted(!has_track)
                     .inert(!has_track)
                     .on_click(move |_, _, cx| {
@@ -1726,6 +1759,7 @@ impl Render for NowPlaying {
                 row = row.child(
                     Chip::new("now-sleep-track", "Al terminar")
                         .size(ChipSize::Small)
+                        .filter(matches!(sleep_kind, Some(SleepKind::EndOfTrack { .. })))
                         .muted(!has_track)
                         .inert(!has_track)
                         .on_click(move |_, _, cx| {
@@ -1742,8 +1776,8 @@ impl Render for NowPlaying {
                 let model = self.model.clone();
                 let view = view.clone();
                 row = row.child(
-                    Chip::new("now-sleep-off", "Desactivar")
-                        .size(ChipSize::Small)
+                    Button::new("now-sleep-off", "Desactivar")
+                        .text()
                         .on_click(move |_, _, cx| {
                             let view = view.clone();
                             model.update(cx, |model, cx| model.cancel_sleep(cx));
@@ -1785,13 +1819,14 @@ impl Render for NowPlaying {
             ],
             now_tab,
         )
+        .sliding(true)
         .on_change(cx.processor(|view, index: usize, _, cx| {
             view.model.update(cx, |model, _| model.now_tab = index);
             view.tab_generation += 1;
             cx.notify();
         }));
 
-        // The tab change: the panel that arrives fades in and comes from below.
+        // The tab change: the panel that arrives fades in and comes from above.
         let change = replay("now-tab", self.tab_generation, CALM_SECS, window, cx);
         let (_, arrive) = split_transition(change);
 
@@ -2099,7 +2134,7 @@ fn note(s: &Scheme, text: &str) -> impl IntoElement {
         .min_h_0()
         .items_center()
         .justify_center()
-        .text_size(px(13.5))
+        .text_size(text::BODY)
         .text_color(s.on_surface_variant)
         .child(text.to_string())
 }
