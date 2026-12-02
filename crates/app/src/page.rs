@@ -727,17 +727,7 @@ impl Page {
                                 .absolute()
                                 .right(px(8.))
                                 .bottom(px(8.))
-                                .size(px(32.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(s.primary)
-                                .child(
-                                    Icon::new(icon(if playing { "waves" } else { "pause" }))
-                                        .size(px(18.))
-                                        .color(s.on_primary),
-                                ),
+                                .child(now_playing_badge(s, playing, 32.)),
                         )
                     })
                     .when(focused, |d| {
@@ -1020,11 +1010,7 @@ impl Page {
             ))
             .when(is_current, |d| {
                 // The current song keeps its mark when paused; a pause icon instead of the waves.
-                d.child(
-                    Icon::new(icon(if playing { "waves" } else { "pause" }))
-                        .size(px(18.))
-                        .color(if playing { s.primary } else { s.on_surface_variant }),
-                )
+                d.child(now_playing_badge(s, playing, 24.))
             })
             .child(
                 div()
@@ -2147,6 +2133,25 @@ impl Render for Page {
 }
 
 // ------------------------------------------------------------ shared pieces
+
+/// The "this is playing" badge, shared by the covers and the rows: a primary circle with waves
+/// while it sounds and a pause when it is stopped. `size` is the circle (32 on a cover, 24 in a
+/// row); the icon follows it.
+fn now_playing_badge(s: &Scheme, playing: bool, size: f32) -> AnyElement {
+    div()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(s.primary)
+        .child(
+            Icon::new(icon(if playing { "waves" } else { "pause" }))
+                .size(px(size * 0.5625))
+                .color(s.on_primary),
+        )
+        .into_any_element()
+}
 
 /// A cover, or a coloured stand-in that follows the theme until the real one arrives.
 pub(crate) fn art(
