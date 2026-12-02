@@ -353,9 +353,11 @@ fn the_adapter_sees_a_clean_environment() {
     assert_eq!(report.get("hasOtherToken").and_then(|value| value.as_bool()), Some(false));
     assert_eq!(report.get("aticProvider").and_then(|value| value.as_str()), Some("1"));
     assert_eq!(report.get("path").and_then(|value| value.as_str()), Some("/usr/bin:/bin:/usr/sbin:/sbin"));
+    // The adapter gets the real path of its data dir (macOS symlinks `/var`).
+    let child_data = report.get("aticDataDir").and_then(|value| value.as_str()).unwrap().to_string();
     assert_eq!(
-        report.get("aticDataDir").and_then(|value| value.as_str()),
-        Some(env.data_dir().to_string_lossy().as_ref())
+        std::fs::canonicalize(&child_data).unwrap(),
+        std::fs::canonicalize(env.data_dir()).unwrap()
     );
     // macOS symlinks `/var` to `/private/var`: compare canonical paths.
     let child_cwd = report.get("cwd").and_then(|value| value.as_str()).unwrap().to_string();

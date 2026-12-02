@@ -100,7 +100,7 @@ impl AdapterConnection {
                     tools_profile.as_deref(),
                 );
                 crate::sandbox::sandbox_wrap(mode, &executable, &manifest.args, &profile)
-                    .map(|(binary, argv)| (binary, argv, tmp))
+                    .map(|(binary, argv)| (binary, argv, canonical(&tmp)))
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -131,7 +131,8 @@ impl AdapterConnection {
         command.env("LANG", "es_CL.UTF-8");
         command.env("ATIC_PROVIDER", "1");
         command.env("NO_COLOR", "1");
-        command.env("ATIC_DATA_DIR", data_dir);
+        // The real path: inside the sandbox a symlinked `/var/...` cannot even be resolved.
+        command.env("ATIC_DATA_DIR", data_dir.canonicalize().unwrap_or_else(|_| data_dir.to_path_buf()));
         if let Some(tmp) = &sandbox_tmp {
             // Confined temp dir, only writable because the profile allows it.
             command.env("TMPDIR", tmp);
