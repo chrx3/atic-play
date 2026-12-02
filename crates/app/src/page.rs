@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use gpui::{FocusHandle, KeyDownEvent, 
     AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, Corners, ElementId, Entity,
-    Focusable, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    Focusable, Font, FontFeatures, FontStyle, FontWeight, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Render, ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, canvas,
     deferred, div, hsla, img, linear_color_stop, linear_gradient, px,
@@ -29,7 +29,8 @@ use gpui_m3::{
         self, MotionSettings, Spring, animate_color, animate_f32, entrance, key, presence, replay,
     }, search_field,
     theme::{
-        alpha,
+        alpha, corner,
+        text::{BODY, LABEL},
         type_scale::{
             BODY_MEDIUM, HEADLINE_SMALL, LABEL_MEDIUM, TITLE_LARGE, TypeScaleExt,
         },
@@ -95,6 +96,9 @@ pub struct Page {
     card_focus: HashMap<String, FocusHandle>,
     /// The same for the rows of a song list.
     row_focus: HashMap<String, FocusHandle>,
+    /// The audio failure already written to the log: the banner stays while it lasts, but the
+    /// log gets one line per failure instead of one per frame.
+    audio_warned: Option<String>,
 }
 
 /// Identifies a view in [`Page::view_scroll`]. Search is one place whatever the query.
@@ -183,6 +187,7 @@ impl Page {
             list_geom: Rc::new(RefCell::new(HashMap::new())),
             card_focus: HashMap::new(),
             row_focus: HashMap::new(),
+            audio_warned: None,
         }
     }
 
@@ -339,7 +344,7 @@ impl Page {
                     .min_h(px(40.))
                     .px(px(8.))
                     .py(px(4.))
-                    .rounded(px(if current { 12. } else { 20. }))
+                    .rounded(if current { corner::M } else { corner::LI })
                     .text_size(px(13.))
                     .text_color(if current {
                         s.on_secondary_container
@@ -394,7 +399,7 @@ impl Page {
                     .flex_col()
                     .gap(px(2.))
                     .p(px(8.))
-                    .rounded(px(28.))
+                    .rounded(corner::XL)
                     .bg(s.surface_container_high)
                     .opacity(p)
                     .shadow(Elevation::Level3.shadow(s))
@@ -458,17 +463,27 @@ impl Page {
         };
         let mut column = div().flex().flex_col().px(px(PAD)).pb(px(PAD + 24.));
         column = column.child(self.search_block(s, window, cx));
-        if let Some(error) = audio_error {
-            log::warn!("audio: {error}");
-            column = column.child(
-                div().pt(px(8.)).child(
-                    Banner::new("audio-banner")
-                        .subtle()
-                        .icon("alert")
-                        .title("Sin audio")
-                        .text("No se pudo abrir la salida de audio. Puedes explorar, pero no vas a escuchar nada."),
-                ),
-            );
+        match audio_error {
+            Some(error) => {
+                // This runs on every frame: the banner stays while the failure lasts, but the
+                // log gets one line per failure.
+                if self.audio_warned.as_deref() != Some(&error) {
+                    log::warn!("audio: {error}");
+                    self.audio_warned = Some(error.clone());
+                }
+                column = column.child(
+                    div().pt(px(8.)).child(
+                        Banner::new("audio-banner")
+                            .subtle()
+                            .icon("alert")
+                            .title("Sin audio")
+                            .text("No se pudo abrir la salida de audio. Puedes explorar, pero no vas a escuchar nada."),
+                    ),
+                );
+            }
+            None => {
+                self.audio_warned = None;
+            }
         }
         match home {
             Load::Idle | Load::Loading => {
@@ -476,7 +491,7 @@ impl Page {
                 column = column.child(
                     div()
                         .pt(px(20.))
-                        .text_size(px(13.5))
+                        .text_size(BODY)
                         .text_color(s.on_surface_variant)
                         .child("Cargando tu música…"),
                 );
@@ -911,7 +926,7 @@ impl Page {
             .flex()
             .flex_col()
             .p(px(8.))
-            .rounded(px(28.))
+            .rounded(corner::XL)
             .bg(s.surface_container_low);
         if let Some(row_h) = row_h
             && range.start > 0
@@ -989,6 +1004,15 @@ impl Page {
                 }))
             // The menu of the song (Me gusta, agregar a lista, a la cola) is on every row: albums,
             // playlists, Me gusta and Historial play as a queue, and need it as much as search does.
+            // The heart sits next to it, with the same look and rules as in the Biblioteca: when
+            // the source has no likes it leaves its place empty so the rows still line up.
+            .child(crate::library::heart(
+                &self.model,
+                Some(track),
+                format!("row-heart-{slot}-{index}-{}", track.id),
+                32.,
+                cx,
+            ))
             .child(crate::dialogs::song_menu_button(
                 &self.model,
                 track.clone(),
@@ -1005,7 +1029,8 @@ impl Page {
             .child(
                 div()
                     .w(px(44.))
-                    .text_size(px(12.5))
+                    .font(duration_font())
+                    .type_style(LABEL_MEDIUM)
                     .text_color(s.on_surface_variant)
                     .text_right()
                     .child(if track.duration.is_some() {
@@ -1075,7 +1100,7 @@ impl Page {
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded(px(20.))
+                        .rounded(corner::LI)
                         .border_2()
                         .border_color(s.primary),
                 )
@@ -1304,7 +1329,7 @@ impl Page {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(LABEL)
                                     .text_color(s.on_surface_variant)
                                     .child(meta),
                             )
@@ -1312,12 +1337,13 @@ impl Page {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.))
+                                    .gap(px(12.))
                                     .pt(px(12.))
-                                    .child(Button::new("album-play", "Reproducir").filled().on_click(play))
+                                    .child(Button::new("album-play", "Reproducir").filled().icon(icon("play")).on_click(play))
                                     .child(
                                         Button::new("album-shuffle", "Aleatorio")
                                             .tonal()
+                                            .icon(icon("shuffle"))
                                             .on_click(shuffle),
                                     ),
                             ),
@@ -1401,12 +1427,13 @@ impl Page {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(12.))
                             .pt(px(12.))
-                            .child(Button::new("artist-play", "Reproducir").filled().on_click(play))
+                            .child(Button::new("artist-play", "Reproducir").filled().icon(icon("play")).on_click(play))
                             .child(
                                 Button::new("artist-shuffle", "Aleatorio")
                                     .tonal()
+                                    .icon(icon("shuffle"))
                                     .on_click(shuffle),
                             ),
                     );
@@ -1516,7 +1543,7 @@ impl Page {
                             .child(label(s, "LISTA"))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(LABEL)
                                     .text_color(s.on_surface_variant)
                                     .child(list_line(tracks.len(), total_duration(&tracks))),
                             )
@@ -1524,16 +1551,18 @@ impl Page {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.))
+                                    .gap(px(12.))
                                     .pt(px(12.))
                                     .child(
                                         Button::new("playlist-play", "Reproducir")
                                             .filled()
+                                            .icon(icon("play"))
                                             .on_click(play),
                                     )
                                     .child(
                                         Button::new("playlist-shuffle", "Aleatorio")
                                             .tonal()
+                                            .icon(icon("shuffle"))
                                             .on_click(shuffle),
                                     ),
                             ),
@@ -1799,7 +1828,7 @@ impl Page {
                         .left(px((12. - width) / 2.))
                         .w(px(width))
                         .h(px(thumb_h))
-                        .rounded(px(4.))
+                        .rounded(corner::XS)
                         .bg(tone),
                 )
                 .child(grip),
@@ -2293,6 +2322,18 @@ fn track_line(track: &Track, hints: RowHints<'_>) -> String {
     }
 }
 
+/// The font of the row durations: every digit the same width, so the column does not move
+/// while the list loads. Same trick as the clocks in [`crate::player`].
+fn duration_font() -> Font {
+    Font {
+        family: gpui_m3::theme::FONT_FAMILY.into(),
+        features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])),
+        fallbacks: None,
+        weight: FontWeight::NORMAL,
+        style: FontStyle::Normal,
+    }
+}
+
 /// "14 canciones · 43 min".
 fn list_line(count: usize, total: std::time::Duration) -> String {
     let songs = match count {
@@ -2370,7 +2411,7 @@ fn skeleton_shelf(s: &Scheme, window: &mut Window, cx: &mut App) -> AnyElement {
                 .child(
                     div()
                         .size(px(COVER))
-                        .rounded(px(16.))
+                        .rounded(corner::L)
                         .bg(s.surface_container_high)
                         .opacity(pulse),
                 )
@@ -2393,7 +2434,7 @@ fn skeleton_shelf(s: &Scheme, window: &mut Window, cx: &mut App) -> AnyElement {
             div()
                 .w(px(190.))
                 .h(px(22.))
-                .rounded(px(8.))
+                .rounded(corner::S)
                 .bg(s.surface_container_high)
                 .opacity(pulse),
         )
@@ -2414,7 +2455,7 @@ pub(crate) fn loading_block(s: &Scheme, text: &str) -> AnyElement {
         .child(LoadingIndicator::new())
         .child(
             div()
-                .text_size(px(13.5))
+                .text_size(BODY)
                 .text_color(s.on_surface_variant)
                 .child(text.to_string()),
         )
@@ -2424,7 +2465,7 @@ pub(crate) fn loading_block(s: &Scheme, text: &str) -> AnyElement {
 fn no_results(s: &Scheme, what: &str) -> AnyElement {
     div()
         .py(px(40.))
-        .text_size(px(13.5))
+        .text_size(BODY)
         .text_color(s.on_surface_variant)
         .child(format!("No hay {what} para esta búsqueda."))
         .into_any_element()
@@ -2460,7 +2501,7 @@ fn empty_block(
         .child(
             div()
                 .max_w(px(460.))
-                .text_size(px(13.5))
+                .text_size(BODY)
                 .text_color(s.on_surface_variant)
                 .child(text.to_string()),
         )
@@ -2497,7 +2538,7 @@ fn hint_block(s: &Scheme, icon_name: &str, title: &str, text: &str) -> AnyElemen
         .child(
             div()
                 .max_w(px(460.))
-                .text_size(px(13.5))
+                .text_size(BODY)
                 .text_color(s.on_surface_variant)
                 .child(text.to_string()),
         )
