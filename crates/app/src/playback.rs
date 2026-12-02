@@ -605,3 +605,25 @@ mod discover_tests {
         assert!(discover_shelf(&seed, &same, &HashSet::new()).is_none());
     }
 }
+
+/// How long a song must have sounded before it is reported to YouTube Music: a song skipped in
+/// the first seconds is not a listen, and must not teach the recommendations.
+pub const LISTEN_REPORT_AFTER_SECS: f32 = 8.;
+
+/// Whether the song that started sounding `heard` seconds ago is to be reported now.
+pub fn listen_report_due(heard: f32, already_reported: bool) -> bool {
+    !already_reported && heard >= LISTEN_REPORT_AFTER_SECS
+}
+
+#[cfg(test)]
+mod listen_report_tests {
+    use super::*;
+
+    #[test]
+    fn a_song_is_reported_once_after_the_first_seconds() {
+        assert!(!listen_report_due(2., false), "skipped at once: not a listen");
+        assert!(!listen_report_due(LISTEN_REPORT_AFTER_SECS - 0.1, false));
+        assert!(listen_report_due(LISTEN_REPORT_AFTER_SECS, false));
+        assert!(!listen_report_due(60., true), "only once per play");
+    }
+}

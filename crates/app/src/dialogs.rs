@@ -1090,6 +1090,7 @@ fn listen_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let lb_toggle = toggle("listen-lb", prefs.listenbrainz_enabled, |prefs, on| prefs.listenbrainz_enabled = on);
     let lfm_toggle = toggle("listen-lfm", prefs.lastfm_enabled, |prefs, on| prefs.lastfm_enabled = on);
     let server_toggle = toggle("listen-server", prefs.report_server, |prefs, on| prefs.report_server = on);
+    let ytmusic_toggle = toggle("listen-ytmusic", prefs.report_ytmusic, |prefs, on| prefs.report_ytmusic = on);
 
     let lb_probe = {
         let model = model.clone();
@@ -1177,6 +1178,12 @@ fn listen_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             "Informar reproducciones a mi servidor",
             "Tu Subsonic o Jellyfin muestra lo que suena.".to_string(),
             server_toggle.into_any_element(),
+        ))
+        .child(account_row(
+            "listen-ytmusic-row",
+            "Registrar en YouTube Music",
+            "Lo que escuchas aquí entra al historial de tu cuenta de YouTube Music y mejora sus recomendaciones.".to_string(),
+            ytmusic_toggle.into_any_element(),
         ))
         .into_any_element()
 }

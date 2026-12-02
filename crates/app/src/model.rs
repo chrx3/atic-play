@@ -447,6 +447,9 @@ pub struct Model {
     discover_cache: std::collections::HashMap<String, Vec<Track>>,
     /// The last song put in `recent_plays`, so a song counts once per play.
     last_noted_play: Option<String>,
+    /// A YouTube Music song that started sounding and is still to be reported to its history:
+    /// (its id, when it started). Cleared when it is reported or another song takes over.
+    listen_pending: Option<(String, Instant)>,
     pub view: View,
     back: Vec<View>,
     nav_generation: u64,
@@ -605,6 +608,7 @@ impl Model {
             discover_generation: 0,
             discover_cache: std::collections::HashMap::new(),
             last_noted_play: None,
+            listen_pending: None,
             view: View::Home,
             back: Vec::new(),
             nav_generation: 0,
@@ -964,6 +968,30 @@ impl Model {
         .detach();
     }
 
+    /// Reports the song that sounds to the history of YouTube Music once it has been heard for a
+    /// few seconds, on a background thread. A failure is only logged: the song plays regardless.
+    fn report_listen_when_due(&mut self) {
+        let Some((id, since)) = self.listen_pending.clone() else {
+            return;
+        };
+        if self.current.as_ref().map(|track| track.id.as_str()) != Some(id.as_str()) {
+            self.listen_pending = None;
+            return;
+        }
+        if !crate::playback::listen_report_due(since.elapsed().as_secs_f32(), false) {
+            return;
+        }
+        self.listen_pending = None;
+        let hub = self.hub.clone();
+        std::thread::Builder::new()
+            .name("ytmusic-history".to_string())
+            .spawn(move || match hub.report_listen(&id) {
+                Ok(()) => log::info!("YouTube Music: listen recorded"),
+                Err(err) => log::warn!("YouTube Music: could not record the listen: {err}"),
+            })
+            .ok();
+    }
+
     /// A song started to sound here: it goes to the front of the recent plays (kept on disk) and
     /// the home page is marked to be fetched again.
     fn note_play(&mut self, track: &Track) {
@@ -971,6 +999,11 @@ impl Model {
             return;
         }
         self.last_noted_play = Some(track.id.clone());
+        // Only a real YouTube Music session tells YouTube what it hears.
+        self.listen_pending = (self.persist_session
+            && settings::listen().report_ytmusic
+            && ids::provider_of(&track.id) == Some("ytm"))
+        .then(|| (track.id.clone(), Instant::now()));
         crate::playback::remember_play(&mut self.recent_plays, track, crate::playback::RECENT_PLAYS);
         // A review window (fake songs, an empty profile) must not write over the user's list.
         if self.persist_session {
@@ -2768,6 +2801,7 @@ impl Model {
                 self.scrobble_sounding();
             }
             self.scrobble_watch.sounding(position);
+            self.report_listen_when_due();
             // Skipped silence jumps the clock past whole seconds: diff the engine counter so the
             // jumped song time counts as heard instead of looking like a seek.
             let skipped = self.audio.skipped_secs();

@@ -32,6 +32,10 @@ pub struct ListenPrefs {
     /// Tell the user's own server (Subsonic, Jellyfin) what is playing. On by default.
     #[serde(default = "default_true")]
     pub report_server: bool,
+    /// Tell YouTube Music what is heard here, so its history and recommendations learn it. On
+    /// by default; only does anything for a signed-in YouTube Music account.
+    #[serde(default = "default_true")]
+    pub report_ytmusic: bool,
 }
 
 impl Default for ListenPrefs {
@@ -42,6 +46,7 @@ impl Default for ListenPrefs {
             lastfm_enabled: false,
             lastfm_username: String::new(),
             report_server: true,
+            report_ytmusic: true,
         }
     }
 }
@@ -66,6 +71,9 @@ impl ListenPrefs {
         }
         if let Some(report) = flag("report_server") {
             prefs.report_server = report;
+        }
+        if let Some(report) = flag("report_ytmusic") {
+            prefs.report_ytmusic = report;
         }
         for (key, slot) in [
             ("listenbrainz_username", &mut prefs.listenbrainz_username),
@@ -482,6 +490,9 @@ mod tests {
         assert!(prefs.report_server);
         assert_eq!(ListenPrefs::from_value(&serde_json::json!("roto")), ListenPrefs::default());
         assert!(ListenPrefs::default().report_server, "reporting to your own server is on by default");
+        assert!(ListenPrefs::default().report_ytmusic, "telling YouTube Music is on by default");
+        let prefs = ListenPrefs::from_value(&serde_json::json!({ "report_ytmusic": false }));
+        assert!(!prefs.report_ytmusic);
     }
 
     #[test]

@@ -740,6 +740,26 @@ impl Client {
         Ok(parse::queue_songs(&answer))
     }
 
+    /// Tells YouTube Music that the signed-in account listened to `video_id`, the way the web
+    /// player does when a song starts: its history, and so «Vuelve a escucharlo» and the
+    /// recommendations, learn it. Does nothing without a session.
+    ///
+    /// The tracking address comes from a `player` request of the signed-in web client (the audio
+    /// clients are anonymous, so theirs would not be the account's) and is pinged once.
+    pub fn report_playback(&self, video_id: &str) -> Result<()> {
+        if !self.is_signed_in() {
+            return Ok(());
+        }
+        let mut body = Map::new();
+        body.insert("videoId".to_string(), Value::from(video_id));
+        body.insert("contentCheckOk".to_string(), Value::from(true));
+        body.insert("racyCheckOk".to_string(), Value::from(true));
+        let answer = self.http.post("player", &http::WEB, body)?;
+        let base = parse::playback_tracking_url(&answer)
+            .ok_or_else(|| Error::Parse("el reproductor no trajo dirección de seguimiento".to_string()))?;
+        self.http.get_signed(&parse::playback_ping_url(&base, &parse::random_cpn()))
+    }
+
     /// The best audio stream the `play-audio` crate can decode (AAC in MP4 for now).
     pub fn stream(&self, video_id: &str) -> Result<Stream> {
         let mut last_reason = None;

@@ -850,3 +850,54 @@ fn created_playlists_and_edit_statuses_are_read() {
     assert!(playlist_edit_status(&json!({})).is_ok());
     assert!(playlist_edit_status(&json!({ "status": "STATUS_FAILED" })).is_err());
 }
+
+#[test]
+fn the_tracking_url_comes_from_the_player_response() {
+    let answer = serde_json::json!({
+        "playbackTracking": {
+            "videostatsPlaybackUrl": { "baseUrl": "https://s.youtube.com/api/stats/playback?ns=yt&docid=abc" }
+        }
+    });
+    assert_eq!(
+        playback_tracking_url(&answer).as_deref(),
+        Some("https://s.youtube.com/api/stats/playback?ns=yt&docid=abc")
+    );
+    assert_eq!(playback_tracking_url(&serde_json::json!({})), None);
+    assert_eq!(
+        playback_tracking_url(&serde_json::json!({"playbackTracking": {"videostatsPlaybackUrl": {"baseUrl": ""}}})),
+        None
+    );
+}
+
+#[test]
+fn the_ping_only_goes_to_youtube_over_https() {
+    assert!(is_youtube_https("https://s.youtube.com/api/stats/playback?ns=yt"));
+    assert!(is_youtube_https("https://youtube.com/x"));
+    assert!(!is_youtube_https("http://s.youtube.com/api"), "plain http would leak the cookies");
+    assert!(!is_youtube_https("https://evil.example/s.youtube.com"));
+    assert!(!is_youtube_https("https://notyoutube.com/x"));
+    assert!(!is_youtube_https("https://s.youtube.com@evil.example/x"));
+    assert!(!is_youtube_https("https://youtube.com.evil.example/x"));
+    assert!(!is_youtube_https(""));
+}
+
+#[test]
+fn the_ping_url_gets_the_web_players_parameters() {
+    assert_eq!(
+        playback_ping_url("https://s.youtube.com/api/stats/playback?ns=yt", "ABCDEFGHIJKLMNOP"),
+        "https://s.youtube.com/api/stats/playback?ns=yt&cpn=ABCDEFGHIJKLMNOP&ver=2&c=WEB_REMIX"
+    );
+    assert_eq!(
+        playback_ping_url("https://s.youtube.com/api/stats/playback", "ABCDEFGHIJKLMNOP"),
+        "https://s.youtube.com/api/stats/playback?cpn=ABCDEFGHIJKLMNOP&ver=2&c=WEB_REMIX"
+    );
+}
+
+#[test]
+fn a_playback_nonce_is_sixteen_url_safe_characters_and_never_repeats() {
+    let first = random_cpn();
+    let second = random_cpn();
+    assert_eq!(first.len(), 16);
+    assert!(first.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+    assert_ne!(first, second);
+}

@@ -186,6 +186,31 @@ impl Http {
         self.auth.is_some()
     }
 
+    /// GETs `url` as the signed-in browser: the ping that makes YouTube add a song to the
+    /// account's history. Never retried (a second delivery would count the song twice), and
+    /// refused for anything but https youtube.com, since it carries the account's cookies.
+    /// Does nothing when there is no session.
+    pub(crate) fn get_signed(&self, url: &str) -> Result<()> {
+        let Some(auth) = self.auth.as_ref() else {
+            return Ok(());
+        };
+        if !crate::parse::is_youtube_https(url) {
+            return Err(Error::Parse("la dirección de seguimiento no es de YouTube".to_string()));
+        }
+        let authorization = auth.authorization(auth::now_seconds());
+        self.agent
+            .get(url)
+            .header("Cookie", auth.cookies())
+            .header("Authorization", authorization.as_str())
+            .header("X-Goog-AuthUser", "0")
+            .header("Origin", ORIGIN)
+            .header("Referer", "https://music.youtube.com/")
+            .header("User-Agent", WEB_USER_AGENT)
+            .call()
+            .map_err(|err| transport_failure("playback", &err).error)?;
+        Ok(())
+    }
+
     fn session(&self) -> Session {
         self.state
             .read()

@@ -287,6 +287,10 @@ impl Provider for YtMusicSource {
 
     /// YouTube Music has one stream per song: `request.max` cannot lower it, and the format that
     /// comes back says what it really is.
+    fn report_listen(&self, native_id: &str) -> Result<(), ProviderError> {
+        self.call(|client| client.report_playback(native_id))
+    }
+
     fn stream(&self, native_id: &str, _request: &StreamRequest) -> Result<StreamInfo, ProviderError> {
         let stream = self.call(|c| c.stream(native_id))?;
         Ok(stream_info(stream, Instant::now(), SystemTime::now()))

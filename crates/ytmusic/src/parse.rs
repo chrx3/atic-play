@@ -1802,3 +1802,53 @@ pub(crate) fn stream_from_player(
 #[cfg(test)]
 #[path = "parse_tests.rs"]
 mod tests;
+
+/// The address the web player pings to make YouTube add a song to the account's history, from
+/// the `player` response of the signed-in web client (`playbackTracking.videostatsPlaybackUrl`).
+pub(crate) fn playback_tracking_url(root: &Value) -> Option<String> {
+    at(root, &["playbackTracking", "videostatsPlaybackUrl", "baseUrl"])
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .map(str::to_string)
+}
+
+/// Whether `url` is an https address of youtube.com (or a subdomain): the signed ping carries
+/// the account's cookies and must never be sent anywhere else.
+pub(crate) fn is_youtube_https(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // A user-info part (`https://youtube.com@evil.example/`) is not a youtube host.
+    !host.contains('@') && !host.contains(':') && (host == "youtube.com" || host.ends_with(".youtube.com"))
+}
+
+/// The tracking address with the parameters the web player adds: a client playback nonce, the
+/// protocol version and the client name.
+pub(crate) fn playback_ping_url(base: &str, cpn: &str) -> String {
+    let separator = if base.contains('?') { '&' } else { '?' };
+    format!("{base}{separator}cpn={cpn}&ver=2&c=WEB_REMIX")
+}
+
+/// A client playback nonce: 16 characters of the alphabet YouTube uses, different each time
+/// (from the clock and a counter: it identifies one playback, it is not a secret).
+pub(crate) fn random_cpn() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    static COUNTER: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    let mut state = nanos ^ COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    (0..16)
+        .map(|_| {
+            // splitmix64
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_133E_B11B);
+            z ^= z >> 31;
+            ALPHABET[(z & 63) as usize] as char
+        })
+        .collect()
+}

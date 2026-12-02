@@ -129,6 +129,13 @@ pub trait Provider: Send + Sync + 'static {
         Err(ProviderError::Unsupported)
     }
 
+    /// Tells the service that the user started listening to `native_id`, so the history the
+    /// service keeps and the recommendations it builds from it learn the song. Only for services
+    /// with a history of their own (YouTube Music); `Unsupported` for the rest.
+    fn report_listen(&self, _native_id: &str) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
     // ------------------------------------------------------------ the account
 
     fn liked_songs(&self) -> Result<Vec<Track>, ProviderError> {

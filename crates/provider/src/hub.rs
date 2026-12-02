@@ -178,6 +178,13 @@ impl Hub {
         Ok(qualify_tracks(provider.up_next(native)?, owner_of(track_id)))
     }
 
+    /// Tells the owner of `track_id` that the user is listening to it (see
+    /// [`Provider::report_listen`]).
+    pub fn report_listen(&self, track_id: &str) -> Result<(), ProviderError> {
+        let (provider, native) = self.route(track_id)?;
+        provider.report_listen(native)
+    }
+
     /// A stream straight from the owner of `track_id`, with no matching or fallback. Playback
     /// goes through [`resolve`](crate::resolve) instead.
     pub fn stream(&self, track_id: &str, request: &StreamRequest) -> Result<StreamInfo, ProviderError> {

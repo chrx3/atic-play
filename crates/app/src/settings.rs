@@ -1573,6 +1573,7 @@ mod tests {
                 lastfm_enabled: true,
                 lastfm_username: "ana_fm".into(),
                 report_server: false,
+                report_ytmusic: false,
             },
             ..Settings::default()
         };
