@@ -620,7 +620,7 @@ fn not_found_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyEle
     let s = *Theme::of(cx);
     Dialog::new("not-found")
         .on_dismiss(dismiss(model))
-        .icon(icon("music"))
+        .icon("search")
         .title(format!("No encontré «{}»", track.title))
         .width(px(430.))
         .child(
