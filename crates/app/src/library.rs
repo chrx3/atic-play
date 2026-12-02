@@ -214,6 +214,16 @@ impl Default for Library {
 }
 
 impl Library {
+    /// The newest liked songs of every source that has them loaded, at most `per_source` each:
+    /// what the home page starts its recommendations from.
+    pub fn liked_songs(&self, per_source: usize) -> Vec<Track> {
+        self.lists
+            .values()
+            .filter_map(|lists| lists.liked.ready())
+            .flat_map(|list| list.iter().take(per_source).cloned())
+            .collect()
+    }
+
     pub fn new(chosen: Option<String>) -> Self {
         Self {
             tab: LibTab::Liked,

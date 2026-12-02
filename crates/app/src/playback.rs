@@ -462,3 +462,146 @@ mod recent_plays_tests {
         assert_eq!(ids(&merged[0]), ["p", "s"]);
     }
 }
+
+/// The home shelves with the discovery shelves after «Vuelve a escucharlo» (or first, when there
+/// is none): the page opens with what was heard, then with what could be next.
+pub fn with_discovery(mut shelves: Vec<Shelf>, discover: &[Shelf]) -> Vec<Shelf> {
+    if discover.is_empty() {
+        return shelves;
+    }
+    let again = |shelf: &Shelf| {
+        let title = shelf.title.to_lowercase();
+        title.contains("escucharlo") || title.contains("listen again") || title.contains("volver a escuchar")
+    };
+    let at = shelves.iter().position(again).map_or(0, |index| index + 1);
+    for (offset, shelf) in discover.iter().enumerate() {
+        shelves.insert(at + offset, shelf.clone());
+    }
+    shelves
+}
+
+/// A song the discovery shelves start from, and why: heard here or liked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiscoverSeed {
+    pub track: Track,
+    pub liked: bool,
+}
+
+/// How many discovery shelves the home page shows at most.
+pub const DISCOVER_SHELVES: usize = 3;
+
+/// The songs to ask «what comes next» of: the latest heard, one per artist so the shelves do not
+/// repeat each other, and a liked song from yet another artist. Two plays and a like at most (a
+/// third play when nothing is liked).
+pub fn discover_seeds(recent: &[Track], liked: &[Track]) -> Vec<DiscoverSeed> {
+    let mut seeds: Vec<DiscoverSeed> = Vec::new();
+    let taken = |seeds: &[DiscoverSeed], artist: &str| seeds.iter().any(|seed| seed.track.artist == artist);
+    let like = liked.iter().find(|track| !recent.iter().take(DISCOVER_SHELVES).any(|r| r.artist == track.artist));
+    let plays = if like.is_some() { DISCOVER_SHELVES - 1 } else { DISCOVER_SHELVES };
+    for track in recent {
+        if seeds.len() >= plays {
+            break;
+        }
+        if !track.artist.is_empty() && !taken(&seeds, &track.artist) {
+            seeds.push(DiscoverSeed { track: track.clone(), liked: false });
+        }
+    }
+    if let Some(track) = like
+        && !taken(&seeds, &track.artist)
+    {
+        seeds.push(DiscoverSeed { track: track.clone(), liked: true });
+    }
+    seeds
+}
+
+/// The shelf for one seed: what the radio of the song offers, without what is already known
+/// (played or liked), the song itself, repeats or the same artist's own songs more than a few
+/// times. `None` when too little is left to make a shelf of.
+pub fn discover_shelf(seed: &DiscoverSeed, candidates: &[Track], known: &std::collections::HashSet<String>) -> Option<Shelf> {
+    const MIN: usize = 4;
+    const MAX: usize = 12;
+    const SAME_ARTIST: usize = 3;
+    let mut seen = std::collections::HashSet::new();
+    let mut same_artist = 0;
+    let mut cards = Vec::new();
+    for track in candidates {
+        if track.id == seed.track.id || known.contains(&track.id) || !seen.insert(track.id.clone()) {
+            continue;
+        }
+        if track.artist == seed.track.artist {
+            same_artist += 1;
+            if same_artist > SAME_ARTIST {
+                continue;
+            }
+        }
+        cards.push(Card::Song(track.clone()));
+        if cards.len() >= MAX {
+            break;
+        }
+    }
+    (cards.len() >= MIN).then(|| Shelf {
+        title: if seed.liked {
+            format!("Porque te gustó «{}»", seed.track.title)
+        } else {
+            format!("Porque escuchaste «{}»", seed.track.title)
+        },
+        cards,
+    })
+}
+
+#[cfg(test)]
+mod discover_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn song(id: &str, artist: &str) -> Track {
+        Track { id: id.into(), title: format!("t-{id}"), artist: artist.into(), ..Track::default() }
+    }
+
+    #[test]
+    fn seeds_are_one_per_artist_and_a_like_from_another() {
+        let recent = vec![song("1", "A"), song("2", "A"), song("3", "B"), song("4", "C")];
+        let liked = vec![song("l1", "A"), song("l2", "D")];
+        let seeds = discover_seeds(&recent, &liked);
+        let ids: Vec<&str> = seeds.iter().map(|s| s.track.id.as_str()).collect();
+        // Two plays (A, B) and the first liked song of an artist not in the latest plays.
+        assert_eq!(ids, ["1", "3", "l2"]);
+        assert_eq!(seeds.iter().map(|s| s.liked).collect::<Vec<_>>(), [false, false, true]);
+        // With nothing liked, three plays.
+        let only_plays = discover_seeds(&recent, &[]);
+        assert_eq!(only_plays.len(), 3);
+        // With nothing at all, no seeds.
+        assert!(discover_seeds(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn the_shelf_leaves_out_what_is_known_and_repeats() {
+        let seed = DiscoverSeed { track: song("s", "A"), liked: false };
+        let candidates = vec![
+            song("s", "A"),          // the seed itself
+            song("known", "B"),      // already played
+            song("n1", "B"),
+            song("n1", "B"),         // repeated
+            song("n2", "C"),
+            song("n3", "D"),
+            song("n4", "E"),
+        ];
+        let known: HashSet<String> = ["known".to_string()].into();
+        let shelf = discover_shelf(&seed, &candidates, &known).expect("enough new songs");
+        let ids: Vec<String> = shelf.cards.iter().map(|c| match c { Card::Song(t) => t.id.clone(), _ => String::new() }).collect();
+        assert_eq!(ids, ["n1", "n2", "n3", "n4"]);
+        assert_eq!(shelf.title, "Porque escuchaste «t-s»");
+        let liked = DiscoverSeed { track: song("s", "A"), liked: true };
+        assert_eq!(discover_shelf(&liked, &candidates, &known).unwrap().title, "Porque te gustó «t-s»");
+    }
+
+    #[test]
+    fn too_few_new_songs_make_no_shelf_and_one_artist_does_not_fill_it() {
+        let seed = DiscoverSeed { track: song("s", "A"), liked: false };
+        let few = vec![song("a", "B"), song("b", "C")];
+        assert!(discover_shelf(&seed, &few, &HashSet::new()).is_none());
+        let same: Vec<Track> = (0..10).map(|i| song(&format!("x{i}"), "A")).collect();
+        // Only three of the seed's own artist, so the shelf stays below the minimum.
+        assert!(discover_shelf(&seed, &same, &HashSet::new()).is_none());
+    }
+}

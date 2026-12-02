@@ -34,7 +34,7 @@ use crate::settings;
 /// The home shelves with the recent plays in them, and what they were built from: the
 /// generation of the fetched home and the song that was first among the plays.
 struct HomeView {
-    key: (u64, Option<String>),
+    key: (u64, Option<String>, u64),
     shelves: Arc<Vec<Shelf>>,
 }
 
@@ -438,6 +438,13 @@ pub struct Model {
     home_fetched: Option<Instant>,
     /// The home shelves with the recent plays in them, kept for the page.
     home_view: std::cell::RefCell<Option<HomeView>>,
+    /// The discovery shelves of the home page («Porque escuchaste…»), built from what was heard
+    /// and liked; `discover_version` changes with them, and the radio of each seed is kept in
+    /// `discover_cache` so a refresh does not ask again.
+    pub discover: Vec<Shelf>,
+    discover_version: u64,
+    discover_generation: u64,
+    discover_cache: std::collections::HashMap<String, Vec<Track>>,
     /// The last song put in `recent_plays`, so a song counts once per play.
     last_noted_play: Option<String>,
     pub view: View,
@@ -589,10 +596,14 @@ impl Model {
             dialogs: crate::dialogs::Dialogs::new(cx),
             sources: crate::sources_ui::SourcesState::new(cx),
             home: Load::Loading,
-            recent_plays: settings::recent_plays().iter().map(Track::from).collect(),
+            recent_plays: Vec::new(),
             home_stale: false,
             home_fetched: None,
             home_view: std::cell::RefCell::new(None),
+            discover: Vec::new(),
+            discover_version: 0,
+            discover_generation: 0,
+            discover_cache: std::collections::HashMap::new(),
             last_noted_play: None,
             view: View::Home,
             back: Vec::new(),
@@ -674,6 +685,10 @@ impl Model {
         model.persist_session = !providers::is_fake(&model.hub)
             && std::env::var_os("ATIC_PLAY_OPEN").is_none()
             && std::env::var_os("ATIC_PLAY_SEED").is_none();
+        // What was played here comes from the user's file only in a real session.
+        if model.persist_session {
+            model.recent_plays = settings::recent_plays().iter().map(Track::from).collect();
+        }
         cx.observe(&covers, |model, covers, cx| {
             let Some(track) = model.current.clone() else {
                 return;
@@ -836,7 +851,10 @@ impl Model {
                 model.home = match result {
                     Ok(shelves) => {
                         log::info!("home: {} shelves", shelves.len());
-                        Load::Ready(Arc::new(shelves))
+                        model.home = Load::Ready(Arc::new(shelves));
+                        model.refresh_discover(cx);
+                        cx.notify();
+                        return;
                     }
                     Err(err) if quiet && model.home.ready().is_some() => {
                         log::warn!("home refresh failed, keeping the old one: {err}");
@@ -860,18 +878,90 @@ impl Model {
         let Load::Ready(shelves) = &self.home else {
             return self.home.clone();
         };
-        if self.recent_plays.is_empty() {
+        if self.recent_plays.is_empty() && self.discover.is_empty() {
             return self.home.clone();
         }
-        let key = (self.home_generation, self.recent_plays.first().map(|track| track.id.clone()));
+        let key = (
+            self.home_generation,
+            self.recent_plays.first().map(|track| track.id.clone()),
+            self.discover_version,
+        );
         let mut cache = self.home_view.borrow_mut();
         if cache.as_ref().is_none_or(|view| view.key != key) {
+            let merged = crate::playback::shelves_with_recent_plays(shelves, &self.recent_plays);
             *cache = Some(HomeView {
                 key,
-                shelves: Arc::new(crate::playback::shelves_with_recent_plays(shelves, &self.recent_plays)),
+                shelves: Arc::new(crate::playback::with_discovery(merged, &self.discover)),
             });
         }
         Load::Ready(cache.as_ref().map_or_else(|| shelves.clone(), |view| view.shelves.clone()))
+    }
+
+    /// Builds the discovery shelves: the radio of a few songs heard or liked, without what is
+    /// already known. Slow (one request per seed), so it runs in the background and the page
+    /// shows the shelves when they arrive; the radio of each seed is kept for the session.
+    fn refresh_discover(&mut self, cx: &mut Context<Self>) {
+        let liked = self.library.liked_songs(30);
+        let seeds = crate::playback::discover_seeds(&self.recent_plays, &liked);
+        self.discover_generation += 1;
+        let generation = self.discover_generation;
+        if seeds.is_empty() {
+            if !self.discover.is_empty() {
+                self.discover.clear();
+                self.discover_version += 1;
+            }
+            return;
+        }
+        let known: std::collections::HashSet<String> = self
+            .recent_plays
+            .iter()
+            .chain(liked.iter())
+            .map(|track| track.id.clone())
+            .collect();
+        let cached = self.discover_cache.clone();
+        let hub = self.hub.clone();
+        cx.spawn(async move |this, cx| {
+            let fetched = cx
+                .background_spawn(async move {
+                    seeds
+                        .into_iter()
+                        .map(|seed| {
+                            let tracks = cached
+                                .get(&seed.track.id)
+                                .cloned()
+                                .or_else(|| hub.up_next(&seed.track.id).ok());
+                            (seed, tracks)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |model, cx| {
+                if model.discover_generation != generation {
+                    return;
+                }
+                if model.discover_cache.len() > 24 {
+                    model.discover_cache.clear();
+                }
+                for (seed, tracks) in &fetched {
+                    if let Some(tracks) = tracks {
+                        model.discover_cache.insert(seed.track.id.clone(), tracks.clone());
+                    }
+                }
+                model.discover = fetched
+                    .iter()
+                    .filter_map(|(seed, tracks)| {
+                        tracks
+                            .as_ref()
+                            .and_then(|tracks| crate::playback::discover_shelf(seed, tracks, &known))
+                    })
+                    .collect();
+                log::info!("discovery: {} shelves", model.discover.len());
+                model.discover_version += 1;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A song started to sound here: it goes to the front of the recent plays (kept on disk) and
@@ -882,7 +972,10 @@ impl Model {
         }
         self.last_noted_play = Some(track.id.clone());
         crate::playback::remember_play(&mut self.recent_plays, track, crate::playback::RECENT_PLAYS);
-        settings::save_recent_plays(self.recent_plays.iter().map(settings::SavedTrack::from).collect());
+        // A review window (fake songs, an empty profile) must not write over the user's list.
+        if self.persist_session {
+            settings::save_recent_plays(self.recent_plays.iter().map(settings::SavedTrack::from).collect());
+        }
         self.home_stale = true;
     }
 
