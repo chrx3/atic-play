@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, Corners, ElementId, Entity, FocusHandle, Font, FontFeatures,
+    AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Corner, Corners, ElementId, Entity, FocusHandle, Font, FontFeatures,
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ParentElement, Pixels, Render, ScrollWheelEvent, SharedString,
-    StatefulInteractiveElement, StyledText, Styled, TextRun, Window, canvas, div,
+    StatefulInteractiveElement, StyleRefinement, StyledText, Styled, TextRun, Window, canvas, div,
     linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_m3::{
-    Button, ButtonGroup, ButtonGroupItem, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Scheme, Segment, SegmentedButtons,
+    Button, ButtonGroup, ButtonGroupItem, Card, Chip, ChipSize, Icon, IconButton, ListItem, LoadingIndicator, M3ButtonSize, Popover, Scheme, Segment, SegmentedButtons,
     Shape, ShapeName, Slider, SliderSize, Theme, Tooltip, WavyProgress, corner,
     interaction::keyboard_focus,
     motion::{MotionSettings, animate_f32, clock, replay},
@@ -52,8 +52,8 @@ pub struct MiniPlayer {
     covers: Entity<CoverCache>,
     /// How wide the bar was the last time it was laid out: what decides what fits in it.
     width: Rc<Cell<f32>>,
-    /// Where the volume popover is, to know when a click lands inside it.
-    popover: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Where the volume button is, to tell its own click apart from a click outside the popover.
+    volume_button: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Whether the volume popover is open (in narrow windows).
     volume_open: bool,
 }
@@ -73,7 +73,7 @@ impl MiniPlayer {
             clock,
             covers,
             width: Rc::new(Cell::new(0.)),
-            popover: Rc::new(Cell::new(None)),
+            volume_button: Rc::new(Cell::new(None)),
             volume_open: false,
         }
     }
@@ -360,60 +360,80 @@ impl Render for MiniPlayer {
                 ),
             Volume::Button => {
                 let panel = cx.entity();
-                div().id("mini-volume").relative().child(
-                    IconButton::new("mini-volume-button", icon(volume_icon_name(volume)))
-                        .size(px(40.))
-                        .tooltip("Volumen")
-                        .on_click({
-                            let panel = panel.clone();
-                            move |_, _, cx| {
-                                panel.update(cx, |panel, cx| {
-                                    panel.volume_open = !panel.volume_open;
-                                    cx.notify();
-                                })
-                            }
-                        }),
-                )
+                let button = self.volume_button.clone();
+                div()
+                    .id("mini-volume")
+                    .relative()
+                    // The box the button fills, to tell its own click apart from a click
+                    // outside the popover (see `on_dismiss` below).
+                    .child(div().absolute().inset(px(0.)).child(canvas(
+                        move |here, _, _| {
+                            button.set(Some(here));
+                        },
+                        |_, _, _, _| {},
+                    )))
+                    .child(
+                        IconButton::new("mini-volume-button", icon(volume_icon_name(volume)))
+                            .size(px(40.))
+                            .tooltip("Volumen")
+                            .on_click({
+                                let panel = panel.clone();
+                                move |_, _, cx| {
+                                    panel.update(cx, |panel, cx| {
+                                        panel.volume_open = !panel.volume_open;
+                                        cx.notify();
+                                    })
+                                }
+                            }),
+                    )
             }
         };
 
-        // The popover lives outside the pill: the pill clips whatever does not fit in it.
+        // The popover floats over the window from this anchor point (deferred, so it escapes
+        // the clip of the pill), opening up and to the left of the volume button.
         let popover = match layout.volume {
             Volume::Button if self.volume_open => Some(
                 div()
                     .absolute()
                     .bottom(px(84.))
                     .right(px(0.))
-                    .w(px(180.))
-                    .p(px(14.))
-                    .rounded(corner::L)
-                    .bg(s.surface_container_highest)
-                    .shadow(gpui_m3::Elevation::Level2.shadow(&s))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    // The popover leaves its own bounds behind: a click inside it is not a
-                    // click outside.
-                    .child({
-                        let popover = self.popover.clone();
-                        div().absolute().inset(px(0.)).child(canvas(
-                            move |here, _, _| {
-                                popover.set(Some(here));
-                            },
-                            |_, _, _, _| {},
-                        ))
-                    })
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(s.on_surface_variant)
-                            .child(format!("Volumen {volume:.0}%")),
-                    )
-                    .child(
-                        Slider::new("mini-volume-pop", volume, 0.0..=100.)
-                            .size(SliderSize::S)
-                            .width(px(152.))
-                            .on_change(crate::model::change_volume(&model)),
+                        Popover::new("mini-volume-popover")
+                            .anchor(Corner::BottomRight)
+                            .width(px(180.))
+                            .padding(px(14.))
+                            .radius(corner::L)
+                            .gap(px(8.))
+                            .on_dismiss({
+                                let panel = cx.entity();
+                                let button = self.volume_button.clone();
+                                move |_, window, cx| {
+                                    // On the volume button itself: its own click toggles.
+                                    if button.get().is_some_and(|bounds| {
+                                        bounds.contains(&window.mouse_position())
+                                    }) {
+                                        return;
+                                    }
+                                    panel.update(cx, |panel, cx| {
+                                        if panel.volume_open {
+                                            panel.volume_open = false;
+                                            cx.notify();
+                                        }
+                                    })
+                                }
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(s.on_surface_variant)
+                                    .child(format!("Volumen {volume:.0}%")),
+                            )
+                            .child(
+                                Slider::new("mini-volume-pop", volume, 0.0..=100.)
+                                    .size(SliderSize::S)
+                                    .width(px(152.))
+                                    .on_change(crate::model::change_volume(&model)),
+                            ),
                     ),
             ),
             _ => None,
@@ -433,26 +453,6 @@ impl Render for MiniPlayer {
         div()
             .relative()
             .w_full()
-            .on_mouse_down_out({
-                let panel = cx.entity();
-                move |_, window, cx| {
-                    // A click inside the popover is not a click outside.
-                    let inside = panel
-                        .read(cx)
-                        .popover
-                        .get()
-                        .is_some_and(|bounds| bounds.contains(&window.mouse_position()));
-                    if inside {
-                        return;
-                    }
-                    panel.update(cx, |panel, cx| {
-                        if panel.volume_open {
-                            panel.volume_open = false;
-                            cx.notify();
-                        }
-                    })
-                }
-            })
             .child(
                 div()
                     .relative()
@@ -624,10 +624,42 @@ fn sheet_surface(s: &Scheme) -> Hsla {
     s.surface_container_low
 }
 
+/// The spinning shape behind the cover of the "Reproduciendo" sheet: its own view, so the
+/// redraw clock of the spin notifies this layer instead of the whole sheet (SKILL §5: what is
+/// continuous lives in a sibling layer). Same look as before: it only turns while the song
+/// plays, and it holds still with reduced motion.
+struct CoverBackdrop {
+    model: Entity<Model>,
+}
+
+impl CoverBackdrop {
+    fn new(model: Entity<Model>, cx: &mut Context<Self>) -> Self {
+        cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        Self { model }
+    }
+}
+
+impl Render for CoverBackdrop {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = *Theme::of(cx);
+        let playing = self.model.read(cx).playing;
+        let mut backdrop = Shape::new(ShapeName::Cookie12)
+            .size(px(206.))
+            .color(alpha(s.tertiary_container, 0.7));
+        if playing && !MotionSettings::get(cx).reduced {
+            backdrop = backdrop.spin(70.);
+        }
+        backdrop
+    }
+}
+
 pub struct NowPlaying {
     model: Entity<Model>,
     clock: Entity<Clock>,
     covers: Entity<CoverCache>,
+    /// The spinning shape behind the cover: its own view, so its redraw clock only notifies
+    /// that layer instead of the whole sheet (see SKILL §5).
+    backdrop: Entity<CoverBackdrop>,
     /// Bumped when the tab changes, to play the transition. Which tab is up (Ahora or Letra)
     /// lives in the model, because the lyrics are only fetched while Letra shows.
     tab_generation: u64,
@@ -662,10 +694,12 @@ impl NowPlaying {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         cx.observe(&clock, |_, _, cx| cx.notify()).detach();
         cx.observe(&covers, |_, _, cx| cx.notify()).detach();
+        let backdrop = cx.new(|cx| CoverBackdrop::new(model.clone(), cx));
         Self {
             model,
             clock,
             covers,
+            backdrop,
             tab_generation: 0,
             screen: None,
             panel: Rc::new(Cell::new((0., 0.))),
@@ -1355,15 +1389,11 @@ impl NowPlaying {
         };
         let copy_text = crate::tech::tech_text(&rows);
         let model = self.model.clone();
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .gap(px(10.))
-            .rounded(px(24.))
+        Card::plain()
             .bg(s.surface_container)
-            .p(px(16.))
+            .radius(px(24.))
+            .padding(px(16.))
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
@@ -1447,14 +1477,6 @@ impl Render for NowPlaying {
             Track::subtitle,
         );
 
-        let backdrop = Shape::new(ShapeName::Cookie12)
-            .size(px(206.))
-            .color(alpha(s.tertiary_container, 0.7));
-        let backdrop = if playing && !MotionSettings::get(cx).reduced {
-            backdrop.spin(70.)
-        } else {
-            backdrop
-        };
         let stage = div()
             .relative()
             .flex()
@@ -1462,7 +1484,10 @@ impl Render for NowPlaying {
             .justify_center()
             .w_full()
             .h(px(206.))
-            .child(backdrop)
+            .child(
+                AnyView::from(self.backdrop.clone())
+                    .cached(StyleRefinement::default().size(px(206.))),
+            )
             .child(div().absolute().child(artwork));
 
         // One line each, cut with an ellipsis at the edge of the column (see `ellipsis`): `min_w_0`
@@ -1643,12 +1668,12 @@ impl Render for NowPlaying {
             )
         };
         let view = cx.entity();
-        // Speed, sleep timer and EQ as one connected group (M3 Expressive): the first two open
-        // their options under it, so they read as pressed while those are showing.
+        // Speed and the sleep timer as one connected group (M3 Expressive): they open
+        // their options under it, so they read as pressed while those are showing. EQ opens
+        // a dialog instead of a pressed state, so it is a separate tonal button.
         let quick = {
             let view = view.clone();
-            let eq_model = self.model.clone();
-            let open = [self.speed_open, self.sleep_open, false];
+            let open = [self.speed_open, self.sleep_open];
             let mut speed_item = ButtonGroupItem::label(crate::playback::speed_label(speed)).disabled(!has_track);
             // A tip would sit on top of the options that open right under the buttons.
             if !self.speed_open {
@@ -1668,14 +1693,13 @@ impl Render for NowPlaying {
                     "Temporizador de apagado".to_string()
                 });
             }
-            let eq_item = ButtonGroupItem::label("EQ").with_icon("gauge").tooltip("Ecualizador");
-            ButtonGroup::new("now-quick", [speed_item, sleep_item, eq_item])
+            ButtonGroup::new("now-quick", [speed_item, sleep_item])
                 .connected()
                 .tonal()
                 .size(M3ButtonSize::Xs)
                 .selected_many(open)
                 .on_change_many(move |next, _, cx| {
-                    let Some(index) = (0..3).find(|&i| next.get(i).copied().unwrap_or(false) != open[i]) else {
+                    let Some(index) = (0..2).find(|&i| next.get(i).copied().unwrap_or(false) != open[i]) else {
                         return;
                     };
                     match index {
@@ -1684,19 +1708,35 @@ impl Render for NowPlaying {
                             view.sleep_open = false;
                             cx.notify();
                         }),
-                        1 => view.update(cx, |view, cx| {
+                        _ => view.update(cx, |view, cx| {
                             view.sleep_open = !view.sleep_open;
                             view.speed_open = false;
-                            cx.notify();
-                        }),
-                        _ => eq_model.update(cx, |model, cx| {
-                            model.dialogs.eq_open = true;
                             cx.notify();
                         }),
                     }
                 })
         };
-        let mut extra = div().flex().items_center().pt(px(8.)).child(quick);
+        let eq = {
+            let eq_model = self.model.clone();
+            Button::new("now-eq", "EQ")
+                .tonal()
+                .m3_size(M3ButtonSize::Xs)
+                .icon("gauge")
+                .tooltip("Ecualizador")
+                .on_click(move |_, _, cx| {
+                    eq_model.update(cx, |model, cx| {
+                        model.dialogs.eq_open = true;
+                        cx.notify();
+                    })
+                })
+        };
+        let mut extra = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .pt(px(8.))
+            .child(quick)
+            .child(eq);
         // The options open under the buttons as chips that wrap inside the column: a plain row
         // of text buttons ran out of it and sat on top of the lyrics.
         let options_row = || {
@@ -1905,11 +1945,18 @@ impl Render for NowPlaying {
                                 ListItem::new(("next", index), track.title.clone())
                                     .subtitle(track.artist.clone())
                                     .leading(art(&track.id, image, 36., 8., dark))
-                                    .trailing(crate::dialogs::song_menu_button(
-                                        &model,
-                                        track.clone(),
-                                        SharedString::from(format!("next-menu-{index}")),
-                                    ))
+                                    .trailing(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(duration_label(track.secs(), true))
+                                            .child(crate::dialogs::song_menu_button(
+                                                &model,
+                                                track.clone(),
+                                                SharedString::from(format!("next-menu-{index}")),
+                                            )),
+                                    )
                                     .on_click(move |_, _, cx| {
                                         m.update(cx, |model, cx| model.play_queue_item(index, cx))
                                     }),
@@ -1920,15 +1967,11 @@ impl Render for NowPlaying {
                         } else {
                             next.into_any_element()
                         };
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .gap(px(10.))
-                            .rounded(px(24.))
+                        Card::plain()
                             .bg(s.surface_container)
-                            .p(px(16.))
+                            .radius(px(24.))
+                            .padding(px(16.))
+                            .gap(px(10.))
                             .child(div().type_emphasized(TITLE_MEDIUM).child("A continuación"))
                             .child(body)
                             .into_any_element()
@@ -1939,8 +1982,10 @@ impl Render for NowPlaying {
     }
 }
 
-/// The play/pause button: the icon swaps with a crossfade and the spinner takes its place while
-/// the audio loads. Everything lives in the same box, so nothing around it moves.
+/// The play/pause button: one filled button whose glyph swaps play/pause with a crossfade,
+/// morphing between circle and squircle as an M3 Expressive toggle, with the spinner taking
+/// its place while the audio loads. Everything lives in the same box, so nothing around it
+/// moves.
 fn play_button(
     prefix: &'static str,
     playing: bool,
@@ -1951,31 +1996,18 @@ fn play_button(
 ) -> impl IntoElement {
     let icon_id: SharedString = format!("{prefix}-icon").into();
     let load_id: SharedString = format!("{prefix}-load").into();
-    let play_id: SharedString = format!("{prefix}-play").into();
-    let pause_id: SharedString = format!("{prefix}-pause").into();
     let icon_p = animate_f32(icon_id, CALM, if playing { 1. } else { 0. }, window, cx);
     let load_p = animate_f32(load_id, CALM, if loading { 1. } else { 0. }, window, cx);
+    let s = *Theme::of(cx);
     let label = if playing { "Pausar" } else { "Reproducir" };
-    let button = |id: SharedString, name: &'static str| {
-        IconButton::new(id, icon(name))
-            .filled()
-            .m3_size(M3ButtonSize::M)
-            .tooltip(label)
-    };
-    let play_icon = div()
-        .absolute()
-        .opacity((1. - icon_p) * (1. - load_p))
-        .child(button(play_id, "play"));
-    let pause_icon = div()
-        .absolute()
-        .opacity(icon_p * (1. - load_p))
-        .child(button(pause_id, "pause"));
-    // The icon that shows is the one on top: the other one is invisible anyway.
-    let (under, over) = if playing {
-        (play_icon, pause_icon)
+    // The glyph the button shows (the new state) and the one it replaces, fading out over it:
+    // a single button, so a single tooltip and no duplicate tab stop.
+    let (glyph, ghost) = if playing {
+        ("pause", "play")
     } else {
-        (pause_icon, play_icon)
+        ("play", "pause")
     };
+    let ghost_p = (if playing { 1. } else { 0. } - icon_p).abs() * (1. - load_p);
     div()
         .id(SharedString::from(format!("{prefix}-box")))
         .relative()
@@ -1984,8 +2016,33 @@ fn play_button(
         .on_click(crate::model::click(model, |model, cx| {
             model.toggle_play(cx)
         }))
-        .child(under)
-        .child(over)
+        .child(
+            IconButton::new(
+                SharedString::from(format!("{prefix}-playpause")),
+                icon(glyph),
+            )
+            .filled()
+            .m3_size(M3ButtonSize::M)
+            .selected(playing)
+            .tooltip(label),
+        )
+        // Only mounted mid-swap: the ghost repaints while it fades, never at rest.
+        .when(ghost_p > 0.01, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .size(px(56.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .opacity(ghost_p)
+                    .child(
+                        Icon::new(icon(ghost))
+                            .size(px(24.))
+                            .color(if playing { s.on_primary } else { s.primary }),
+                    ),
+            )
+        })
         // Only mounted while it shows: the spinner repaints at 30 fps, so keeping it
         // around invisible would redraw the bar even with nothing loading.
         .when(load_p > 0.01, |d| {
