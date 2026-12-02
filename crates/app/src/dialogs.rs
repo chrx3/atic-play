@@ -423,7 +423,7 @@ pub fn song_menu_button(
 }
 
 /// Every dialog that is open, as one element for the shell to place over the window.
-pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
+pub fn render(model: &Entity<Model>, view_height: f32, cx: &mut App) -> Option<AnyElement> {
     let (song, add, not_found, shortcuts, about, preferences, eq_open, sources) = {
         let model = model.read(cx);
         (
@@ -438,7 +438,7 @@ pub fn render(model: &Entity<Model>, cx: &mut App) -> Option<AnyElement> {
         )
     };
     if sources {
-        return Some(crate::sources_ui::dialog(model, cx));
+        return Some(crate::sources_ui::dialog(model, view_height, cx));
     }
     if eq_open {
         return Some(eq_dialog(model, cx));

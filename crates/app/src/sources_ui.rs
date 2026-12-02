@@ -3211,7 +3211,7 @@ fn open_url(url: &str) {
 }
 
 /// The sheet that is up, as an element for the dialog layer.
-pub fn dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+pub fn dialog(model: &Entity<Model>, view_height: f32, cx: &mut App) -> AnyElement {
     let state = model.read(cx);
     if state.sources.logs.is_some() || state.sources.logs_loading {
         return logs_dialog(model, cx);
@@ -3223,7 +3223,7 @@ pub fn dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         return consent_dialog(model, cx);
     }
     match state.sources.screen {
-        Screen::List => list_dialog(model, cx),
+        Screen::List => list_dialog(model, view_height, cx),
         Screen::Form => form_dialog(model, cx),
     }
 }
@@ -3233,7 +3233,7 @@ fn close(model: &Entity<Model>) -> impl Fn(&ClickEvent, &mut Window, &mut App) +
     move |_, _, cx| model.update(cx, |model, cx| model.close_sources(cx))
 }
 
-fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+fn list_dialog(model: &Entity<Model>, view_height: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let (rows, loading) = {
         let state = model.read(cx);
@@ -3328,10 +3328,21 @@ fn list_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
                     .child(div().type_style(BODY_MEDIUM).text_color(muted(&s)).child("Cargando tus fuentes…")),
             )
         })
-        .child(div().id("sources-scroll").max_h(px(430.)).overflow_y_scroll().child(cards))
-        .child(spotify_section(model, &s, cx))
-        .child(tidal_section(model, &s, cx))
-        .child(external_section(model, &s, cx))
+        .child(
+            // Everything the sheet holds scrolls together, capped to the window: the import
+            // and external sections used to hang below the sheet where nothing could reach.
+            div()
+                .id("sources-scroll")
+                .max_h(px((view_height - 280.).clamp(240., 900.)))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(16.))
+                .child(cards)
+                .child(spotify_section(model, &s, cx))
+                .child(tidal_section(model, &s, cx))
+                .child(external_section(model, &s, cx)),
+        )
         .action(add_folder)
         .action(add_server)
         .action(add_jellyfin)
@@ -4492,7 +4503,7 @@ fn consent_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let (request, ack, busy) = {
         let state = model.read(cx);
         let Some(request) = state.sources.consent.clone() else {
-            return list_dialog(model, cx);
+            return list_dialog(model, 800., cx);
         };
         (request, state.sources.consent_ack, state.sources.consent_busy)
     };
@@ -4625,7 +4636,7 @@ fn auth_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     let (auth, secret_field, plain_field) = {
         let state = model.read(cx);
         let Some(auth) = state.sources.external_auth.clone() else {
-            return list_dialog(model, cx);
+            return list_dialog(model, 800., cx);
         };
         (auth, state.sources.auth_secret.clone(), state.sources.auth_plain.clone())
     };

@@ -825,7 +825,7 @@ impl Render for Shell {
         }
 
         let account_dialog = account::dialog(&model, cx);
-        let dialog = dialogs::render(&model, cx);
+        let dialog = dialogs::render(&model, f32::from(window.viewport_size().height), cx);
 
         div()
             .id("shell")
