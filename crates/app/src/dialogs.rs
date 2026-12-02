@@ -12,7 +12,7 @@ use gpui::{
 use gpui_m3::{
     Button, Chip, ChoiceRow, Dialog, Icon, Kbd, ListItem, Menu, MenuItem, MotionSettings, Segment,
     SegmentedButtons, SettingRow, SliderSize, Slider, Switch, TextArea, TextField, TextFieldEvent,
-    Theme, context_menu,
+    Theme, context_menu, motion::presence,
     theme::{
         text::LABEL as TEXT_LABEL,
         type_scale::{BODY_SMALL, LABEL_MEDIUM, TypeScaleExt},
@@ -30,6 +30,19 @@ use crate::settings;
 use crate::sources;
 use crate::sources_ui::imported_summary_of;
 use play_provider::{Track, ids};
+
+/// Which dialog was open last, cloned so it can leave with an exit animation after closing.
+/// Only the dialog's inputs travel here; the fields keep living in [`Dialogs`].
+#[derive(Clone)]
+enum LastDialog {
+    Song(Track),
+    Add(Track),
+    NotFound(Track),
+    Shortcuts,
+    About,
+    Preferences,
+    Eq,
+}
 
 /// What is open, if anything.
 pub struct Dialogs {
@@ -50,6 +63,10 @@ pub struct Dialogs {
     pub preferences: bool,
     /// The "Ecualizador" dialog (from Preferencias or the "Reproduciendo" sheet).
     pub eq_open: bool,
+    /// The dialog that was open last, while its exit animation runs. Updated when a dialog
+    /// opens; the flags above still decide when dialogs close and in which order Escape
+    /// puts them away.
+    last: Option<LastDialog>,
     /// The name of the playlist being created.
     pub text: Entity<TextField>,
     /// The cookies pasted by hand in the account sheet.
@@ -96,6 +113,7 @@ impl Dialogs {
             about: false,
             preferences: false,
             eq_open: false,
+            last: None,
             text,
             cookies,
             lb_token: cx.new(|cx| TextField::new(cx).label("Token").placeholder("Tu token").secret(true)),
@@ -440,45 +458,57 @@ pub fn song_menu_button(
 }
 
 /// Every dialog that is open, as one element for the shell to place over the window.
-pub fn render(model: &Entity<Model>, view_height: f32, cx: &mut App) -> Option<AnyElement> {
-    let (song, add, not_found, shortcuts, about, preferences, eq_open, sources) = {
-        let model = model.read(cx);
-        (
-            model.dialogs.song.clone(),
-            model.dialogs.add.clone(),
-            model.dialogs.not_found.clone(),
-            model.dialogs.shortcuts,
-            model.dialogs.about,
-            model.dialogs.preferences,
-            model.dialogs.eq_open,
-            model.sources.open,
-        )
-    };
-    if sources {
+///
+/// The dialog that just closed keeps rendering while `presence` reports its exit, with the
+/// same inputs it had: `Dialog::exit` fades it out instead of dropping it in seco. The song
+/// menu is a `Menu` with no exit of its own, so its wrapper fades with the same progress.
+pub fn render(
+    model: &Entity<Model>,
+    view_height: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    if model.read(cx).sources.open {
         return Some(crate::sources_ui::dialog(model, view_height, cx));
     }
-    if eq_open {
-        return Some(eq_dialog(model, cx));
+    let current = {
+        let model = model.read(cx);
+        if model.dialogs.eq_open {
+            Some(LastDialog::Eq)
+        } else if model.dialogs.about {
+            Some(LastDialog::About)
+        } else if model.dialogs.preferences {
+            Some(LastDialog::Preferences)
+        } else if model.dialogs.shortcuts {
+            Some(LastDialog::Shortcuts)
+        } else if let Some(track) = model.dialogs.add.clone() {
+            Some(LastDialog::Add(track))
+        } else if let Some(track) = model.dialogs.song.clone() {
+            Some(LastDialog::Song(track))
+        } else {
+            model.dialogs.not_found.clone().map(LastDialog::NotFound)
+        }
+    };
+    if let Some(ref current) = current {
+        // No `notify`: the dialog is already up, this only remembers it for its exit.
+        model.update(cx, |model, _| {
+            model.dialogs.last = Some(current.clone());
+        });
     }
-    if about {
-        return Some(about_dialog(model, cx));
-    }
-    if preferences {
-        return Some(preferences_dialog(model, cx));
-    }
-    if shortcuts {
-        return Some(shortcuts_dialog(model, cx));
-    }
-    if let Some(track) = add {
-        return Some(add_dialog(model, track, cx));
-    }
-    if let Some(track) = song {
-        return Some(song_dialog(model, track, cx));
-    }
-    if let Some(track) = not_found {
-        return Some(not_found_dialog(model, track, cx));
-    }
-    None
+    let show = current.is_some();
+    let last = current.or_else(|| model.read(cx).dialogs.last.clone());
+    // While open the progress is 1; once closed it falls to 0 and this returns `None`.
+    let progress = presence("dialogs", show, window, cx)?;
+    let last = last?;
+    Some(match last {
+        LastDialog::Eq => eq_dialog(model, progress, cx),
+        LastDialog::About => about_dialog(model, progress, cx),
+        LastDialog::Preferences => preferences_dialog(model, progress, cx),
+        LastDialog::Shortcuts => shortcuts_dialog(model, progress, cx),
+        LastDialog::Add(track) => add_dialog(model, track, progress, cx),
+        LastDialog::Song(track) => song_dialog(model, track, progress, cx),
+        LastDialog::NotFound(track) => not_found_dialog(model, track, progress, cx),
+    })
 }
 
 fn dismiss(model: &Entity<Model>) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
@@ -490,7 +520,7 @@ fn dismiss(model: &Entity<Model>) -> impl Fn(&ClickEvent, &mut Window, &mut App)
 
 /// "Me gusta / Agregar a lista / a la cola" for one song, as a menu anchored at the "⋮" that
 /// asked for it. A click outside puts it away; Escape reaches the shell, which closes it.
-fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
+fn song_dialog(model: &Entity<Model>, track: Track, exit: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let (liked, support, anchor) = {
         let model = model.read(cx);
@@ -633,6 +663,7 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
         anchor,
         div()
             .id("song-menu")
+            .opacity(exit)
             .on_mouse_down_out(dismiss_out)
             .child(menu),
     )
@@ -641,9 +672,10 @@ fn song_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement 
 
 /// An imported song with no match in the active sources: it cannot sound, but the user can look
 /// for it elsewhere.
-fn not_found_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
+fn not_found_dialog(model: &Entity<Model>, track: Track, exit: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     Dialog::new("not-found")
+        .exit(exit)
         .on_dismiss(dismiss(model))
         .icon("search")
         .title(format!("No encontré «{}»", track.title))
@@ -666,7 +698,7 @@ fn not_found_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyEle
 }
 
 /// The playlists of the source the song belongs to, plus a new one.
-fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
+fn add_dialog(model: &Entity<Model>, track: Track, exit: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let (state, field) = {
         let model = model.read(cx);
@@ -744,6 +776,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
     };
 
     Dialog::new("add-to-playlist")
+        .exit(exit)
         .on_dismiss(dismiss(model))
         .icon(icon("queue"))
         .title("Agregar a una lista")
@@ -769,7 +802,7 @@ fn add_dialog(model: &Entity<Model>, track: Track, cx: &mut App) -> AnyElement {
 }
 
 /// The shortcut reference: the same list the bindings are built from.
-fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+fn shortcuts_dialog(model: &Entity<Model>, exit: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let mut rows = div().flex().flex_col().gap(px(2.));
     for (index, (keys, what)) in crate::shortcuts::BINDINGS.iter().enumerate() {
@@ -784,6 +817,7 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         );
     }
     Dialog::new("shortcuts")
+        .exit(exit)
         .on_dismiss(dismiss(model))
         .icon(icon("music"))
         .title("Atajos de teclado")
@@ -806,7 +840,7 @@ fn shortcuts_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
 }
 
 /// "Acerca de Atic Play": name, version, licence and what it is built with.
-fn about_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+fn about_dialog(model: &Entity<Model>, exit: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let version = env!("CARGO_PKG_VERSION");
     let row = |id: &'static str, label: &'static str, value: String| {
@@ -818,6 +852,7 @@ fn about_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
         )
     };
     Dialog::new("about")
+        .exit(exit)
         .on_dismiss(dismiss(model))
         .icon(icon("music"))
         .title("Atic Play")
@@ -850,7 +885,7 @@ fn about_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
 }
 
 /// Preferencias: the theme (and going back to the system), less movement, and the logs.
-fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+fn preferences_dialog(model: &Entity<Model>, exit: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let saved = settings::dark();
     let selected = match saved {
@@ -907,6 +942,7 @@ fn preferences_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
     };
 
     Dialog::new("preferences")
+        .exit(exit)
         .on_dismiss(dismiss(model))
         .icon(icon("settings"))
         .title("Preferencias")
@@ -1613,7 +1649,7 @@ fn playback_block(model: &Entity<Model>, cx: &mut App) -> AnyElement {
 /// "Ecualizador": ten bands, preamp, presets, headroom and reset. Horizontal sliders: the most
 /// legible with mouse and keyboard. Every move is heard at once; the file is written shortly
 /// after (see `Model::playback_changed`).
-fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
+fn eq_dialog(model: &Entity<Model>, exit: f32, cx: &mut App) -> AnyElement {
     let s = *Theme::of(cx);
     let eq = model.read(cx).eq;
     let detected = crate::eq::detect_preset(&eq.bands);
@@ -1702,6 +1738,7 @@ fn eq_dialog(model: &Entity<Model>, cx: &mut App) -> AnyElement {
             })
     };
     Dialog::new("eq")
+        .exit(exit)
         .on_dismiss(dismiss(model))
         .icon(icon("gauge"))
         .title("Ecualizador")
